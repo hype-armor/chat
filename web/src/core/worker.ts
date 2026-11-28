@@ -52,7 +52,7 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'startChat':
       return { type: 'conversation', conversationId: await engine.startChat(request.username) }
     case 'createGroup':
-      return { type: 'conversation', conversationId: await engine.createGroup(request.name, request.usernames) }
+      return { type: 'conversation', conversationId: await engine.createGroup(request.name, request.usernames, request.accountIds) }
     case 'createRestrictedChannel':
       return { type: 'conversation', conversationId: await engine.createRestrictedChannel(request.parentId, request.name, request.usernames) }
     case 'inviteToRestrictedChannel':
@@ -62,7 +62,7 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
       await engine.addRestrictedChannelDevices(request.channelId)
       return { type: 'ok' }
     case 'addMembers':
-      await engine.addMembers(request.conversationId, request.usernames)
+      await engine.addMembers(request.conversationId, request.usernames, request.accountIds)
       return { type: 'ok' }
     case 'pushKey':
       return { type: 'pushKey', key: await engine.pushKey() }

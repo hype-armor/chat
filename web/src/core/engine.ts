@@ -2168,24 +2168,27 @@ export class Engine {
   }
 
   /** Creates a group with everyone at once (no other member can race us). */
-  async createGroup(name: string, usernames: string[]): Promise<string> {
-    const { core } = this.ready()
+  async createGroup(name: string, usernames: string[], accountIds: string[] = []): Promise<string> {
+    const { account, core } = this.ready()
+    const epoch = this.draftEpoch
+    const check = () => this.checkGroupSelection(account, core, epoch, accountIds)
     const groupName = name.trim().slice(0, 64)
     if (!groupName) throw new Error('Give the group a name')
-    const invitees = await this.resolve(usernames)
+    check()
+    const invitees = await this.resolve(usernames, accountIds, check, [], MAX_GROUP_MEMBERS - 1)
     if (invitees.length === 0) throw new Error('Add at least one other person')
-    if (invitees.length + 1 > MAX_GROUP_MEMBERS) throw new Error(`Groups are limited to ${MAX_GROUP_MEMBERS} people`)
     const own = await this.otherOwnDevices()
     const everyone = own ? [...invitees, own] : invitees
 
     const id = await this.exclusive(async () => {
+      check()
       const started = core.startConversation(
         everyone.flatMap((i) => i.identities),
         everyone.flatMap((i) => i.keyPackages),
         randomId(),
       )
       const id = toHex(started.conversationId)
-      for (const i of invitees) this.state.usernames[i.account] = i.username
+      for (const i of invitees) if (i.username) this.state.usernames[i.account] = i.username
       const admins = [this.myAccount()]
       this.state.conversations[id] = {
         id,
@@ -2572,22 +2575,41 @@ export class Engine {
    * Adds people to an existing conversation. The commit must be accepted by
    * the server before it is applied locally, so this needs a connection.
    */
-  async addMembers(conversationId: string, usernames: string[]) {
-    const { core } = this.ready()
+  async addMembers(conversationId: string, usernames: string[], accountIds: string[] = []) {
+    const { account, core } = this.ready()
+    const epoch = this.draftEpoch
     const conv = this.conv(conversationId)
-    if (!conv) throw new Error('Unknown conversation')
+    if (!conv || conv.status || conv.self) throw new Error('Unknown or inactive conversation')
     if (conv.channelParentId || awaitingChannelBinding(conv)) throw new Error('Use the private channel invite control')
-    if (this.connection !== 'online') throw new Error('You need to be online to add people')
-    if (this.state.pendingCommit) throw new Error('Still finishing an earlier group change; try again shortly')
-    const invitees = (await this.resolve(usernames)).filter((i) => !conv.peers.includes(i.account))
-    if (invitees.length === 0) throw new Error('Everyone listed is already in this conversation')
-    if (conv.peers.length + invitees.length + 1 > MAX_GROUP_MEMBERS) {
-      throw new Error(`Groups are limited to ${MAX_GROUP_MEMBERS} people`)
+    const members = core.members(fromHex(conversationId)) as Uint8Array[]
+    const identities = members.map(splitIdentity)
+    if (!identities.some((m) => m.account === deviceHex(account.accountId) && toHex(m.device) === deviceHex(account.deviceId)) ||
+      (identities.every((m) => m.account === deviceHex(account.accountId)) &&
+        (conv.name === undefined || !conv.admins?.length))) {
+      throw new Error('Cannot add people to a private device conversation')
     }
+    const roster = members.map(toHex)
+    const rosterAccounts = [...new Set(identities.map((identity) => identity.account))]
+    const peers = [...conv.peers]
+    const check = () => {
+      this.checkGroupSelection(account, core, epoch, accountIds)
+      if (conv.channelParentId || awaitingChannelBinding(conv)) throw new Error('Use the private channel invite control')
+      if (this.conv(conversationId) !== conv || conv.status || conv.self || JSON.stringify(conv.peers) !== JSON.stringify(peers) ||
+        JSON.stringify((core.members(fromHex(conversationId)) as Uint8Array[]).map(toHex)) !== JSON.stringify(roster)) {
+        throw new Error('Conversation membership changed; try again')
+      }
+      if (this.connection !== 'online') throw new Error('You need to be online to add people')
+      if (this.state.pendingCommit) throw new Error('Still finishing an earlier group change; try again shortly')
+    }
+    check()
+    const invitees = await this.resolve(usernames, accountIds, check, rosterAccounts, MAX_GROUP_MEMBERS - rosterAccounts.length)
+    if (invitees.length === 0) throw new Error('Everyone listed is already in this conversation')
 
     await this.exclusive(async () => {
+      check()
       // Queued messages were encrypted for the current epoch: send them first.
       await this.flushOutbox(true)
+      check()
       const existing = this.recipients(conversationId)
       const added = core.addMembers(
         fromHex(conversationId),
@@ -6106,38 +6128,77 @@ export class Engine {
     }
   }
 
-  /** Resolves username numbers to accounts and claims a key package per device. */
-  private async resolve(usernames: string[]): Promise<Invitee[]> {
+  /** Validate UI-selected IDs independently of the UI, including after async waits. */
+  private checkGroupSelection(account: Account, core: CoreClient, epoch: number, accountIds: string[]) {
+    if (this.endingSession || this.account !== account || this.core !== core || this.draftEpoch !== epoch) {
+      throw new Error('The account session ended; try again')
+    }
+    for (const id of accountIds) {
+      const normalized = id.replaceAll('-', '').toLowerCase()
+      if (!/^[0-9a-f]{32}$/.test(normalized) || normalized === deviceHex(account.accountId) ||
+        !Object.values(this.state.conversations).some((c) => !c.channelParentId && !c.channelInfoCandidate && this.profileRefreshConversation(c) && c.peers[0] === normalized)) {
+        throw new Error('A selected contact is not an active, accepted contact')
+      }
+    }
+  }
+
+  /** Resolve usernames and selected contacts, then claim and verify their current device keys. */
+  private async resolve(usernames: string[], accountIds: string[] = [], check: () => void = () => {}, excluded: string[] = [], maxInvitees = MAX_GROUP_MEMBERS - 1): Promise<Invitee[]> {
     const { account } = this.ready()
+    const existing = new Set(excluded.map(deviceHex))
+    const selected = [...new Set(accountIds.map(deviceHex))].filter((id) => !existing.has(id))
     const unique = [...new Set(usernames.map((p) => p.trim().toLowerCase()).filter(Boolean))].filter(
       (p) => p !== account.username,
     )
-    const found = await Promise.all(
-      unique.map(async (username) => {
-        try {
-          return { username, ...(await api.lookup(account.token, username)) }
-        } catch (e) {
-          throw new Error(`${username}: ${describeError(e)}`)
-        }
-      }),
-    )
-    // A linked device may have renamed this account since our last refresh.
-    // Exclude it by stable account ID before claiming any key packages.
-    const others = found.filter((f) => f.account_id.replaceAll('-', '').toLowerCase() !== account.accountId.replaceAll('-', '').toLowerCase())
-    if (others.length === 0) return []
-    const claimed = await api.claim(
-      account.token,
-      others.flatMap((f) => f.device_ids),
-    )
-    return others.map((f) => {
-      const devices = f.device_ids.filter((d) => claimed.key_packages[d])
-      if (devices.length === 0) throw new Error(`${f.username} has no keys available right now; try again later`)
-      const account = f.account_id.replaceAll('-', '')
-      const deviceIds = devices.map((d) => d.replaceAll('-', ''))
-      const identities = deviceIds.map((d) => makeIdentity(account, d))
-      const keyPackages = devices.map((d) => fromBase64(claimed.key_packages[d]))
+    const found = await Promise.all(unique.map(async (username) => {
+      try {
+        return { username, ...(await api.lookup(account.token, username)) }
+      } catch (e) {
+        throw new Error(`${username}: ${describeError(e)}`)
+      }
+    }))
+    check()
+    const targets = new Map<string, { username: string; devices: string[] }>()
+    for (const f of found) {
+      const id = deviceHex(f.account_id)
+      if (id !== deviceHex(account.accountId) && !existing.has(id) && !targets.has(id)) {
+        targets.set(id, { username: f.username, devices: f.device_ids })
+      }
+    }
+    const targetAccounts = new Set([...targets.keys(), ...selected])
+    if (targetAccounts.size > 0 && targetAccounts.size > maxInvitees) {
+      throw new Error(`Groups are limited to ${MAX_GROUP_MEMBERS} people`)
+    }
+    for (let i = 0; i < selected.length; i += 200) {
+      const chunk = selected.slice(i, i + 200)
+      const directory = await api.devicesOf(account.token, chunk)
+      check()
+      const entries = new Map(Object.entries(directory.devices).map(([id, devices]) => [deviceHex(id), devices]))
+      for (const id of chunk) {
+        const devices = entries.get(id) ?? []
+        const username = targets.get(id)?.username || this.state.usernames[id] || ''
+        targets.set(id, { username, devices })
+      }
+    }
+    if (targets.size === 0) return []
+    for (const target of targets.values()) {
+      if (target.devices.length === 0) throw new Error(`${target.username || 'A contact'} has no keys available right now; try again later`)
+    }
+    // UUIDs can use either spelling. Do not claim the same device twice.
+    const requested = [...new Map([...targets.values()].flatMap((target) => target.devices).map((id) => [deviceHex(id), id])).values()]
+    const packages = new Map<string, string>()
+    for (let i = 0; i < requested.length; i += 200) {
+      const claimed = await api.claim(account.token, requested.slice(i, i + 200))
+      check()
+      for (const [id, key] of Object.entries(claimed.key_packages)) packages.set(deviceHex(id), key)
+    }
+    return [...targets].map(([id, target]) => {
+      const devices = [...new Set(target.devices.map(deviceHex))].filter((d) => packages.has(d))
+      if (devices.length === 0) throw new Error(`${target.username || 'A contact'} has no keys available right now; try again later`)
+      const identities = devices.map((d) => makeIdentity(id, d))
+      const keyPackages = devices.map((d) => fromBase64(packages.get(d)!))
       this.checkIdentities(identities, keyPackages)
-      return { username: f.username, account, devices: deviceIds, identities, keyPackages }
+      return { username: target.username, account: id, devices, identities, keyPackages }
     })
   }
 

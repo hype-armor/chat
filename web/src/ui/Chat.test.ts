@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import type { ChatMessage } from '../core/protocol'
-import { dayLabel, messageDateTime, messageLayout, parseUsernames } from './Chat'
+import type { ChatMessage, ConversationSummary } from '../core/protocol'
+import { contactChoices, dayLabel, messageDateTime, messageLayout, parseUsernames } from './Chat'
+
+describe('contactChoices', () => {
+  const direct = (peer: string, overrides: Partial<ConversationSummary> = {}): ConversationSummary => ({
+    id: peer, peer, title: 'Contact', isGroup: false, amAdmin: false, status: 'active',
+    memberCount: 2, request: false, unread: 0, lastAt: 0, ...overrides,
+  })
+
+  it('lists each accepted active unblocked direct contact once', () => {
+    expect(contactChoices([
+      direct('a'), direct('a'), direct('b', { request: true }), direct('c', { blocked: true }),
+      direct('d', { status: 'left' }), direct('e', { isGroup: true }), direct('f', { title: 'Another' }),
+    ])).toEqual([{ account: 'f', name: 'Another' }, { account: 'a', name: 'Contact' }])
+  })
+})
 
 const now = new Date(2026, 9, 30, 12).getTime()
 const message = (from: string, sentAt = now, kind?: 'notice'): ChatMessage => ({
