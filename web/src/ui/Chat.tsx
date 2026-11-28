@@ -2,6 +2,7 @@ import { Fragment, type FormEvent, useCallback, useEffect, useId, useLayoutEffec
 import { flushSync } from 'react-dom'
 import type { CoreClient } from '../core/client'
 import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, MemberInfo } from '../core/protocol'
+import { RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
 import { SetupActions, SetupBanner, useSetup } from './Banners'
 import { Devices } from './Devices'
 import { ServerStorage } from './ServerStorage'
@@ -24,6 +25,7 @@ import { GroupCallController } from './groupCall'
 import { probeClip } from './media'
 import type { MediaInfo } from '../core/protocol'
 import { BlockedList, DeleteAccount, RenameUsername, ReportForm } from './Safety'
+import { GroupTopic } from './GroupTopic'
 import { VerificationBadge, Verify } from './Verify'
 import {
   type NotificationState,
@@ -301,9 +303,15 @@ export function Chat({
             groupCalls={groupCalls}
             contacts={contacts}
             id={conversation.id}
+            channel={conversation}
+            conversations={view.conversations}
+            onSelect={select}
             title={conversation.title}
             isGroup={conversation.isGroup}
             memberCount={conversation.memberCount}
+            topic={conversation.topic}
+            canEditTopic={conversation.canEditTopic}
+            canRequestTopic={conversation.canRequestTopic}
             amAdmin={conversation.amAdmin}
             status={conversation.status}
             peer={conversation.peer}
@@ -502,7 +510,8 @@ function ConversationBrowser({
   const nav = useRef<HTMLElement>(null)
   const { busy, error, run } = useAction()
   const filtering = normalizeSearch(query.trim()).length > 0
-  const results = filterConversations(conversations, query)
+  const matches = new Set(filterConversations(conversations, query).map((c) => c.id))
+  const results = conversations.filter((c) => matches.has(c.id) || (c.channelParentId && matches.has(c.channelParentId)))
   const requests = results.filter((c) => c.request)
   const accepted = results.filter((c) => !c.request)
   const username = searchUsername(query)
@@ -578,11 +587,11 @@ function ConversationBrowser({
         <details key={filtering ? 'filtered' : 'all'} className="message-requests" open={filtering ? true : undefined}>
           <summary>Message requests ({requests.length})</summary>
           <nav aria-label="Requests">
-            <ConversationList conversations={requests} selected={selected} onSelect={onSelect} query={query} sharing={sharing} />
+            <ConversationList conversations={conversations} displayed={requests} selected={selected} onSelect={onSelect} query={query} sharing={sharing} />
           </nav>
         </details>
       )}
-      <ConversationList conversations={accepted} selected={selected} onSelect={onSelect} query={query} sharing={sharing} />
+      <ConversationList conversations={conversations} displayed={accepted} selected={selected} onSelect={onSelect} query={query} sharing={sharing} />
       {filtering && results.length === 0 ? (
         <div className="empty search-empty">
           <p className="muted" role="status">No chats match "{query.trim()}"</p>
@@ -609,43 +618,59 @@ function ConversationBrowser({
 
 function ConversationList({
   conversations,
+  displayed,
   selected,
   onSelect,
   query,
   sharing,
 }: {
   conversations: ConversationSummary[]
+  displayed: ConversationSummary[]
   selected?: string
   onSelect: (id: string) => void
   query: string
   sharing: LiveShare[]
 }) {
+  const { families, unavailable } = channelFamilies(conversations, displayed)
+  const row = (c: ConversationSummary) => (
+    <button type="button" className={c.id === selected ? 'active' : ''} onClick={() => onSelect(c.id)}>
+      <Avatar name={c.title} id={c.peer ?? c.id} account={c.peer} />
+      <span className="title">
+        {highlightTitle(c.title, query).map((part, index) =>
+          part.match ? <mark key={index}>{part.text}</mark> : part.text,
+        )}
+        {sharing.some((s) => s.conversationId === c.id) && (
+          <span className="live-dot" role="img" aria-label="Sharing live location">
+            📍
+          </span>
+        )}
+        {c.unread > 0 && (
+          <span className="badge small unread" aria-label={`${c.unread} unread`}>
+            {c.unread}
+          </span>
+        )}
+      </span>
+      <span className="muted small preview">{c.lastText ?? 'No messages yet'}</span>
+      <span className="muted small when">{formatWhen(c.lastAt)}</span>
+    </button>
+  )
+  const childList = (children: ConversationSummary[]) => (
+    <ul className="conversation-children" aria-label="Private channels">
+      {children.map((child) => <li key={child.id}>{row(child)}</li>)}
+    </ul>
+  )
   return (
     <ul className="conversations">
-      {conversations.map((c) => (
-        <li key={c.id}>
-          <button type="button" className={c.id === selected ? 'active' : ''} onClick={() => onSelect(c.id)}>
-            <Avatar name={c.title} id={c.peer ?? c.id} account={c.peer} />
-            <span className="title">
-              {highlightTitle(c.title, query).map((part, index) =>
-                part.match ? <mark key={index}>{part.text}</mark> : part.text,
-              )}
-              {sharing.some((s) => s.conversationId === c.id) && (
-                <span className="live-dot" role="img" aria-label="Sharing live location">
-                  📍
-                </span>
-              )}
-              {c.unread > 0 && (
-                <span className="badge small unread" aria-label={`${c.unread} unread`}>
-                  {c.unread}
-                </span>
-              )}
-            </span>
-            <span className="muted small preview">{c.lastText ?? 'No messages yet'}</span>
-            <span className="muted small when">{formatWhen(c.lastAt)}</span>
-          </button>
+      {families.map(({ parent, children, contextual }) => (
+        <li key={parent.id}>
+          {contextual ? <span className="conversation-parent-label muted small">{parent.title}</span> : row(parent)}
+          {children.length > 0 && childList(children)}
         </li>
       ))}
+      {unavailable.length > 0 && <li>
+        <span className="conversation-parent-label muted small">Parent group unavailable</span>
+        {childList(unavailable)}
+      </li>}
     </ul>
   )
 }
@@ -907,18 +932,30 @@ function GroupInfo({
   messages,
   id,
   title,
+  topic,
+  canEditTopic,
+  canRequestTopic,
   amAdmin,
   active,
   memberCount,
   adding,
   onAdd,
   onAdded,
+  channel,
+  conversations,
+  onSelect,
 }: {
+  channel: ConversationSummary
+  conversations: ConversationSummary[]
+  onSelect: (id: string) => void
   core: CoreClient
   contacts: ContactChoice[]
   messages: ChatMessage[]
   id: string
   title: string
+  topic?: string
+  canEditTopic: boolean
+  canRequestTopic: boolean
   amAdmin: boolean
   active: boolean
   memberCount: number
@@ -926,6 +963,7 @@ function GroupInfo({
   onAdd: () => void
   onAdded: () => void
 }) {
+  const [creatingChannel, setCreatingChannel] = useState(false)
   const [members, setMembers] = useState<MemberInfo[]>([])
   const [membersLoaded, setMembersLoaded] = useState(false)
   const [membersError, setMembersError] = useState(false)
@@ -968,12 +1006,12 @@ function GroupInfo({
         <Avatar name={title} id={id} size={5} />
         <div className="details-name">
           <strong>{title}</strong>
-          {amAdmin && (
+          {(channel.channelParentId ? channel.canRenameRestrictedChannel : amAdmin) && (
             <button
               type="button"
               className="icon"
               ref={editTrigger}
-              aria-label="Edit group name"
+              aria-label={channel.channelParentId ? 'Edit channel name' : 'Edit group name'}
               hidden={editing}
               onClick={() => {
                 setName(title)
@@ -986,7 +1024,7 @@ function GroupInfo({
         </div>
         <span className="muted small">{memberCount} people</span>
       </div>
-      {amAdmin && editing && (
+      {(channel.channelParentId ? channel.canRenameRestrictedChannel : amAdmin) && editing && (
         <form
           className="rename"
           onSubmit={(e) => {
@@ -998,15 +1036,17 @@ function GroupInfo({
           }}
         >
           <label>
-            Group name
-            <input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={64} />
+            {channel.channelParentId ? 'Channel name' : 'Group name'}
+            <input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={channel.channelParentId ? 512 : 64} />
           </label>
+          {channel.channelParentId && name.trim() && !validChannelName(name) && <p role="alert">Use at most 512 UTF-8 bytes for the channel name.</p>}
           <span className="actions">
-            <button type="submit" disabled={busy || !name.trim() || name.trim() === title}>Save</button>
+            <button type="submit" disabled={busy || !name.trim() || name.trim() === title || (!!channel.channelParentId && !validChannelName(name))}>Save</button>
             <button type="button" className="link" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
           </span>
         </form>
       )}
+      <GroupTopic key={id} core={core} id={id} topic={topic} canEdit={canEditTopic} canRequest={canRequestTopic} />
       {verifying && (
         <div>
           <button ref={verifyBack} type="button" className="link" onClick={() => setVerifying(undefined)}>← Members</button>
@@ -1024,12 +1064,26 @@ function GroupInfo({
           />
         </div>
       )}
+      {!channel.channelParentId && (channel.canCreateRestrictedChannel || visibleChildChannels(conversations, id).length > 0) && <section aria-label="Private channels" hidden={!!verifying}>
+        <h3>Private channels</h3>
+        <ul className="members">
+          {visibleChildChannels(conversations, id).map((child) => <li key={child.id}>
+            <button type="button" className="link" onClick={() => onSelect(child.id)}>{child.title}</button>
+            {child.channelSendPaused && <span role="status">Membership synchronization pending</span>}
+          </li>)}
+        </ul>
+        {active && channel.canCreateRestrictedChannel && <button type="button" className="link" onClick={() => setCreatingChannel((creating) => !creating)}>{creatingChannel ? 'Cancel channel creation' : 'Create private channel'}</button>}
+        {active && channel.canCreateRestrictedChannel && creatingChannel && <RestrictedChannelForm core={core} parentId={id} onDone={(createdId) => { if (createdId) onSelect(createdId) }} />}
+      </section>}
+      {channel.channelParentId && <p className="small">Private channel{conversations.some((parent) => parent.id === channel.channelParentId) && <> in <button type="button" className="link" onClick={() => onSelect(channel.channelParentId!)}>{conversations.find((parent) => parent.id === channel.channelParentId)?.title}</button></>}</p>}
       <div className="details-members" hidden={!!verifying}>
         <h3>Members</h3>
-        {active && <button type="button" className="link add-member" onClick={onAdd}>＋ Add people</button>}
-        {adding && active && (membersLoaded && !membersError
-          ? <AddPeople core={core} id={id} contacts={contacts} excluded={members.map((m) => m.account)} onDone={onAdded} />
-          : <p role="status">{membersError ? 'Could not load members. Close and reopen group details to retry.' : 'Loading members…'}</p>)}
+        {active && (!channel.channelParentId || channel.canInviteToRestrictedChannel) && <button type="button" className="link add-member" onClick={onAdd}>{channel.channelParentId ? 'Invite to private channel' : '＋ Add people'}</button>}
+        {adding && active && (channel.channelParentId
+          ? channel.canInviteToRestrictedChannel && <RestrictedChannelForm core={core} parentId={channel.channelParentId} channelId={id} onDone={onAdded} />
+          : membersLoaded && !membersError
+            ? <AddPeople core={core} id={id} contacts={contacts} excluded={members.map((m) => m.account)} onDone={onAdded} />
+            : <p role="status">{membersError ? 'Could not load members. Close and reopen group details to retry.' : 'Loading members…'}</p>)}
         <ul className="members" aria-label="Members">
           {members.map((m) => (
             <li key={m.account}>
@@ -1052,7 +1106,7 @@ function GroupInfo({
                         setVerifying(m)
                       },
                     },
-                    ...(amAdmin ? [
+                    ...(amAdmin && !channel.channelParentId ? [
                       ...(!m.isAdmin ? [{
                         label: 'Make admin',
                         onSelect: () => { if (!busy) void run(() => core.makeAdmin(id, m.account)) },
@@ -1070,7 +1124,7 @@ function GroupInfo({
           ))}
         </ul>
       </div>
-      {active && (
+      {active && !channel.channelParentId && (
         <div className="details-danger">
           <h3>Danger zone</h3>
           <button
@@ -1263,9 +1317,15 @@ function Conversation({
   groupCalls,
   contacts,
   id,
+  channel,
+  conversations,
+  onSelect,
   title,
   isGroup,
   memberCount,
+  topic,
+  canEditTopic,
+  canRequestTopic,
   amAdmin,
   status,
   peer,
@@ -1285,9 +1345,15 @@ function Conversation({
   groupCalls: GroupCallController
   contacts: ContactChoice[]
   id: string
+  channel: ConversationSummary
+  conversations: ConversationSummary[]
+  onSelect: (id: string) => void
   title: string
   isGroup: boolean
   memberCount: number
+  topic?: string
+  canEditTopic?: boolean
+  canRequestTopic?: boolean
   amAdmin: boolean
   status: ConversationSummary['status']
   peer?: string
@@ -1323,6 +1389,7 @@ function Conversation({
   const [compactHeader, setCompactHeader] = useState(false)
   const [reported, setReported] = useState(false)
   const active = status === 'active'
+  const sendPaused = channel.channelSendPaused === true
   const openPanel = (p: 'add' | 'info' | 'verify' | 'report', trigger?: HTMLElement) => {
     if (!panel) detailsTrigger.current = trigger ?? document.activeElement as HTMLElement | null
     setDetailsVersion((version) => version + 1)
@@ -1416,8 +1483,8 @@ function Conversation({
   const typingEnabled = typingIndicators
   const [composerFocused, setComposerFocused] = useState(false)
   const [typingError, setTypingError] = useState('')
-  const typingNames = useRemoteTyping(core, id, typingEnabled && active && !blocked && !request)
-  useSendTyping(core, id, draft, typingEnabled && active && !blocked && !request, composerFocused)
+  const typingNames = useRemoteTyping(core, id, typingEnabled && active && !sendPaused && !blocked && !request)
+  useSendTyping(core, id, draft, typingEnabled && active && !sendPaused && !blocked && !request, composerFocused)
   const [attaching, setAttaching] = useState(false)
   const [attachError, setAttachError] = useState<string>()
   const { viewport, content, onScroll, capture, scrollToBottom, newMessages, showScrollToBottom } = useMessageScroll(messages, panelOpen, {
@@ -1437,7 +1504,7 @@ function Conversation({
     // CallScreen and GroupCallScreen are siblings, outside the details modal.
     document.querySelector<HTMLElement>('.call-screen button, .call-prompt button')?.focus({ preventScroll: true })
   }, [callOpen, panel, setPanel])
-  const canCall = active && !request && (isGroup || (!!peer && !blocked))
+  const canCall = active && !channel.channelParentId && !request && (isGroup || (!!peer && !blocked))
   const startCall = (video: boolean) => {
     const controller = isGroup ? groupCalls : calls
     void controller.start(id, title, video).catch((e) => setAttachError(String(e.message ?? e)))
@@ -1465,7 +1532,7 @@ function Conversation({
     ] : []),
     ...(isGroup ? [{ label: 'Group info', onSelect: () => openPanel('info') }] : []),
     ...(peer ? [{ label: 'Verify safety number', onSelect: () => openPanel('verify') }] : []),
-    ...(active ? [{ label: 'Add people', onSelect: () => openPanel('add') }] : []),
+    ...(active && (!channel.channelParentId || channel.canInviteToRestrictedChannel) ? [{ label: channel.channelParentId ? 'Invite to private channel' : 'Add people', onSelect: () => openPanel('add') }] : []),
     ...(peer ? [{ label: 'Report', onSelect: () => openPanel('report') }] : []),
     ...(peer && !blocked ? [{ label: 'Block', onSelect: () => void core.block(peer), danger: true }] : []),
   ]
@@ -1569,7 +1636,7 @@ function Conversation({
   }, [recording])
 
   const send = async () => {
-    if (!draft.trim()) return
+    if (sendPaused || !draft.trim()) return
     setAttachError(undefined)
     composer.current?.focus({ preventScroll: true })
     scrollToBottom()
@@ -1579,7 +1646,7 @@ function Conversation({
   // The draft, if any, goes with the file as its caption.
   const attach = async (file: File | undefined, recorded?: MediaInfo) => {
     if (picker.current) picker.current.value = ''
-    if (!file) return
+    if (sendPaused || !file) return
     if (replyTo) {
       setAttachError('Send or cancel your text reply before attaching a file.')
       return
@@ -1856,6 +1923,7 @@ function Conversation({
               : 'You were removed from this group.'}
         </p>
       )}
+      {sendPaused && active && <p className="notice warning" role="status">Channel sending is paused while parent membership synchronizes. Your draft is kept.</p>}
       {attachError && (
         <p className="notice warning" role="alert">
           {attachError}
@@ -1867,7 +1935,7 @@ function Conversation({
           e.preventDefault()
           void send()
         }}
-        hidden={!active || blocked || request}
+        hidden={!active || blocked || request || sendPaused}
       >
         {draftState.issue && <div role="alert">
           <p>{draftState.issue.message}</p>
@@ -1903,7 +1971,7 @@ function Conversation({
             data-testid="attach-input"
             onChange={(e) => void attach(e.target.files?.[0])}
           />
-          <ShareLocation
+          {!channel.channelParentId && <ShareLocation
             core={core}
             conversationId={id}
             onError={setAttachError}
@@ -1931,7 +1999,7 @@ function Conversation({
                 />
               )
             }
-          />
+          />}
           <label className="visually-hidden" htmlFor="composer">
             Message
           </label>
@@ -1966,8 +2034,8 @@ function Conversation({
             </button>
           )}
           <Recorder
-            hidden={draft.length > 0}
-            disabled={attaching || !!replyTo}
+            hidden={draft.length > 0 || !!channel.channelParentId}
+            disabled={attaching || !!replyTo || !!channel.channelParentId}
             onRecordingChange={setRecording}
             onRecorded={(file, media) => void attach(file, media)}
             onError={setAttachError}
@@ -2024,12 +2092,18 @@ function Conversation({
               key={detailsVersion}
               core={core}
               contacts={contacts}
+              channel={channel}
+              conversations={conversations}
+              onSelect={onSelect}
               messages={messages}
               id={id}
               title={title}
               amAdmin={amAdmin && active}
               active={active}
               memberCount={memberCount}
+              topic={topic}
+              canEditTopic={canEditTopic === true && active && !request && !blocked}
+              canRequestTopic={canRequestTopic === true && active && !request && !blocked}
               adding={panel === 'add'}
               onAdd={() => setPanel('add')}
               onAdded={() => setPanel(undefined)}

@@ -3,14 +3,44 @@
 import { GroupBench, core_version, decodeQr, self_test } from './pkg/chat_core.js'
 import { Engine, describeError } from './engine'
 import { mapInfo, tile } from './maps'
-import type { CoreEvent, CoreResponseBody, MediaEnvelope, RequestEnvelope } from './protocol'
+import type { AppView, CoreEvent, CoreResponseBody, MediaEnvelope, RequestEnvelope } from './protocol'
 import type { MediaTransformOptions } from './media'
+import { holdChatStorage } from './tab-ownership'
 
-const engine = new Engine((event: CoreEvent) => self.postMessage({ id: 0, event }))
-const started = engine.start()
+const groupTopics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true'
+const emit = (event: CoreEvent) => self.postMessage({ id: 0, event })
 
-async function handle({ request }: RequestEnvelope): Promise<CoreResponseBody> {
-  await started
+async function startEngine(): Promise<Engine> {
+  const engine = new Engine(emit, {
+    restrictedChannels: import.meta.env.VITE_EXPERIMENTAL_RESTRICTED_CHANNELS === 'true',
+    groupTopics,
+  })
+  await engine.start()
+  return engine
+}
+
+let started: Promise<Engine> | undefined
+let blocked: Extract<AppView, { phase: 'waiting-for-tab' | 'startup-error' }> | undefined
+const fail = (message: string) => {
+  blocked = { phase: 'startup-error', message }
+  emit({ type: 'view', view: blocked })
+}
+
+if (groupTopics) {
+  blocked = { phase: 'waiting-for-tab' }
+  void holdChatStorage(() => {
+    blocked = undefined
+    emit({ type: 'view', view: { phase: 'loading' } })
+    started = startEngine()
+    // Do not give up ownership on partial startup. The old engine may have
+    // opened storage or started background work. Closing the tab ends it.
+    void started.catch((e) => fail(describeError(e)))
+  }).catch(() => fail('This build needs Web Locks to open chat storage safely. Try a browser with Web Locks support.'))
+} else {
+  started = startEngine()
+}
+
+async function handle(engine: Engine, { request }: RequestEnvelope): Promise<CoreResponseBody> {
   switch (request.type) {
     case 'view':
       return { type: 'view', view: engine.view() }
@@ -23,6 +53,11 @@ async function handle({ request }: RequestEnvelope): Promise<CoreResponseBody> {
       return { type: 'conversation', conversationId: await engine.startChat(request.username) }
     case 'createGroup':
       return { type: 'conversation', conversationId: await engine.createGroup(request.name, request.usernames, request.accountIds) }
+    case 'createRestrictedChannel':
+      return { type: 'conversation', conversationId: await engine.createRestrictedChannel(request.parentId, request.name, request.usernames) }
+    case 'inviteToRestrictedChannel':
+      await engine.inviteToRestrictedChannel(request.channelId, request.usernames)
+      return { type: 'ok' }
     case 'addMembers':
       await engine.addMembers(request.conversationId, request.usernames, request.accountIds)
       return { type: 'ok' }
@@ -33,6 +68,12 @@ async function handle({ request }: RequestEnvelope): Promise<CoreResponseBody> {
       return { type: 'ok' }
     case 'members':
       return { type: 'members', members: engine.members(request.conversationId) }
+    case 'setGroupTopic':
+      await engine.setGroupTopic(request.conversationId, request.text)
+      return { type: 'ok' }
+    case 'requestGroupTopic':
+      await engine.requestGroupTopic(request.conversationId)
+      return { type: 'ok' }
     case 'renameGroup':
       await engine.renameGroup(request.conversationId, request.name)
       return { type: 'ok' }
@@ -212,22 +253,40 @@ self.addEventListener('rtctransform', (event) => {
   const { transformer } = event as unknown as {
     transformer: { readable: ReadableStream; writable: WritableStream; options: MediaTransformOptions }
   }
-  void started
-    .then(() => engine.attachMedia(transformer.readable, transformer.writable, transformer.options))
-    .catch((e) => console.warn('call media transform failed', e))
+  attachMedia(transformer.readable, transformer.writable, transformer.options)
 })
+
+function attachMedia(readable: ReadableStream, writable: WritableStream, options: MediaTransformOptions) {
+  if (blocked || !started) {
+    void readable.cancel().catch(() => undefined)
+    void writable.abort().catch(() => undefined)
+    return
+  }
+  void started
+    .then((engine) => engine.attachMedia(readable, writable, options))
+    .catch((e) => console.warn('call media transform failed', e))
+}
 
 self.onmessage = async (event: MessageEvent<RequestEnvelope | MediaEnvelope>) => {
   if ('media' in event.data) {
     // Chromium's encoded streams, transferred from the page.
     const { readable, writable, media } = event.data
-    void started.then(() => engine.attachMedia(readable, writable, media))
+    attachMedia(readable, writable, media)
     return
   }
-  const { id } = event.data
+  const { id, request } = event.data
   let body: CoreResponseBody
+  const startup = started
+  if (blocked) {
+    body = request.type === 'view'
+      ? { type: 'view', view: blocked }
+      : { type: 'error', message: blocked.phase === 'waiting-for-tab' ? 'Another Chat tab is open.' : blocked.message }
+    self.postMessage({ id, body })
+    return
+  }
   try {
-    body = await handle(event.data)
+    if (!startup) throw new Error('Chat has not started.')
+    body = await handle(await startup, event.data)
   } catch (e) {
     body = { type: 'error', message: describeError(e) }
   }

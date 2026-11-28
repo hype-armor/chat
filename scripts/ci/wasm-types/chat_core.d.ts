@@ -172,6 +172,21 @@ export class CoreClient {
      */
     sendGroupInfo(conversation_id: Uint8Array, name: string, admins: Array<any>, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
     /**
+     * Encrypts one current-state attestation. This does not prove the claimed
+     * original authorship. An absent state is invalid, not an explicit clear.
+     */
+    sendGroupTopicAttestation(conversation_id: Uint8Array, request_id: Uint8Array, recipient_device: Uint8Array, text: string, clock: number, original_author: Uint8Array, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
+    /**
+     * Encrypts a structurally valid recovery request. The worker must bound
+     * attempts and validate the selected responder against current membership.
+     */
+    sendGroupTopicRequest(conversation_id: Uint8Array, request_id: Uint8Array, responder_device: Uint8Array, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
+    /**
+     * Encodes an encrypted topic update. The worker must not enable sending until
+     * state persistence, recovery, and compatibility are implemented and reviewed.
+     */
+    sendGroupTopic(conversation_id: Uint8Array, text: string, clock: number, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
+    /**
      * A live-location start or update (`point` true) or stop. Until-stopped
      * sessions renew their 8-hour lease. Returns the encoded `Envelope`.
      */
@@ -193,6 +208,11 @@ export class CoreClient {
      * `read`: read receipt, else delivered. Ids are 16-byte message ids.
      */
     sendReceipt(conversation_id: Uint8Array, read: boolean, message_ids: Array<any>, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
+    /**
+     * Encrypts channel metadata only in the child MLS conversation. The worker
+     * must authorize the sender and verify parent/channel membership before use.
+     */
+    sendRestrictedChannelInfo(channel_id: Uint8Array, parent_id: Uint8Array, name: string, name_revision: number, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
     /**
      * Returns the encoded `Envelope`. The optional reply id must have 16 bytes.
      */
@@ -218,7 +238,8 @@ export class CoreClient {
 
 /**
  * A received envelope, flattened for JavaScript. `kind` is one of
- * `message`, `joined`, `epoch`, `proposal`, `ignored`.
+ * `message`, `joined`, `epoch`, `proposal`, `groupTopic`,
+ * `groupTopicRequest`, `groupTopicAttestation`, `restrictedChannelInfo`, `ignored`.
  */
 export class EventView {
     private constructor();
@@ -261,6 +282,28 @@ export class EventView {
     groupAdmins: Uint8Array;
     get groupName(): string | undefined;
     set groupName(value: string | null | undefined);
+    get groupTopicClock(): number | undefined;
+    set groupTopicClock(value: number | null | undefined);
+    /**
+     * Claimed original ordering identity. `sender` is the authenticated attester.
+     */
+    get groupTopicOriginalAuthor(): Uint8Array | undefined;
+    /**
+     * Claimed original ordering identity. `sender` is the authenticated attester.
+     */
+    set groupTopicOriginalAuthor(value: Uint8Array | null | undefined);
+    get groupTopicRecoveryId(): Uint8Array | undefined;
+    set groupTopicRecoveryId(value: Uint8Array | null | undefined);
+    get groupTopicRecoveryTarget(): Uint8Array | undefined;
+    set groupTopicRecoveryTarget(value: Uint8Array | null | undefined);
+    /**
+     * Topic content is authenticated by MLS, but is not yet accepted as state.
+     */
+    get groupTopicText(): string | undefined;
+    /**
+     * Topic content is authenticated by MLS, but is not yet accepted as state.
+     */
+    set groupTopicText(value: string | null | undefined);
     kind: string;
     get live(): LiveLocationView | undefined;
     set live(value: LiveLocationView | null | undefined);
@@ -296,6 +339,18 @@ export class EventView {
      * Original message id, only for valid user-visible reply references.
      */
     set replyTo(value: Uint8Array | null | undefined);
+    get restrictedChannelNameRevision(): number | undefined;
+    set restrictedChannelNameRevision(value: number | null | undefined);
+    get restrictedChannelName(): string | undefined;
+    set restrictedChannelName(value: string | null | undefined);
+    /**
+     * Unaccepted encrypted association. The worker must independently authorize it.
+     */
+    get restrictedChannelParentId(): Uint8Array | undefined;
+    /**
+     * Unaccepted encrypted association. The worker must independently authorize it.
+     */
+    set restrictedChannelParentId(value: Uint8Array | null | undefined);
     sender: Uint8Array;
     sentAtMs: number;
     get text(): string | undefined;
@@ -429,12 +484,17 @@ export class ServerFrameView {
     errorCode: number;
     errorMessage: string;
     /**
+     * `auth`: this relay supports conditional application sends.
+     */
+    exactRosterSends: boolean;
+    /**
      * `auth`: this device's available key packages.
      */
     keyPackages: number;
     kind: string;
     messageId: Uint8Array;
     requestId: number;
+    rosterConflict: boolean;
     /**
      * Whether a delivered envelope is an MLS welcome.
      */
@@ -478,6 +538,12 @@ export function decodeServerFrame(bytes: Uint8Array): ServerFrameView;
 export function encodeAck(request_id: number, message_id: Uint8Array): Uint8Array;
 
 export function encodeAuthenticate(request_id: number, token: string): Uint8Array;
+
+/**
+ * Require an exact current epoch and recipient set. Use only after the
+ * authenticated relay advertises support on this connection.
+ */
+export function encodeExactRosterSend(request_id: number, envelope: Uint8Array, recipients: Array<any>, silent: boolean): Uint8Array;
 
 export function encodePing(request_id: number): Uint8Array;
 
@@ -557,6 +623,11 @@ export interface InitOutput {
     readonly __wbg_get_eventview_displayName: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupAdmins: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupName: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupTopicClock: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupTopicOriginalAuthor: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupTopicRecoveryId: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupTopicRecoveryTarget: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupTopicText: (a: number) => [number, number];
     readonly __wbg_get_eventview_kind: (a: number) => [number, number];
     readonly __wbg_get_eventview_live: (a: number) => number;
     readonly __wbg_get_eventview_locality: (a: number) => number;
@@ -567,6 +638,9 @@ export interface InitOutput {
     readonly __wbg_get_eventview_receiptKind: (a: number) => number;
     readonly __wbg_get_eventview_replyTo: (a: number) => [number, number];
     readonly __wbg_get_eventview_replyToHash: (a: number) => [number, number];
+    readonly __wbg_get_eventview_restrictedChannelName: (a: number) => [number, number];
+    readonly __wbg_get_eventview_restrictedChannelNameRevision: (a: number) => number;
+    readonly __wbg_get_eventview_restrictedChannelParentId: (a: number) => [number, number];
     readonly __wbg_get_eventview_sender: (a: number) => [number, number];
     readonly __wbg_get_eventview_sentAtMs: (a: number) => number;
     readonly __wbg_get_eventview_text: (a: number) => [number, number];
@@ -599,10 +673,12 @@ export interface InitOutput {
     readonly __wbg_get_serverframeview_epochConflict: (a: number) => number;
     readonly __wbg_get_serverframeview_errorCode: (a: number) => number;
     readonly __wbg_get_serverframeview_errorMessage: (a: number) => [number, number];
+    readonly __wbg_get_serverframeview_exactRosterSends: (a: number) => number;
     readonly __wbg_get_serverframeview_keyPackages: (a: number) => number;
     readonly __wbg_get_serverframeview_kind: (a: number) => [number, number];
     readonly __wbg_get_serverframeview_messageId: (a: number) => [number, number];
     readonly __wbg_get_serverframeview_requestId: (a: number) => number;
+    readonly __wbg_get_serverframeview_rosterConflict: (a: number) => number;
     readonly __wbg_get_serverframeview_welcome: (a: number) => number;
     readonly __wbg_get_stagedview_commit: (a: number) => [number, number];
     readonly __wbg_get_stagedview_commitHash: (a: number) => [number, number];
@@ -650,6 +726,11 @@ export interface InitOutput {
     readonly __wbg_set_eventview_displayName: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupAdmins: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupName: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupTopicClock: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupTopicOriginalAuthor: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupTopicRecoveryId: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupTopicRecoveryTarget: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupTopicText: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_kind: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_live: (a: number, b: number) => void;
     readonly __wbg_set_eventview_locality: (a: number, b: number) => void;
@@ -660,6 +741,9 @@ export interface InitOutput {
     readonly __wbg_set_eventview_receiptKind: (a: number, b: number) => void;
     readonly __wbg_set_eventview_replyTo: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_replyToHash: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_restrictedChannelName: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_restrictedChannelNameRevision: (a: number, b: number) => void;
+    readonly __wbg_set_eventview_restrictedChannelParentId: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_sender: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_sentAtMs: (a: number, b: number) => void;
     readonly __wbg_set_eventview_text: (a: number, b: number, c: number) => void;
@@ -692,10 +776,12 @@ export interface InitOutput {
     readonly __wbg_set_serverframeview_epochConflict: (a: number, b: number) => void;
     readonly __wbg_set_serverframeview_errorCode: (a: number, b: number) => void;
     readonly __wbg_set_serverframeview_errorMessage: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_serverframeview_exactRosterSends: (a: number, b: number) => void;
     readonly __wbg_set_serverframeview_keyPackages: (a: number, b: number) => void;
     readonly __wbg_set_serverframeview_kind: (a: number, b: number, c: number) => void;
     readonly __wbg_set_serverframeview_messageId: (a: number, b: number, c: number) => void;
     readonly __wbg_set_serverframeview_requestId: (a: number, b: number) => void;
+    readonly __wbg_set_serverframeview_rosterConflict: (a: number, b: number) => void;
     readonly __wbg_set_serverframeview_welcome: (a: number, b: number) => void;
     readonly __wbg_set_stagedview_commit: (a: number, b: number, c: number) => void;
     readonly __wbg_set_stagedview_commitHash: (a: number, b: number, c: number) => void;
@@ -737,12 +823,16 @@ export interface InitOutput {
     readonly coreclient_sendDeletion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly coreclient_sendDeviceSync: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly coreclient_sendGroupInfo: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number) => [number, number, number, number];
+    readonly coreclient_sendGroupTopic: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
+    readonly coreclient_sendGroupTopicAttestation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
+    readonly coreclient_sendGroupTopicRequest: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
     readonly coreclient_sendLiveLocation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
     readonly coreclient_sendLocality: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number, number, number];
     readonly coreclient_sendLocation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
     readonly coreclient_sendProfile: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly coreclient_sendReaction: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number, number];
     readonly coreclient_sendReceipt: (a: number, b: number, c: number, d: number, e: any, f: number, g: number, h: number) => [number, number, number, number];
+    readonly coreclient_sendRestrictedChannelInfo: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly coreclient_sendText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly coreclient_sendTyping: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly coreclient_snapshot: (a: number) => [number, number, number, number];
@@ -751,6 +841,7 @@ export interface InitOutput {
     readonly decodeServerFrame: (a: number, b: number) => [number, number, number];
     readonly encodeAck: (a: number, b: number, c: number) => [number, number];
     readonly encodeAuthenticate: (a: number, b: number, c: number) => [number, number];
+    readonly encodeExactRosterSend: (a: number, b: number, c: number, d: any, e: number) => [number, number, number, number];
     readonly encodePing: (a: number) => [number, number];
     readonly encodeQr: (a: number, b: number) => [number, number, number];
     readonly encodeSend: (a: number, b: number, c: number, d: any, e: number, f: any) => [number, number, number, number];

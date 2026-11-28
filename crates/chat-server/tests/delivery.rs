@@ -308,6 +308,38 @@ async fn websocket_requires_authentication(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn failed_initial_backlog_closes_the_authenticated_socket(pool: PgPool) {
+    let server = TestServer::start(pool.clone()).await;
+    let (device, token) = server.register("u5550005557.10").await;
+    server.admit(b"catchup-failure", &[device]).await;
+    let mut sender = server.connect(&token).await;
+    let id = message_id();
+    let queued = Envelope {
+        version: PROTOCOL_VERSION,
+        conversation_id: b"catchup-failure".to_vec(),
+        message_id: id.clone(),
+        content_type: ContentType::Application.into(),
+        ciphertext: b"queued application".to_vec(),
+        ..Default::default()
+    };
+    assert!(send(&mut sender, queued, &[device]).await.accepted);
+    drop(sender);
+    // Make the initial queue read fail without changing its presence or cursor.
+    let corrupt = sqlx::query("UPDATE queued_envelopes SET envelope = $1 WHERE message_id = $2")
+        .bind(&[0xff_u8][..])
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(corrupt.rows_affected(), 1);
+    let mut receiver = server.connect(&token).await;
+    assert!(
+        receiver.closed().await,
+        "failed catch-up must not leave a socket able to answer application Pings"
+    );
+}
+
+#[sqlx::test]
 async fn commit_survives_a_lost_reply(pool: PgPool) {
     let server = TestServer::start(pool).await;
     let (dev, token) = server.register("u5550005555.10").await;

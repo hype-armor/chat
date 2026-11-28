@@ -49,7 +49,7 @@ describe('group selected contacts', () => {
     expect(second.engine['state'].usernames[peer]).toBeUndefined()
   })
 
-  it.each(['unknown', 'blocked', 'request', 'left', 'group', 'self', 'invalid'] as const)(
+  it.each(['unknown', 'blocked', 'request', 'left', 'group', 'channel', 'candidate', 'self', 'invalid'] as const)(
     'rejects %s selected IDs before directory access', async (reason) => {
       const { engine } = setup()
       const conv = engine['state'].conversations[room]
@@ -58,6 +58,8 @@ describe('group selected contacts', () => {
       if (reason === 'request') conv.request = true
       if (reason === 'left') conv.status = 'left'
       if (reason === 'group') { conv.name = 'Group'; conv.admins = [me] }
+      if (reason === 'channel') conv.channelParentId = 'aa'.repeat(16)
+      if (reason === 'candidate') conv.channelInfoCandidate = { parentId: 'aa'.repeat(16), name: 'Private', sender: '' }
       const id = reason === 'self' ? me : reason === 'invalid' ? 'bad' : peer
       await expect(engine.createGroup('Friends', [], [id])).rejects.toThrow(/selected contact/)
       expect(api.devicesOf).not.toHaveBeenCalled()
@@ -81,6 +83,17 @@ describe('group selected contacts', () => {
       return { key_packages: { [peerDevice]: key } }
     })
     await expect(engine.createGroup('Friends', [], [peer])).rejects.toThrow(/selected contact/)
+    expect(startConversation).not.toHaveBeenCalled()
+  })
+
+  it('rechecks whether a contact became a channel binding candidate during lookup', async () => {
+    const { engine, startConversation } = setup()
+    vi.mocked(api.devicesOf).mockImplementationOnce(async () => {
+      engine['state'].conversations[room].channelInfoCandidate = { parentId: 'aa'.repeat(16), name: 'Private', sender: '' }
+      return { devices: { [peer]: [peerDevice] } }
+    })
+    await expect(engine.createGroup('Friends', [], [peer])).rejects.toThrow(/selected contact/)
+    expect(api.claim).not.toHaveBeenCalled()
     expect(startConversation).not.toHaveBeenCalled()
   })
 
@@ -131,7 +144,8 @@ describe('group selected contacts', () => {
   it('does not claim keys for existing accounts, including username aliases', async () => {
     const { engine } = setup()
     const destination = '77'.repeat(16), existing = '88'.repeat(16)
-    engine['state'].conversations[destination] = { id: destination, peers: [existing], name: 'Group', lastAt: 0 }
+    engine['state'].conversations[destination] = { id: destination, peers: [], name: 'Group', lastAt: 0 }
+    engine['core']!.members = () => [makeIdentity(me, myDevice), makeIdentity(existing, '66'.repeat(16))]
     vi.mocked(api.lookup).mockResolvedValueOnce({ account_id: existing, device_ids: [] })
     const added = vi.fn(() => ({ commit: new Uint8Array([1]), commitHash: new Uint8Array([2]), welcome: new Uint8Array([3]) }))
     engine['core']!.addMembers = added as unknown as NonNullable<Engine['core']>['addMembers']
@@ -143,7 +157,10 @@ describe('group selected contacts', () => {
 
   it('does not query or claim a selected existing contact', async () => {
     const { engine } = setup()
-    await expect(engine.addMembers(room, ['bob.01'], [peer])).rejects.toThrow(/already/)
+    const destination = '77'.repeat(16)
+    engine['state'].conversations[destination] = { id: destination, peers: [], name: 'Group', lastAt: 0 }
+    engine['core']!.members = () => [makeIdentity(me, myDevice), makeIdentity(peer, peerDevice)]
+    await expect(engine.addMembers(destination, ['bob.01'], [peer])).rejects.toThrow(/already/)
     expect(api.devicesOf).not.toHaveBeenCalled()
     expect(api.claim).not.toHaveBeenCalled()
   })
@@ -155,10 +172,24 @@ describe('group selected contacts', () => {
     await expect(engine.createGroup('Full', ids.map((_, i) => String(i)))).rejects.toThrow(/limited/)
     expect(api.claim).not.toHaveBeenCalled()
     const destination = '77'.repeat(16)
-    engine['state'].conversations[destination] = { id: destination, peers: ids.slice(0, 49), name: 'Group', lastAt: 0 }
+    engine['state'].conversations[destination] = { id: destination, peers: [], name: 'Group', lastAt: 0 }
+    engine['core']!.members = () => [makeIdentity(me, myDevice), ...ids.slice(0, 49).map((id) => makeIdentity(id, peerDevice))]
     await expect(engine.addMembers(destination, [], [peer])).rejects.toThrow(/limited/)
     expect(api.devicesOf).not.toHaveBeenCalled()
     expect(api.claim).not.toHaveBeenCalled()
+  })
+
+  it('counts unique roster accounts rather than stale peers or multiple devices', async () => {
+    const { engine } = setup()
+    const destination = '77'.repeat(16), existing = '88'.repeat(16)
+    const stale = Array.from({ length: 49 }, (_, i) => (i + 100).toString(16).padStart(32, '0'))
+    engine['state'].conversations[destination] = { id: destination, peers: stale, name: 'Group', lastAt: 0 }
+    engine['core']!.members = () => [makeIdentity(me, myDevice), makeIdentity(existing, '66'.repeat(16)), makeIdentity(existing, '67'.repeat(16))]
+    const added = vi.fn(() => ({ commit: new Uint8Array([1]), commitHash: new Uint8Array([2]), welcome: new Uint8Array([3]) }))
+    engine['core']!.addMembers = added as unknown as NonNullable<Engine['core']>['addMembers']
+    engine['sendCommit'] = vi.fn<Engine['sendCommit']>(async () => 'accepted')
+    await engine.addMembers(destination, [], [peer])
+    expect(added).toHaveBeenCalledOnce()
   })
 
   it('claims at most 200 devices per request and verifies every package', async () => {

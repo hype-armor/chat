@@ -51,10 +51,28 @@ function Running() {
     return unsubscribe
   }, [core])
 
+  if (view.phase === 'waiting-for-tab' || view.phase === 'startup-error') {
+    return (
+      <>
+        <UpdateBanner />
+        <main className="onboarding">
+          <h1>Chat</h1>
+          {view.phase === 'waiting-for-tab' ? (
+            <p role="status">Another Chat tab is open. Close it to continue here.</p>
+          ) : (
+            <p role="alert">The app couldn't start: {view.message}</p>
+          )}
+        </main>
+      </>
+    )
+  }
+
+  const canUseDiagnostics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS !== 'true' || view.phase !== 'loading'
+  const diagnosticsOpen = canUseDiagnostics && showDiagnostics
   return (
     <CoreContext.Provider value={core}>
       <UpdateBanner />
-      <div hidden={showDiagnostics}>
+      <div hidden={diagnosticsOpen}>
         {failed && (
           <p className="error center" role="alert">
             The app couldn't start: {failed}
@@ -62,7 +80,7 @@ function Running() {
         )}
         {view.phase === 'loading' && !failed && <p className="muted center">Loading…</p>}
         {view.phase === 'signed-out' && <Onboarding core={core} notice={view.notice} />}
-        {(view.phase !== 'ready' || failed) && (
+        {canUseDiagnostics && (view.phase !== 'ready' || failed) && (
           <p className="center">
             <button type="button" className="link small" onClick={() => setShowDiagnostics(true)}>
               Diagnostics
@@ -74,11 +92,11 @@ function Running() {
         <Chat
           core={core}
           view={view}
-          showDiagnostics={showDiagnostics}
+          showDiagnostics={diagnosticsOpen}
           onDiagnostics={() => setShowDiagnostics(true)}
         />
       )}
-      {showDiagnostics && (
+      {diagnosticsOpen && (
         <main>
           <button
             type="button"

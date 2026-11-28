@@ -2,8 +2,9 @@
 
 use chat_proto::v1::{
     Ack, Attachment, Authenticate, Call, ClientFrame, Content, ContentType, Deletion, DeviceSync,
-    Envelope, GroupInfo, LiveLocation, Locality, Location, Ping, Profile, Reaction, Receipt,
-    SendEnvelope, ServerFrame, Text, Typing, client_frame, content, receipt, server_frame,
+    Envelope, GroupInfo, GroupTopic, GroupTopicAttestation, GroupTopicRequest, LiveLocation,
+    Locality, Location, Ping, Profile, Reaction, Receipt, RestrictedChannelInfo, SendEnvelope,
+    ServerFrame, Text, Typing, client_frame, content, receipt, server_frame,
 };
 use js_sys::{Array, Uint8Array};
 use prost::Message;
@@ -210,7 +211,8 @@ pub struct AddedView {
 }
 
 /// A received envelope, flattened for JavaScript. `kind` is one of
-/// `message`, `joined`, `epoch`, `proposal`, `ignored`.
+/// `message`, `joined`, `epoch`, `proposal`, `groupTopic`,
+/// `groupTopicRequest`, `groupTopicAttestation`, `restrictedChannelInfo`, `ignored`.
 #[wasm_bindgen]
 pub struct EventView {
     #[wasm_bindgen(getter_with_clone)]
@@ -225,6 +227,25 @@ pub struct EventView {
     pub text: Option<String>,
     #[wasm_bindgen(getter_with_clone)]
     pub reaction: Option<Vec<u8>>,
+    /// Topic content is authenticated by MLS, but is not yet accepted as state.
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicText)]
+    pub group_topic_text: Option<String>,
+    #[wasm_bindgen(js_name = groupTopicClock)]
+    pub group_topic_clock: Option<f64>,
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicRecoveryId)]
+    pub group_topic_recovery_id: Option<Vec<u8>>,
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicRecoveryTarget)]
+    pub group_topic_recovery_target: Option<Vec<u8>>,
+    /// Claimed original ordering identity. `sender` is the authenticated attester.
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicOriginalAuthor)]
+    pub group_topic_original_author: Option<Vec<u8>>,
+    /// Unaccepted encrypted association. The worker must independently authorize it.
+    #[wasm_bindgen(getter_with_clone, js_name = restrictedChannelParentId)]
+    pub restricted_channel_parent_id: Option<Vec<u8>>,
+    #[wasm_bindgen(getter_with_clone, js_name = restrictedChannelName)]
+    pub restricted_channel_name: Option<String>,
+    #[wasm_bindgen(js_name = restrictedChannelNameRevision)]
+    pub restricted_channel_name_revision: Option<u32>,
     #[wasm_bindgen(getter_with_clone, js_name = deletionTarget)]
     pub deletion_target: Option<Vec<u8>>,
     #[wasm_bindgen(getter_with_clone, js_name = deletionTargetHash)]
@@ -350,6 +371,10 @@ pub struct LocationView {
     pub label: String,
 }
 
+fn valid_restricted_channel_info(channel_id: &[u8], parent_id: &[u8], name: &str) -> bool {
+    channel_id.len() == 16 && parent_id.len() == 16 && channel_id != parent_id && name.len() <= 512
+}
+
 impl EventView {
     fn new(kind: &str, conversation_id: Vec<u8>) -> Self {
         Self {
@@ -359,6 +384,14 @@ impl EventView {
             sent_at_ms: 0.0,
             text: None,
             reaction: None,
+            group_topic_text: None,
+            group_topic_clock: None,
+            group_topic_recovery_id: None,
+            group_topic_recovery_target: None,
+            group_topic_original_author: None,
+            restricted_channel_parent_id: None,
+            restricted_channel_name: None,
+            restricted_channel_name_revision: None,
             deletion_target: None,
             deletion_target_hash: None,
             deletion_target_author: None,
@@ -911,6 +944,138 @@ impl CoreClient {
         )
     }
 
+    /// Encodes an encrypted topic update. The worker must not enable sending until
+    /// state persistence, recovery, and compatibility are implemented and reviewed.
+    #[wasm_bindgen(js_name = sendGroupTopic)]
+    pub fn send_group_topic(
+        &mut self,
+        conversation_id: &[u8],
+        text: String,
+        clock: f64,
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        let clock = exact_timestamp(clock).ok_or_else(|| JsError::new("invalid topic clock"))?;
+        if conversation_id.len() != 16
+            || message_id.len() != 16
+            || text.len() > 512
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid group topic"));
+        }
+        self.send(
+            conversation_id,
+            sent_at_ms,
+            content::Body::GroupTopic(GroupTopic { text, clock }),
+            message_id,
+        )
+    }
+
+    /// Encrypts a structurally valid recovery request. The worker must bound
+    /// attempts and validate the selected responder against current membership.
+    #[wasm_bindgen(js_name = sendGroupTopicRequest)]
+    pub fn send_group_topic_request(
+        &mut self,
+        conversation_id: &[u8],
+        request_id: Vec<u8>,
+        responder_device: Vec<u8>,
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        let request = GroupTopicRequest {
+            request_id,
+            responder_device,
+        };
+        if !crate::group_topic::valid_request(&request)
+            || conversation_id.len() != 16
+            || message_id.len() != 16
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid topic request"));
+        }
+        self.send(
+            conversation_id,
+            sent_at_ms,
+            content::Body::GroupTopicRequest(request),
+            message_id,
+        )
+    }
+
+    /// Encrypts one current-state attestation. This does not prove the claimed
+    /// original authorship. An absent state is invalid, not an explicit clear.
+    #[wasm_bindgen(js_name = sendGroupTopicAttestation)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_group_topic_attestation(
+        &mut self,
+        conversation_id: &[u8],
+        request_id: Vec<u8>,
+        recipient_device: Vec<u8>,
+        text: String,
+        clock: f64,
+        original_author: &[u8],
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        let clock = exact_timestamp(clock).ok_or_else(|| JsError::new("invalid topic clock"))?;
+        if original_author.len() != 32 {
+            return Err(JsError::new("invalid topic ordering identity"));
+        }
+        let (account, device) = original_author.split_at(16);
+        let attestation = GroupTopicAttestation {
+            request_id,
+            recipient_device,
+            state: Some(chat_proto::v1::GroupTopicState {
+                text,
+                clock,
+                original_author_account: account.to_vec(),
+                original_author_device: device.to_vec(),
+            }),
+        };
+        if !crate::group_topic::valid_attestation(&attestation)
+            || conversation_id.len() != 16
+            || message_id.len() != 16
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid topic attestation"));
+        }
+        self.send(
+            conversation_id,
+            sent_at_ms,
+            content::Body::GroupTopicAttestation(attestation),
+            message_id,
+        )
+    }
+
+    /// Encrypts channel metadata only in the child MLS conversation. The worker
+    /// must authorize the sender and verify parent/channel membership before use.
+    #[wasm_bindgen(js_name = sendRestrictedChannelInfo)]
+    pub fn send_restricted_channel_info(
+        &mut self,
+        channel_id: &[u8],
+        parent_id: &[u8],
+        name: String,
+        name_revision: u32,
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        if !valid_restricted_channel_info(channel_id, parent_id, &name)
+            || message_id.len() != 16
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid restricted channel info"));
+        }
+        self.send(
+            channel_id,
+            sent_at_ms,
+            content::Body::RestrictedChannelInfo(RestrictedChannelInfo {
+                parent_conversation_id: parent_id.to_vec(),
+                name,
+                name_revision,
+            }),
+            message_id,
+        )
+    }
+
     /// Durable reaction updates use the existing MLS envelope and sender authentication.
     #[wasm_bindgen(js_name = sendReaction)]
     #[allow(clippy::too_many_arguments)]
@@ -1157,6 +1322,7 @@ impl CoreClient {
                 let mut view = EventView::new("message", conversation_id);
                 view.sender = sender;
                 view.sent_at_ms = content.sent_at_ms as f64;
+                let valid_topic_control = crate::group_topic::valid_control_context(&content);
                 if matches!(
                     &content.body,
                     Some(
@@ -1263,7 +1429,66 @@ impl CoreClient {
                             .flatten()
                             .collect();
                     }
-                    None => view.kind = "ignored".to_owned(),
+                    Some(content::Body::GroupTopic(topic)) => {
+                        // Keep invalid clocks out of the JavaScript number boundary.
+                        if topic.text.len() <= 512
+                            && (1..=9_007_199_254_740_991).contains(&topic.clock)
+                        {
+                            view.kind = "groupTopic".to_owned();
+                            view.group_topic_text = Some(topic.text);
+                            view.group_topic_clock = Some(topic.clock as f64);
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::RestrictedChannelInfo(info)) => {
+                        if valid_restricted_channel_info(
+                            &view.conversation_id,
+                            &info.parent_conversation_id,
+                            &info.name,
+                        ) && (1..=9_007_199_254_740_991).contains(&content.sent_at_ms)
+                        {
+                            view.kind = "restrictedChannelInfo".to_owned();
+                            view.restricted_channel_parent_id = Some(info.parent_conversation_id);
+                            view.restricted_channel_name = Some(info.name);
+                            view.restricted_channel_name_revision = Some(info.name_revision);
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::GroupTopicRequest(ref request)) => {
+                        if crate::group_topic::valid_request(request) && valid_topic_control {
+                            view.kind = "groupTopicRequest".to_owned();
+                            view.group_topic_recovery_id = Some(request.request_id.clone());
+                            view.group_topic_recovery_target =
+                                Some(request.responder_device.clone());
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::GroupTopicAttestation(ref attestation)) => {
+                        if valid_topic_control
+                            && crate::group_topic::valid_attestation(attestation)
+                            && let Some(topic) = &attestation.state
+                        {
+                            view.kind = "groupTopicAttestation".to_owned();
+                            view.group_topic_recovery_id = Some(attestation.request_id.clone());
+                            view.group_topic_recovery_target =
+                                Some(attestation.recipient_device.clone());
+                            view.group_topic_text = Some(topic.text.clone());
+                            view.group_topic_clock = Some(topic.clock as f64);
+                            view.group_topic_original_author = Some(
+                                [
+                                    topic.original_author_account.as_slice(),
+                                    topic.original_author_device.as_slice(),
+                                ]
+                                .concat(),
+                            );
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::Presence(_)) | None => view.kind = "ignored".to_owned(),
                 }
                 view
             }
@@ -1463,6 +1688,329 @@ mod interaction_tests {
     }
 
     #[test]
+    fn topic_bindings_use_mls_sender_and_reject_invalid_bodies() {
+        let sender_id = vec![1; 32];
+        let receiver_id = vec![2; 32];
+        let mut sender = Client::new(Device::new(&sender_id).unwrap());
+        let mut receiver = Client::new(Device::new(&receiver_id).unwrap());
+        let kp = receiver.key_packages(1).unwrap().remove(0);
+        let started = sender
+            .start_conversation(
+                &[JoinPackage {
+                    identity: &receiver_id,
+                    key_package: &kp,
+                }],
+                vec![1; 16],
+            )
+            .unwrap();
+        receiver.receive(&started.welcome).unwrap();
+        let id = started.conversation_id;
+        let mut sender = CoreClient {
+            inner: sender,
+            last_sent_content_hash: None,
+        };
+        let mut receiver = CoreClient {
+            inner: receiver,
+            last_sent_content_hash: None,
+        };
+        let envelope = sender
+            .send_group_topic(&id, String::new(), 7.0, 10.0, vec![2; 16])
+            .unwrap();
+        let event = receiver.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "groupTopic");
+        assert_eq!(event.sender, sender_id);
+        assert_eq!(event.conversation_id, id);
+        assert_eq!(event.group_topic_text.as_deref(), Some(""));
+        assert_eq!(event.group_topic_clock, Some(7.0));
+        assert!(event.content_hash.is_none());
+        for (clock, text) in [
+            (0, "ok".to_owned()),
+            (9_007_199_254_740_992, "ok".to_owned()),
+            (1, "é".repeat(257)),
+        ] {
+            let content = Content {
+                sent_at_ms: 11,
+                reply_to: None,
+                reply_to_hash: None,
+                body: Some(content::Body::GroupTopic(GroupTopic { text, clock })),
+            };
+            let env = sender.inner.send(&id, &content, vec![3; 16]).unwrap();
+            let event = receiver.receive(&env.encode_to_vec()).unwrap();
+            assert_eq!(event.kind, "ignored");
+            assert!(event.group_topic_clock.is_none());
+            assert!(event.group_topic_text.is_none());
+        }
+        let mut receiver = CoreClient::restore(&receiver.snapshot().unwrap()).unwrap();
+        let next = sender
+            .send_text(&id, "next".into(), 12.0, vec![4; 16], None, None)
+            .unwrap();
+        assert_eq!(
+            receiver.receive(&next).unwrap().text.as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn topic_recovery_preserves_attester_and_claimed_original_ordering() {
+        let sender_id = vec![1; 32];
+        let receiver_id = vec![2; 32];
+        let mut sender = Client::new(Device::new(&sender_id).unwrap());
+        let mut receiver = Client::new(Device::new(&receiver_id).unwrap());
+        let kp = receiver.key_packages(1).unwrap().remove(0);
+        let started = sender
+            .start_conversation(
+                &[JoinPackage {
+                    identity: &receiver_id,
+                    key_package: &kp,
+                }],
+                vec![1; 16],
+            )
+            .unwrap();
+        receiver.receive(&started.welcome).unwrap();
+        let id = started.conversation_id;
+        let mut sender = CoreClient {
+            inner: sender,
+            last_sent_content_hash: None,
+        };
+        let mut receiver = CoreClient {
+            inner: receiver,
+            last_sent_content_hash: None,
+        };
+        let request = GroupTopicRequest {
+            request_id: vec![7; 16],
+            responder_device: sender_id.clone(),
+        };
+        let envelope = receiver
+            .send_group_topic_request(
+                &id,
+                request.request_id.clone(),
+                request.responder_device.clone(),
+                10.0,
+                vec![2; 16],
+            )
+            .unwrap();
+        let event = sender.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "groupTopicRequest");
+        assert_eq!(event.sender, receiver_id);
+        assert_eq!(
+            event.group_topic_recovery_id,
+            Some(request.request_id.clone())
+        );
+        assert_eq!(
+            event.group_topic_recovery_target,
+            Some(request.responder_device)
+        );
+        assert!(event.content_hash.is_none());
+        let attestation = GroupTopicAttestation {
+            request_id: request.request_id,
+            recipient_device: receiver_id,
+            state: Some(chat_proto::v1::GroupTopicState {
+                text: String::new(),
+                clock: crate::group_topic::MAX_TOPIC_CLOCK,
+                original_author_account: vec![3; 16],
+                original_author_device: vec![4; 16],
+            }),
+        };
+        let state = attestation.state.as_ref().unwrap();
+        let author = [
+            state.original_author_account.as_slice(),
+            state.original_author_device.as_slice(),
+        ]
+        .concat();
+        let envelope = sender
+            .send_group_topic_attestation(
+                &id,
+                attestation.request_id.clone(),
+                attestation.recipient_device.clone(),
+                state.text.clone(),
+                state.clock as f64,
+                &author,
+                11.0,
+                vec![3; 16],
+            )
+            .unwrap();
+        let event = receiver.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "groupTopicAttestation");
+        assert_eq!(event.sender, sender_id);
+        assert_eq!(event.conversation_id, id);
+        assert_eq!(
+            event.group_topic_recovery_id,
+            Some(attestation.request_id.clone())
+        );
+        assert_eq!(
+            event.group_topic_recovery_target,
+            Some(attestation.recipient_device.clone())
+        );
+        assert_eq!(event.group_topic_original_author, Some(author));
+        assert_eq!(event.group_topic_text.as_deref(), Some(""));
+        assert_eq!(event.group_topic_clock, Some(state.clock as f64));
+        assert!(event.content_hash.is_none());
+        assert!(event.text.is_none());
+        // Malicious authenticated peers can bypass the sending validator.
+        let mut absent = attestation.clone();
+        absent.state = None;
+        let mut bad_clock = attestation.clone();
+        bad_clock.state.as_mut().unwrap().clock = 0;
+        let mut oversized = attestation.clone();
+        oversized.state.as_mut().unwrap().text = "é".repeat(257);
+        let mut bad_author = attestation.clone();
+        bad_author
+            .state
+            .as_mut()
+            .unwrap()
+            .original_author_account
+            .clear();
+        let cases = [
+            (content::Body::GroupTopicAttestation(absent), 12, None),
+            (content::Body::GroupTopicAttestation(bad_clock), 12, None),
+            (content::Body::GroupTopicAttestation(oversized), 12, None),
+            (content::Body::GroupTopicAttestation(bad_author), 12, None),
+            (
+                content::Body::GroupTopicAttestation(attestation.clone()),
+                0,
+                None,
+            ),
+            (
+                content::Body::GroupTopicAttestation(attestation),
+                12,
+                Some(vec![1; 16]),
+            ),
+            (
+                content::Body::GroupTopicRequest(GroupTopicRequest::default()),
+                12,
+                None,
+            ),
+        ];
+        for (body, sent_at_ms, reply_to) in cases {
+            let content = Content {
+                body: Some(body),
+                sent_at_ms,
+                reply_to,
+                reply_to_hash: None,
+            };
+            let env = sender.inner.send(&id, &content, vec![4; 16]).unwrap();
+            let event = receiver.receive(&env.encode_to_vec()).unwrap();
+            assert_eq!(event.kind, "ignored");
+            assert!(event.group_topic_recovery_id.is_none());
+            assert!(event.group_topic_recovery_target.is_none());
+            assert!(event.group_topic_original_author.is_none());
+            assert!(event.group_topic_text.is_none());
+            assert!(event.content_hash.is_none());
+        }
+        let mut receiver = CoreClient::restore(&receiver.snapshot().unwrap()).unwrap();
+        let next = sender
+            .send_text(&id, "next".into(), 13.0, vec![5; 16], None, None)
+            .unwrap();
+        assert_eq!(
+            receiver.receive(&next).unwrap().text.as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
+    fn restricted_channel_info_validates_ids_and_utf8_bytes() {
+        assert!(valid_restricted_channel_info(&[1; 16], &[2; 16], ""));
+        assert!(valid_restricted_channel_info(
+            &[1; 16],
+            &[2; 16],
+            &"é".repeat(256)
+        ));
+        assert!(!valid_restricted_channel_info(&[1; 15], &[2; 16], "ok"));
+        assert!(!valid_restricted_channel_info(&[1; 16], &[2; 17], "ok"));
+        assert!(!valid_restricted_channel_info(&[1; 16], &[1; 16], "ok"));
+        assert!(!valid_restricted_channel_info(
+            &[1; 16],
+            &[2; 16],
+            &"é".repeat(257)
+        ));
+    }
+
+    #[test]
+    fn restricted_channel_info_uses_authenticated_context_and_preserves_ratchet() {
+        let sender_id = vec![1; 32];
+        let receiver_id = vec![2; 32];
+        let mut sender = Client::new(Device::new(&sender_id).unwrap());
+        let mut receiver = Client::new(Device::new(&receiver_id).unwrap());
+        let kp = receiver.key_packages(1).unwrap().remove(0);
+        let started = sender
+            .start_conversation(
+                &[JoinPackage {
+                    identity: &receiver_id,
+                    key_package: &kp,
+                }],
+                vec![1; 16],
+            )
+            .unwrap();
+        receiver.receive(&started.welcome).unwrap();
+        let id = started.conversation_id;
+        let parent = if id == vec![9; 16] {
+            vec![8; 16]
+        } else {
+            vec![9; 16]
+        };
+        let mut sender = CoreClient {
+            inner: sender,
+            last_sent_content_hash: None,
+        };
+        let mut receiver = CoreClient {
+            inner: receiver,
+            last_sent_content_hash: None,
+        };
+        let envelope = sender
+            .send_restricted_channel_info(&id, &parent, "private name".into(), 7, 10.0, vec![2; 16])
+            .unwrap();
+        let event = receiver.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "restrictedChannelInfo");
+        assert_eq!(event.conversation_id, id);
+        assert_eq!(event.sender, sender_id);
+        assert_eq!(event.restricted_channel_parent_id, Some(parent.clone()));
+        assert_eq!(
+            event.restricted_channel_name.as_deref(),
+            Some("private name")
+        );
+        assert_eq!(event.restricted_channel_name_revision, Some(7));
+        assert!(event.group_name.is_none());
+        assert!(event.group_admins.is_empty());
+        assert!(event.content_hash.is_none());
+        assert!(event.text.is_none());
+        assert!(sender.last_sent_content_hash().is_none());
+        for (parent_conversation_id, name, sent_at_ms) in [
+            (vec![3; 15], "ok".into(), 11),
+            (vec![3; 17], "ok".into(), 11),
+            (id.clone(), "ok".into(), 11),
+            (parent.clone(), "é".repeat(257), 11),
+            (parent.clone(), "ok".into(), 0),
+            (parent.clone(), "ok".into(), 9_007_199_254_740_992),
+        ] {
+            let content = Content {
+                sent_at_ms,
+                reply_to: None,
+                reply_to_hash: None,
+                body: Some(content::Body::RestrictedChannelInfo(
+                    RestrictedChannelInfo {
+                        parent_conversation_id,
+                        name,
+                        name_revision: 7,
+                    },
+                )),
+            };
+            let env = sender.inner.send(&id, &content, vec![3; 16]).unwrap();
+            let event = receiver.receive(&env.encode_to_vec()).unwrap();
+            assert_eq!(event.kind, "ignored");
+            assert!(event.restricted_channel_parent_id.is_none());
+            assert!(event.restricted_channel_name.is_none());
+        }
+        let mut receiver = CoreClient::restore(&receiver.snapshot().unwrap()).unwrap();
+        let next = sender
+            .send_text(&id, "next".into(), 12.0, vec![4; 16], None, None)
+            .unwrap();
+        assert_eq!(
+            receiver.receive(&next).unwrap().text.as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
     fn outgoing_replies_require_an_identifier_and_hash_together() {
         assert!(valid_reply_metadata(None, None));
         assert!(valid_reply_metadata(Some(&[1; 16]), Some(&[2; 32])));
@@ -1582,6 +2130,26 @@ pub fn encode_send(
     Ok(client_frame(request_id, client_frame::Body::Send(send)))
 }
 
+/// Require an exact current epoch and recipient set. Use only after the
+/// authenticated relay advertises support on this connection.
+#[wasm_bindgen(js_name = encodeExactRosterSend)]
+pub fn encode_exact_roster_send(
+    request_id: u32,
+    envelope: &[u8],
+    recipients: &Array,
+    silent: bool,
+) -> Result<Vec<u8>, JsError> {
+    let envelope = Envelope::decode(envelope).map_err(|e| JsError::new(&e.to_string()))?;
+    let send = SendEnvelope {
+        envelope: Some(envelope),
+        recipient_devices: array_bytes(recipients),
+        silent,
+        require_exact_roster: true,
+        ..Default::default()
+    };
+    Ok(client_frame(request_id, client_frame::Body::Send(send)))
+}
+
 /// A commit plus the welcome for the members it adds; the server accepts
 /// both together (ADR-0017).
 #[wasm_bindgen(js_name = encodeSendWithWelcome)]
@@ -1601,6 +2169,7 @@ pub fn encode_send_with_welcome(
         welcome_recipients: array_bytes(welcome_recipients),
         silent: false,
         members: array_bytes(members),
+        require_exact_roster: false,
     };
     Ok(client_frame(request_id, client_frame::Body::Send(send)))
 }
@@ -1638,6 +2207,11 @@ pub struct ServerFrameView {
     pub accepted: bool,
     #[wasm_bindgen(js_name = epochConflict)]
     pub epoch_conflict: bool,
+    #[wasm_bindgen(js_name = rosterConflict)]
+    pub roster_conflict: bool,
+    /// `auth`: this relay supports conditional application sends.
+    #[wasm_bindgen(js_name = exactRosterSends)]
+    pub exact_roster_sends: bool,
     #[wasm_bindgen(js_name = errorCode)]
     pub error_code: u32,
     #[wasm_bindgen(getter_with_clone, js_name = errorMessage)]
@@ -1660,6 +2234,8 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
         welcome: false,
         accepted: false,
         epoch_conflict: false,
+        roster_conflict: false,
+        exact_roster_sends: false,
         error_code: 0,
         error_message: String::new(),
         key_packages: 0,
@@ -1670,6 +2246,7 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
             view.kind = "auth".to_owned();
             view.device_id = a.device_id;
             view.key_packages = a.key_packages;
+            view.exact_roster_sends = a.exact_roster_sends;
         }
         Some(server_frame::Body::Deliver(env)) => {
             view.kind = "deliver".to_owned();
@@ -1682,6 +2259,7 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
             view.kind = "send_result".to_owned();
             view.accepted = r.accepted;
             view.epoch_conflict = r.epoch_conflict;
+            view.roster_conflict = r.roster_conflict;
         }
         Some(server_frame::Body::Pong(_)) => view.kind = "pong".to_owned(),
         Some(server_frame::Body::Error(e)) => {

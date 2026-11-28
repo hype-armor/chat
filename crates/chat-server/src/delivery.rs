@@ -30,6 +30,8 @@ pub enum SendOutcome {
     /// Another commit already advanced this group's epoch; the sender must
     /// process it and retry on the new epoch.
     EpochConflict,
+    /// The exact-roster send does not match a known epoch and its device set.
+    RosterConflict,
 }
 
 pub fn parse_recipients(raw: &[Vec<u8>], allow_empty: bool) -> Result<Vec<Uuid>, ApiError> {
@@ -94,6 +96,7 @@ pub struct Send<'a> {
     /// Raw `members` of a commit: the devices it leaves in the conversation.
     /// Empty means the commit changes no membership.
     pub members: &'a [Vec<u8>],
+    pub require_exact_roster: bool,
 }
 
 /// Welcomes may only go to devices whose key packages the sender claimed
@@ -106,6 +109,8 @@ const CLAIM_VALID_DAYS: i32 = 7;
 ///   member) or come from a member, and only reaches devices the sender
 ///   claimed key packages for; its recipients become members;
 /// - every other envelope must come from a member and go to members;
+/// - exact-roster application envelopes must name the recorded epoch and all
+///   current member devices other than the sender;
 /// - handshake messages are accepted only if they build on the group's
 ///   current epoch, so every member applies the same sequence of commits;
 /// - a commit that carries the members after it replaces the membership
@@ -113,6 +118,15 @@ const CLAIM_VALID_DAYS: i32 = 7;
 pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutcome, ApiError> {
     let env = req.envelope;
     let content_type = validate(env)?;
+    if req.require_exact_roster
+        && (content_type != ContentType::Application
+            || req.welcome.is_some()
+            || !req.members.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "exact roster requires a plain application envelope",
+        ));
+    }
     if let Some((welcome, _)) = req.welcome
         && (content_type != ContentType::Handshake
             || validate(welcome)? != ContentType::Welcome
@@ -123,17 +137,56 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
         ));
     }
     let welcome_recipients = req.welcome.map_or(&[][..], |(_, r)| r);
-    let mut tx = db.begin().await?;
+    let conversation = &env.conversation_id;
+    let changes_group = matches!(content_type, ContentType::Welcome | ContentType::Handshake);
+    let fences_group = changes_group || req.require_exact_roster;
+    let mut tx = if fences_group {
+        // Take a fresh snapshot after the advisory lock or a device lock
+        // wait, even when PostgreSQL has a different database default.
+        db.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?
+    } else {
+        db.begin().await?
+    };
+    if fences_group {
+        // Serialize exact-roster checks with all sends that can change the
+        // epoch or membership, even before the first epoch or member exists.
+        // Take this lock before any device row lock. Device/account deletion
+        // does not take it: the locked sender/recipient rows fence FK cascades.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('delivery:' || encode($1, 'hex'), 1))",
+        )
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let stated_members = if content_type == ContentType::Handshake && !req.members.is_empty() {
+        let members = parse_members(req.members)?;
+        if !members.contains(&req.sender) {
+            return Err(ApiError::BadRequest(
+                "the members after a commit must include the sender",
+            ));
+        }
+        Some(members)
+    } else {
+        None
+    };
 
-    let all: Vec<Uuid> = req
+    let queue_targets: Vec<Uuid> = req
         .recipients
         .iter()
         .chain(welcome_recipients)
         .copied()
         .collect();
-    let mut unique = all.clone();
-    unique.sort_unstable();
-    unique.dedup();
+    let mut lock_devices = queue_targets.clone();
+    if fences_group {
+        // Include the sender before sorting, not after locking recipients.
+        // Standalone welcomes and commits may also write membership FKs.
+        lock_devices.push(req.sender);
+        lock_devices.extend(stated_members.iter().flatten());
+    }
+    lock_devices.sort_unstable();
+    lock_devices.dedup();
     // Locking the recipients (in a fixed order, so concurrent sends cannot
     // deadlock) serialises sends to the same device until commit. Their
     // queue_ids then become visible in increasing order, which the
@@ -143,7 +196,7 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
         "SELECT device_id FROM devices WHERE device_id = ANY($1)
          ORDER BY device_id FOR NO KEY UPDATE",
     )
-    .bind(&unique)
+    .bind(&lock_devices)
     .fetch_all(&mut *tx)
     .await?;
     // Devices removed since the sender last updated its groups are dropped
@@ -163,7 +216,9 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
         .collect();
     let recipients = recipients.as_slice();
 
-    let conversation = &env.conversation_id;
+    if fences_group && !existing.contains(&req.sender) {
+        return Err(ApiError::Unauthorized("unknown sender device"));
+    }
     let (sender_is_member, conversation_exists): (bool, bool) = sqlx::query_as(
         "SELECT bool_or(device_id = $2) IS TRUE, count(*) > 0
          FROM conversation_members WHERE conversation_id = $1",
@@ -186,19 +241,77 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
             .await?;
         add_members(&mut tx, conversation, &[req.sender]).await?;
         add_members(&mut tx, conversation, recipients).await?;
+        if !conversation_exists && let Some(epoch) = recorded_epoch(env.epoch) {
+            // The first standalone welcome carries the post-add epoch. An
+            // existing conversation's standalone welcome must never reset it.
+            // An empty hash means there is no commit for recovery to report.
+            sqlx::query(
+                "INSERT INTO group_epochs (group_id, epoch, last_commit_hash)
+                 VALUES ($1, $2, ''::bytea) ON CONFLICT (group_id) DO NOTHING",
+            )
+            .bind(conversation)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await?;
+        }
     } else {
         if !sender_is_member {
             return Err(ApiError::Forbidden("not a member of this conversation"));
         }
-        let (members,): (i64,) = sqlx::query_as(
+        if req.require_exact_roster {
+            // Compare the original set, not the filtered recipients. A device
+            // deleted before the comparison is a conflict, not a partial send.
+            let roster: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT device_id FROM conversation_members
+                 WHERE conversation_id = $1 AND device_id <> $2 ORDER BY device_id LIMIT $3",
+            )
+            .bind(conversation)
+            .bind(req.sender)
+            .bind((MAX_RECIPIENTS + 1) as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+            let epoch: Option<i64> =
+                sqlx::query_scalar("SELECT epoch FROM group_epochs WHERE group_id = $1")
+                    .bind(conversation)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if roster != req.recipients
+                || epoch.and_then(|e| u64::try_from(e).ok()) != Some(env.epoch)
+            {
+                return Ok(SendOutcome::RosterConflict);
+            }
+        } else {
+            let (members,): (i64,) = sqlx::query_as(
             "SELECT count(*) FROM conversation_members WHERE conversation_id = $1 AND device_id = ANY($2)",
         )
         .bind(conversation)
         .bind(recipients)
         .fetch_one(&mut *tx)
         .await?;
-        if members != recipients.len() as i64 {
-            return Err(ApiError::Forbidden("recipient is not in this conversation"));
+            if members != recipients.len() as i64 {
+                return Err(ApiError::Forbidden("recipient is not in this conversation"));
+            }
+        }
+    }
+
+    if req.require_exact_roster {
+        // A conditional application send must not evict a preceding commit
+        // or message. Device locks serialize these checks with other sends.
+        let full: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM unnest($1::uuid[]) AS target(device_id)
+                 WHERE EXISTS (
+                     SELECT 1 FROM queued_envelopes WHERE recipient_device_id = target.device_id
+                     ORDER BY queue_id DESC OFFSET $2 LIMIT 1
+                 )
+             )",
+        )
+        .bind(recipients)
+        .bind(caps.queue_rows_per_device.max(1) - 1)
+        .fetch_one(&mut *tx)
+        .await?;
+        if full {
+            return Err(ApiError::TooManyRequests("a recipient queue is full"));
         }
     }
 
@@ -207,35 +320,12 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
         require_claims(&mut tx, req.sender, recipients).await?;
     }
 
-    // The members a commit leaves in the conversation, when the sender states
-    // them. Parsed before the epoch moves, so a bad list fails the same way
-    // on every epoch.
-    let members = if content_type == ContentType::Handshake && !req.members.is_empty() {
-        let members = parse_members(req.members)?;
-        if !members.contains(&req.sender) {
-            return Err(ApiError::BadRequest(
-                "the members after a commit must include the sender",
-            ));
-        }
-        // A device the server no longer has (removed, or replaced by a
-        // restore) cannot be a member: drop it instead of failing the commit,
-        // because the committer's local group still lists it.
-        let known: Vec<(Uuid,)> =
-            sqlx::query_as("SELECT device_id FROM devices WHERE device_id = ANY($1)")
-                .bind(members.as_slice())
-                .fetch_all(&mut *tx)
-                .await?;
-        let known: Vec<Uuid> = known.into_iter().map(|(d,)| d).collect();
-        let members: Vec<Uuid> = members.into_iter().filter(|d| known.contains(d)).collect();
-        if !members.contains(&req.sender) {
-            return Err(ApiError::BadRequest(
-                "the members after a commit must include the sender",
-            ));
-        }
-        Some(members)
-    } else {
-        None
-    };
+    // A device the server no longer has (removed or replaced by restore)
+    // cannot be a member, even if the committer's local group still lists it.
+    let members = stated_members.map(|mut members| {
+        members.retain(|d| existing.contains(d));
+        members
+    });
 
     if content_type == ContentType::Handshake {
         let epoch =
@@ -310,20 +400,30 @@ pub async fn send(db: &PgPool, caps: &Limits, req: Send<'_>) -> Result<SendOutco
         enqueue(&mut tx, welcome, recipients).await?;
     }
     enqueue(&mut tx, env, recipients).await?;
-    // Hard bound per recipient: the oldest unacked envelopes go first, so a
-    // flood costs the sender its budget and the recipient no newest message.
-    sqlx::query(
-        "DELETE FROM queued_envelopes WHERE queue_id IN (
-             SELECT queue_id FROM queued_envelopes
-             WHERE recipient_device_id = ANY($1)
-             ORDER BY queue_id DESC OFFSET $2)",
-    )
-    .bind(&unique)
-    .bind(caps.queue_rows_per_device.max(1))
-    .execute(&mut *tx)
-    .await?;
+    if !req.require_exact_roster {
+        // Preserve ordinary sends' trimming policy. Trim only actual delivery
+        // targets, with a separate cap for each device.
+        sqlx::query(
+            "DELETE FROM queued_envelopes WHERE queue_id IN (
+                 SELECT old.queue_id FROM (SELECT DISTINCT unnest($1::uuid[]) AS device_id) targets
+                 CROSS JOIN LATERAL (
+                     SELECT queue_id FROM queued_envelopes WHERE recipient_device_id = targets.device_id
+                     ORDER BY queue_id DESC OFFSET $2
+                 ) old)",
+        )
+        .bind(&queue_targets)
+        .bind(caps.queue_rows_per_device.max(1))
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(SendOutcome::Accepted { removed })
+}
+
+// An initial MLS Welcome follows at least one commit. An omitted epoch uses
+// the proto3 default 0. Do not learn an epoch from a legacy or invalid value.
+fn recorded_epoch(epoch: u64) -> Option<i64> {
+    i64::try_from(epoch).ok().filter(|&e| e > 0 && e < i64::MAX)
 }
 
 /// Size of an envelope in KiB, at least 1: the rate-limit table counts units.

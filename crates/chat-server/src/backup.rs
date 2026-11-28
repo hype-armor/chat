@@ -230,7 +230,7 @@ pub async fn upload(
     let key = new_object(account);
     // The old backup remains charged until its physical object is deleted.
     storage::reserve(db, account, &[(key.clone(), declared as i64)]).await?;
-    let size = blobs::stream_to(db, store, &Path::from(key.clone()), declared, body).await?;
+    let size = blobs::stream_to(store, &Path::from(key.clone()), declared, body).await?;
     storage::mark_ready(db, &key).await?;
     // Point the row at the new object, then drop the one it replaced.
     let mut tx = db.begin().await?;
@@ -376,15 +376,15 @@ pub async fn restore(
     .await?;
     // Who to tell, worked out before the old devices (and their
     // memberships) go.
+    let old = devices::lock_account_devices(&mut tx, account).await?;
     let watchers = devices::watchers(&mut tx, account).await?;
-    let old: Vec<(Uuid,)> =
-        sqlx::query_as("DELETE FROM devices WHERE account_id = $1 RETURNING device_id")
-            .bind(account)
-            .fetch_all(&mut *tx)
-            .await?;
+    sqlx::query("DELETE FROM devices WHERE account_id = $1")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     let registered = create_device(&mut tx, account, username, identity_key).await?;
     tx.commit().await?;
-    for (device,) in old {
+    for device in old {
         state.hub.disconnect(&device);
     }
     state.hub.devices_changed(&watchers);

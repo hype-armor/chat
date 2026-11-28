@@ -288,6 +288,21 @@ pub async fn of(
     Ok(Json(AccountDevices { devices }))
 }
 
+/// Lock all devices of an already locked account before deleting or replacing
+/// them. Delivery may lock more than one of these devices in UUID order.
+/// Acquire the same order before any cascade, including the request device.
+pub(crate) async fn lock_account_devices(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+) -> Result<Vec<Uuid>, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT device_id FROM devices WHERE account_id = $1 ORDER BY device_id FOR UPDATE",
+    )
+    .bind(account)
+    .fetch_all(&mut **tx)
+    .await?)
+}
+
 /// Devices to tell when `account`'s devices change: its own and those of
 /// everyone sharing a conversation with it (ADR-0022). Call before
 /// deleting devices, whose memberships go with them.
