@@ -217,6 +217,7 @@ impl Session {
         Ok(Some(server_frame::Body::AuthResult(AuthResult {
             device_id: device.as_bytes().to_vec(),
             key_packages,
+            exact_roster_sends: true,
         })))
     }
 
@@ -285,9 +286,17 @@ async fn send_envelope(
     let envelope = send
         .envelope
         .ok_or(ApiError::BadRequest("missing envelope"))?;
-    // A commit that only adds members to an otherwise empty group has no
-    // other recipients, just the welcome's.
-    let recipients = delivery::parse_recipients(&send.recipient_devices, send.welcome.is_some())?;
+    // A commit may have only welcome recipients. An exact roster can be
+    // empty when the sender is the only current member.
+    let recipients = delivery::parse_recipients(
+        &send.recipient_devices,
+        send.welcome.is_some() || send.require_exact_roster,
+    )?;
+    if send.require_exact_roster
+        && (recipients.len() != send.recipient_devices.len() || !send.welcome_recipients.is_empty())
+    {
+        return Err(ApiError::BadRequest("invalid exact-roster recipient list"));
+    }
     let welcome_recipients = match &send.welcome {
         Some(_) => delivery::parse_recipients(&send.welcome_recipients, false)?,
         None => Vec::new(),
@@ -298,7 +307,7 @@ async fn send_envelope(
     } else {
         welcome_recipients.len()
     };
-    if first_contacts > 0 {
+    if first_contacts > 0 && !send.require_exact_roster {
         let key = format!("welcome:{sender}");
         let limit = state.limits.welcomes_per_day;
         limits::take(db, &key, first_contacts as i32, limit, limits::DAY).await?;
@@ -317,6 +326,7 @@ async fn send_envelope(
             // A commit states the membership it leaves behind (ADR-0035). An
             // empty list leaves the conversation's members unchanged.
             members: &send.members,
+            require_exact_roster: send.require_exact_roster,
         },
     )
     .await?;
@@ -337,6 +347,7 @@ async fn send_envelope(
     Ok(Some(server_frame::Body::SendResult(SendResult {
         accepted: matches!(outcome, SendOutcome::Accepted { .. }),
         epoch_conflict: outcome == SendOutcome::EpochConflict,
+        roster_conflict: outcome == SendOutcome::RosterConflict,
     })))
 }
 

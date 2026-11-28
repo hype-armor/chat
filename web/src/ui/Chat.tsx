@@ -309,6 +309,7 @@ export function Chat({
             memberCount={conversation.memberCount}
             topic={conversation.topic}
             canEditTopic={conversation.canEditTopic}
+            canRequestTopic={conversation.canRequestTopic}
             amAdmin={conversation.amAdmin}
             status={conversation.status}
             peer={conversation.peer}
@@ -930,6 +931,7 @@ function GroupInfo({
   title,
   topic,
   canEditTopic,
+  canRequestTopic,
   amAdmin,
   active,
   memberCount,
@@ -949,6 +951,7 @@ function GroupInfo({
   title: string
   topic?: string
   canEditTopic: boolean
+  canRequestTopic: boolean
   amAdmin: boolean
   active: boolean
   memberCount: number
@@ -1035,7 +1038,7 @@ function GroupInfo({
           </span>
         </form>
       )}
-      <GroupTopic key={id} core={core} id={id} topic={topic} canEdit={canEditTopic} />
+      <GroupTopic key={id} core={core} id={id} topic={topic} canEdit={canEditTopic} canRequest={canRequestTopic} />
       {verifying && (
         <div>
           <button ref={verifyBack} type="button" className="link" onClick={() => setVerifying(undefined)}>← Members</button>
@@ -1254,6 +1257,7 @@ function Conversation({
   memberCount,
   topic,
   canEditTopic,
+  canRequestTopic,
   amAdmin,
   status,
   peer,
@@ -1280,6 +1284,7 @@ function Conversation({
   memberCount: number
   topic?: string
   canEditTopic?: boolean
+  canRequestTopic?: boolean
   amAdmin: boolean
   status: ConversationSummary['status']
   peer?: string
@@ -2028,6 +2033,7 @@ function Conversation({
               memberCount={memberCount}
               topic={topic}
               canEditTopic={canEditTopic === true && active && !request && !blocked}
+              canRequestTopic={canRequestTopic === true && active && !request && !blocked}
               adding={panel === 'add'}
               onAdd={() => setPanel('add')}
               onAdded={() => setPanel(undefined)}

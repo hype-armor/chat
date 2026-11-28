@@ -267,7 +267,10 @@ pub async fn delete(
     .fetch_optional(&mut *tx)
     .await?;
     let (account, username) = row.ok_or(ApiError::Unauthorized("invalid token"))?;
-    lock_deletion_device(&mut tx, account, device).await?;
+    let devices = crate::devices::lock_account_devices(&mut tx, account).await?;
+    if !devices.contains(&device) {
+        return Err(ApiError::Unauthorized("invalid token"));
+    }
     if let Some(secret) = req.authorization {
         let hash = authorization_hash(&secret)?;
         let authorization: Option<(i32,)> = sqlx::query_as(
@@ -308,11 +311,6 @@ pub async fn delete(
     {
         return Err(ApiError::BadRequest("that is not this account's username"));
     }
-    let devices: Vec<(Uuid,)> =
-        sqlx::query_as("SELECT device_id FROM devices WHERE account_id = $1")
-            .bind(account)
-            .fetch_all(&mut *tx)
-            .await?;
     let watchers = crate::devices::watchers(&mut tx, account).await?;
     let backup: Option<(Option<String>,)> =
         sqlx::query_as("SELECT object_key FROM backups WHERE account_id = $1")
@@ -335,7 +333,7 @@ pub async fn delete(
     if let Some(store) = &state.blobs {
         crate::backup::forget_counted(store, db(&state)?, backup.and_then(|(k,)| k)).await;
     }
-    for (device,) in devices {
+    for device in devices {
         state.hub.disconnect(&device);
     }
     state.hub.devices_changed(&watchers);

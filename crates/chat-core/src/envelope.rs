@@ -32,19 +32,29 @@ pub fn seal(
 
 /// Decrypts an envelope. Application payloads come back unpadded.
 pub fn open(conv: &mut Conversation, device: &Device, envelope: &Envelope) -> Result<Received> {
+    open_with_epoch(conv, device, envelope).map(|(received, _)| received)
+}
+
+pub(crate) fn open_with_epoch(
+    conv: &mut Conversation,
+    device: &Device,
+    envelope: &Envelope,
+) -> Result<(Received, u64)> {
     if envelope.version != PROTOCOL_VERSION {
         return Err(Error::Malformed("unsupported protocol version"));
     }
     if envelope.conversation_id != conv.id() {
         return Err(Error::Malformed("envelope is for another conversation"));
     }
-    match conv.receive(device, &envelope.ciphertext)? {
-        Received::Application { sender, data } => Ok(Received::Application {
+    let (received, epoch) = conv.receive_with_epoch(device, &envelope.ciphertext)?;
+    let received = match received {
+        Received::Application { sender, data } => Received::Application {
             sender,
             data: padding::unpad(&data)?.to_vec(),
-        }),
-        other => Ok(other),
-    }
+        },
+        other => other,
+    };
+    Ok((received, epoch))
 }
 
 pub fn encode(envelope: &Envelope) -> Vec<u8> {

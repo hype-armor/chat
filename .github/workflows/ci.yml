@@ -241,6 +241,11 @@ jobs:
         env:
           PW_ALL_BROWSERS: "1"
           CI: "1"
+      - name: Opt-in topic tab ownership (Chromium, Firefox, WebKit)
+        run: pnpm --filter web exec playwright test --config playwright.topic-tabs.config.ts --output=test-results/topic-tabs
+        env:
+          PW_ALL_BROWSERS: "1"
+          CI: "1"
       - name: Start PostgreSQL for messaging e2e tests
         run: |
           docker run -d --name postgres -p 5432:5432 \

@@ -376,15 +376,15 @@ pub async fn restore(
     .await?;
     // Who to tell, worked out before the old devices (and their
     // memberships) go.
+    let old = devices::lock_account_devices(&mut tx, account).await?;
     let watchers = devices::watchers(&mut tx, account).await?;
-    let old: Vec<(Uuid,)> =
-        sqlx::query_as("DELETE FROM devices WHERE account_id = $1 RETURNING device_id")
-            .bind(account)
-            .fetch_all(&mut *tx)
-            .await?;
+    sqlx::query("DELETE FROM devices WHERE account_id = $1")
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     let registered = create_device(&mut tx, account, username, identity_key).await?;
     tx.commit().await?;
-    for (device,) in old {
+    for device in old {
         state.hub.disconnect(&device);
     }
     state.hub.devices_changed(&watchers);

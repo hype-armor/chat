@@ -44,6 +44,7 @@ async fn send(
             recipients,
             welcome: None,
             members: &[],
+            require_exact_roster: false,
         },
     )
     .await
@@ -251,6 +252,7 @@ async fn account_rejection_rolls_back_commit_membership_leases_and_queue(pool: P
             recipients: &[bob],
             welcome: Some((&welcome, &[carol])),
             members: &members,
+            require_exact_roster: false,
         },
     )
     .await;
@@ -345,6 +347,7 @@ async fn unauthorized_attempts_cannot_spend_persistent_send_budgets(pool: PgPool
             recipients: &[bob],
             welcome: Some((&welcome, &[outsider])),
             members: &[],
+            require_exact_roster: false,
         },
     )
     .await;
@@ -506,6 +509,7 @@ async fn bundled_welcome_costs_one_request_and_epoch_conflicts_cost_nothing(pool
             recipients: &[bob],
             welcome: Some((&welcome, &[carol])),
             members: &[],
+            require_exact_roster: false,
         },
     )
     .await;

@@ -72,6 +72,10 @@ message AuthResult {
   // This device's unused key packages that are not about to expire; the
   // client uploads more when it runs low.
   uint32 key_packages = 2;
+  // This relay enforces require_exact_roster. Clients must see true on the
+  // current connection before using that option. All writers sharing this
+  // relay's database must support the same roster fence.
+  bool exact_roster_sends = 3;
 }
 
 message SendEnvelope {
@@ -92,12 +96,17 @@ message SendEnvelope {
   // (16-byte UUIDs). Required when a commit changes membership; absent
   // leaves it unchanged.
   repeated bytes members = 8;
+  // Application only. Accept only at the recorded envelope epoch and only
+  // for the full current device roster, excluding the sending device.
+  bool require_exact_roster = 9;
 }
 
 message SendResult {
   bool accepted = 1;
   // Set when a handshake message lost the race for its epoch (doc 03 §5.3).
   bool epoch_conflict = 2;
+  // The exact-roster check failed: no known matching epoch or recipient set.
+  bool roster_conflict = 3;
 }
 
 message Ack {

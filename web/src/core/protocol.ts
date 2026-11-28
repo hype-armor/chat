@@ -23,6 +23,7 @@ export type ConversationSummary = {
   topic?: string
   /** Worker-confirmed experimental group topic editing capability. */
   canEditTopic?: boolean
+  canRequestTopic?: boolean
   /** 'left' / 'removed': read-only history. */
   status: 'active' | 'left' | 'removed' | 'restoring'
   /** Including this user. */
@@ -45,6 +46,8 @@ export type ConversationSummary = {
 
 export type AppView =
   | { phase: 'loading' }
+  | { phase: 'waiting-for-tab' }
+  | { phase: 'startup-error'; message: string }
   | {
       phase: 'signed-out'
       /** Why the last session ended, e.g. this device was removed. */
@@ -285,6 +288,7 @@ export type CoreRequest =
   | { type: 'enablePush'; subscription: PushSubscriptionJSON }
   | { type: 'renameGroup'; conversationId: string; name: string }
   | { type: 'setGroupTopic'; conversationId: string; text: string }
+  | { type: 'requestGroupTopic'; conversationId: string }
   | { type: 'makeAdmin'; conversationId: string; account: string }
   | { type: 'removeMember'; conversationId: string; account: string }
   | { type: 'leaveGroup'; conversationId: string }

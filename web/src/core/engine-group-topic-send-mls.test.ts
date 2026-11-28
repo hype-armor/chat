@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { CoreClient, PendingClient, initSync } from './pkg/chat_core.js'
 import { Engine } from './engine'
 import { fromBase64 } from './api'
-import { makeIdentity, randomId, toHex } from './ids'
+import { fromHex, makeIdentity, randomId, toHex } from './ids'
 
 beforeAll(() => initSync({ module: readFileSync(new URL('./pkg/chat_core_bg.wasm', import.meta.url)) }))
 const a = '11'.repeat(16), ad = '22'.repeat(16), b = '33'.repeat(16), bd = '44'.repeat(16), c = '55'.repeat(16), cd = '66'.repeat(16)
@@ -39,6 +39,7 @@ function pair() {
     engine['ws'] = { send, close } as unknown as Engine['ws']
     // Most tests start after catch-up. Barrier tests explicitly clear readiness.
     engine['topicReady'] = { socket: engine['ws']!, epoch: engine['draftEpoch'], accountId: account }
+    engine['exactRosterSocket'] = engine['ws']
     const deliver = async (envelope: Uint8Array) => engine['onDeliver']({ envelope, conversationId: started.conversationId, messageId: randomId(), welcome: false } as Parameters<Engine['onDeliver']>[0])
     const summary = () => { const view = engine.view(); return view.phase === 'ready' ? view.conversations[0] : undefined }
     return { engine, values, store, batches, send, close, deliver, events, summary }
@@ -77,7 +78,51 @@ describe('opt-in worker topic sends with real MLS', () => {
     expect(w.engine['groupTopicAllowed'](id)).toBe(true)
     w.engine['request'] = vi.fn(async () => undefined)
     await w.engine.setGroupTopic(id, 'After backlog')
-    expect(w.engine['state'].outbox[0].groupTopic?.candidate.clock).toBe(8)
+    expect(w.engine['state'].outbox[0].groupTopic?.candidate?.clock).toBe(8)
+  })
+
+  it.each(['add', 'remove'] as const)('applies a delayed backlog membership %s before allowing a topic edit', async (change) => {
+    const { alice, bob, bytes, id, worker } = pair()
+    const w = worker(bob, b, bd)
+    const d = '77'.repeat(16), dd = '88'.repeat(16)
+    const newcomer = new PendingClient().intoClient(makeIdentity(d, dd))
+    const membership = change === 'add'
+      ? alice.addMembers(bytes, [makeIdentity(d, dd)], newcomer.keyPackages(1), randomId(), randomId())
+      : alice.removeMembers(bytes, [makeIdentity(c, cd)], randomId())
+    alice.confirmCommit(bytes)
+
+    w.engine['topicReady'] = undefined
+    const pong = barrier(), entered = barrier(), durable = barrier()
+    w.engine['request'] = vi.fn(async () => {
+      await pong.wait
+      return { kind: 'pong' } as Awaited<ReturnType<Engine['request']>>
+    })
+    const socket = w.engine['ws']
+    const catchup = w.engine['finishTopicCatchup'](() => w.engine['ws'] === socket)
+    w.store.putBatch.mockImplementationOnce(async () => { entered.release(); await durable.wait })
+    const delivery = w.deliver(membership.commit)
+    await entered.wait
+    try {
+      pong.release()
+      await Promise.resolve()
+      expect(w.engine['groupTopicAllowed'](id)).toBe(false)
+      expect(w.engine['state'].outbox.some((item) => item.groupTopic)).toBe(false)
+    } finally {
+      durable.release()
+      await delivery
+      await catchup
+    }
+    w.engine['request'] = vi.fn(async () => undefined)
+    if (change === 'add') {
+      expect(w.engine['groupTopicAllowed'](id)).toBe(true)
+      await w.engine.setGroupTopic(id, 'After the join')
+      expect(w.engine['state'].outbox.find((item) => item.groupTopic)?.recipients).toEqual([ad, cd, dd])
+    } else {
+      // Two remaining accounts do not qualify for the current experiment.
+      expect(w.engine['groupTopicAllowed'](id)).toBe(false)
+      await expect(w.engine.setGroupTopic(id, 'Old roster')).rejects.toThrow()
+      expect(w.engine['state'].outbox).toHaveLength(0)
+    }
   })
 
   it('requires successful auth initialization and pending-commit reconciliation before readiness', async () => {
@@ -144,6 +189,43 @@ describe('opt-in worker topic sends with real MLS', () => {
     }
   })
 
+  it('does not create or transport topic edits on a relay without same-socket exact-roster support', async () => {
+    const { alice, id, worker } = pair()
+    const w = worker(alice, a, ad)
+    const before = alice.snapshot()
+    const priorSocket = w.engine['ws']
+    w.engine['ws'] = { send: vi.fn(), close: vi.fn() } as unknown as Engine['ws']
+    w.engine['topicReady'] = { socket: w.engine['ws']!, epoch: w.engine['draftEpoch'], accountId: a }
+    w.engine['exactRosterSocket'] = priorSocket
+    expect(w.summary()?.canEditTopic).toBe(false)
+    await expect(w.engine.setGroupTopic(id, 'Do not use the old capability')).rejects.toThrow('unavailable')
+    expect(alice.snapshot()).toEqual(before)
+
+    w.engine['exactRosterSocket'] = w.engine['ws']
+    await w.engine.setGroupTopic(id, 'Queued before capability was lost')
+    const request = vi.fn(async () => undefined)
+    w.engine['request'] = request
+    w.engine['exactRosterSocket'] = undefined
+    await w.engine['flushOutbox']()
+    expect(request).not.toHaveBeenCalled()
+    expect(w.engine['state'].outbox).toHaveLength(0)
+    expect(w.summary()?.topic).toBeUndefined()
+  })
+
+  it('retains the accepted topic and does not retry automatically after a relay roster conflict', async () => {
+    const { alice, id, worker } = pair()
+    const w = worker(alice, a, ad)
+    w.engine['state'].groupTopics = { [id]: { text: 'Accepted', clock: 1, account: a, device: ad } }
+    const request = vi.fn(async () => ({ kind: 'send_result', accepted: false, rosterConflict: true }) as Awaited<ReturnType<Engine['request']>>)
+    w.engine['request'] = request
+    await w.engine.setGroupTopic(id, 'Rejected stale roster')
+    await vi.waitFor(() => expect(w.engine['state'].alerts.at(-1)?.text).toContain('could not confirm the current group membership'))
+    expect(w.summary()?.topic).toBe('Accepted')
+    expect(w.engine['state'].outbox).toHaveLength(0)
+    await w.engine['flushOutbox']()
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it('persists encrypted updates and clear with their clock; restores state without making chat history', async () => {
     const { alice, bob, id, worker } = pair()
     const aw = worker(alice, a, ad), bw = worker(bob, b, bd)
@@ -177,10 +259,154 @@ describe('opt-in worker topic sends with real MLS', () => {
       return { kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>
     })
     await restored.engine.setGroupTopic(id, 'After restart')
-    expect(restored.engine['state'].outbox[0].groupTopic?.candidate.clock).toBe(3)
+    expect(restored.engine['state'].outbox[0].groupTopic?.candidate?.clock).toBe(3)
     expect(restored.summary()?.topic).toBe('')
     reply.release()
     await vi.waitFor(() => expect(restored.summary()?.topic).toBe('After restart'))
+  })
+
+  it.each(['join', 'restore'] as const)('recovers only the current state after a device %s', async (mode) => {
+    const { alice, id, bytes, worker } = pair()
+    const author = worker(alice, a, ad)
+    const accepted = () => ({ kind: 'send_result', accepted: true }) as Awaited<ReturnType<Engine['request']>>
+    author.engine['request'] = vi.fn(async () => accepted())
+    await author.engine.setGroupTopic(id, 'Earlier topic')
+    await vi.waitFor(() => expect(author.summary()?.topic).toBe('Earlier topic'))
+    const text = mode === 'join' ? 'Only the current topic' : ''
+    await author.engine.setGroupTopic(id, text)
+    await vi.waitFor(() => expect(author.summary()?.topic).toBe(text))
+
+    const account = mode === 'join' ? '77'.repeat(16) : b
+    const device = '88'.repeat(16)
+    const admitted = new PendingClient().intoClient(makeIdentity(account, device))
+    const commit = alice.addMembers(bytes, [makeIdentity(account, device)], admitted.keyPackages(1), randomId(), randomId())
+    alice.confirmCommit(bytes)
+    admitted.receive(commit.welcome)
+    if (mode === 'restore') {
+      const retire = alice.removeMembers(bytes, [makeIdentity(b, bd)], randomId())
+      alice.confirmCommit(bytes)
+      admitted.receive(retire.commit)
+    }
+    const newcomer = worker(admitted, account, device)
+    expect(newcomer.summary()?.topic).toBeUndefined()
+    expect(newcomer.summary()?.canRequestTopic).toBe(true)
+    await newcomer.engine.requestGroupTopic(id)
+    const request = newcomer.engine['state'].outbox[0]
+    expect(request).toMatchObject({ silent: true, groupTopic: { recovery: 'request' } })
+    expect(newcomer.engine['topicRecoveryPending'].get(id)?.requestId).not.toBe(request.messageId)
+    await expect(newcomer.engine.requestGroupTopic(id)).rejects.toThrow()
+    const replyStarted = barrier(), durable = barrier()
+    author.engine['request'] = vi.fn(async () => undefined)
+    author.store.putBatch.mockImplementationOnce(async () => { replyStarted.release(); await durable.wait })
+    const incoming = author.deliver(fromBase64(request.envelope))
+    await replyStarted.wait
+    try {
+      await author.engine['flushOutbox']()
+      expect(author.engine['request']).not.toHaveBeenCalled()
+    } finally {
+      durable.release()
+      await incoming
+    }
+    const attestation = author.engine['state'].outbox[0]
+    expect(attestation.groupTopic?.recovery).toBe('attestation')
+    await newcomer.deliver(fromBase64(attestation.envelope))
+    expect(newcomer.summary()?.topic).toBe(text)
+    expect(newcomer.summary()?.canRequestTopic).toBe(false)
+    expect(newcomer.engine['state'].groupTopics?.[id]).toEqual({ text, clock: 2, account: a, device: ad })
+    expect(newcomer.values.has('messages:' + id)).toBe(false)
+  })
+
+  it('rejects unsolicited, wrong-attester, and stale-order snapshots', async () => {
+    const { alice, bob, charlie, bytes, id, worker } = pair()
+    const bw = worker(bob, b, bd)
+    const attest = (core: CoreClient, request: Uint8Array, text: string, clock: number) =>
+      core.sendGroupTopicAttestation(bytes, request, makeIdentity(b, bd), text, clock, makeIdentity(a, ad), Date.now(), randomId())
+    await bw.deliver(attest(alice, randomId(), 'Unsolicited', 7))
+    expect(bw.summary()?.topic).toBeUndefined()
+    await bw.engine.requestGroupTopic(id)
+    const request = fromHex(bw.engine['topicRecoveryPending'].get(id)!.requestId)
+    await bw.deliver(attest(charlie, request, 'Wrong attester', 8))
+    expect(bw.summary()?.topic).toBeUndefined()
+    await bw.deliver(alice.sendGroupTopic(bytes, '', 9, Date.now(), randomId()))
+    await bw.deliver(attest(alice, request, 'Earlier topic', 8))
+    expect(bw.summary()?.topic).toBe('')
+    expect(bw.engine['state'].groupTopics?.[id].clock).toBe(9)
+  })
+
+  it('invalidates pending recovery when the selected attester leaves', async () => {
+    const { alice, bob, charlie, bytes, id, worker } = pair()
+    const newcomer = new PendingClient().intoClient(makeIdentity('77'.repeat(16), '88'.repeat(16)))
+    const add = alice.addMembers(bytes, [newcomer.identity()], newcomer.keyPackages(1), randomId(), randomId())
+    alice.confirmCommit(bytes)
+    bob.receive(add.commit)
+    charlie.receive(add.commit)
+    const bw = worker(bob, b, bd)
+    await bw.engine.requestGroupTopic(id)
+    const request = fromHex(bw.engine['topicRecoveryPending'].get(id)!.requestId)
+    const stale = alice.sendGroupTopicAttestation(bytes, request, bob.identity(), 'Former device', 9, alice.identity(), Date.now(), randomId())
+    const removal = charlie.removeMembers(bytes, [alice.identity()], randomId())
+    charlie.confirmCommit(bytes)
+    await bw.deliver(removal.commit)
+    expect(bw.engine['topicRecoveryPending'].has(id)).toBe(false)
+    await bw.deliver(stale)
+    expect(bw.summary()?.topic).toBeUndefined()
+  })
+
+  it('does not send a recovery request after queue expiry or accept a reply on its replacement socket', async () => {
+    const { bob, charlie, bytes, id, worker } = pair()
+    const bw = worker(bob, b, bd)
+    await bw.engine.requestGroupTopic(id)
+    const original = bw.engine['topicRecoveryPending'].get(id)!
+    original.expires = 0
+    const request = vi.fn(async () => undefined)
+    bw.engine['request'] = request
+    await bw.engine['flushOutbox']()
+    expect(request).not.toHaveBeenCalled()
+    expect(bw.engine['state'].outbox).toHaveLength(0)
+
+    await bw.engine.requestGroupTopic(id)
+    const pending = bw.engine['topicRecoveryPending'].get(id)!
+    expect(pending.target).toBe(toHex(charlie.identity()))
+    const reply = charlie.sendGroupTopicAttestation(bytes, fromHex(pending.requestId), bob.identity(), 'Old socket', 3, charlie.identity(), Date.now(), randomId())
+    bw.engine['ws'] = { send: vi.fn(), close: vi.fn() } as unknown as Engine['ws']
+    bw.engine['exactRosterSocket'] = bw.engine['ws']
+    bw.engine['topicReady'] = { socket: bw.engine['ws']!, epoch: bw.engine['draftEpoch'], accountId: b }
+    await bw.deliver(reply)
+    expect(bw.summary()?.topic).toBeUndefined()
+  })
+
+  it('does not attest to delayed or retained-epoch requests from a current device', async () => {
+    const { alice, bob, bytes, id, worker } = pair()
+    const aw = worker(alice, a, ad)
+    aw.engine['state'].groupTopics = { [id]: { text: 'Current topic', clock: 2, account: a, device: ad } }
+    const ask = (at: number) => bob.sendGroupTopicRequest(bytes, randomId(), alice.identity(), at, randomId())
+    await aw.deliver(ask(Date.now() - 61_000))
+    expect(aw.engine['state'].outbox).toHaveLength(0)
+    const retained = ask(Date.now())
+    const newcomer = new PendingClient().intoClient(makeIdentity('77'.repeat(16), '88'.repeat(16)))
+    alice.addMembers(bytes, [newcomer.identity()], newcomer.keyPackages(1), randomId(), randomId())
+    alice.confirmCommit(bytes)
+    await aw.deliver(retained)
+    expect(aw.engine['state'].outbox).toHaveLength(0)
+    expect(aw.engine['topicRecoveryBudget'](id).attestations).toBe(0)
+  })
+
+  it.each(['superseded', 'expired', 'blocked'] as const)('discards a queued attestation that becomes %s before transport', async (reason) => {
+    const { alice, bob, bytes, id, worker } = pair()
+    const aw = worker(alice, a, ad)
+    aw.engine['state'].groupTopics = { [id]: { text: 'Superseded', clock: 1, account: a, device: ad } }
+    await aw.deliver(bob.sendGroupTopicRequest(bytes, randomId(), alice.identity(), Date.now(), randomId()))
+    const reply = aw.engine['state'].outbox[0].groupTopic
+    if (reply?.recovery !== 'attestation') throw new Error('expected queued attestation')
+    const request = vi.fn(async () => undefined)
+    aw.engine['request'] = request
+    if (reason === 'superseded') await aw.deliver(bob.sendGroupTopic(bytes, '', 2, Date.now(), randomId()))
+    else if (reason === 'expired') reply.expires = 0
+    else aw.engine['state'].blocked.push(b)
+    await aw.engine['flushOutbox']()
+    await vi.waitFor(() => expect(aw.engine['state'].outbox).toHaveLength(0))
+    expect(aw.summary()?.topic).toBe(reason === 'superseded' ? '' : 'Superseded')
+    expect(request).not.toHaveBeenCalled()
   })
 
   it('never publishes or transports an edit before acceptance, even during another flush', async () => {
