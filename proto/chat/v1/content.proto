@@ -24,6 +24,8 @@ message Content {
     GroupTopic group_topic = 18;
     PresenceEvent presence = 19;
     RestrictedChannelInfo restricted_channel_info = 20;
+    GroupTopicRequest group_topic_request = 21;
+    GroupTopicAttestation group_topic_attestation = 22;
   }
   // Original envelope message id in this conversation, exactly 16 bytes.
   // Absent for an ordinary message. Only used on user-visible messages.
@@ -77,6 +79,28 @@ message RestrictedChannelBinding {
 message GroupTopic {
   string text = 1;
   uint64 clock = 2;
+}
+
+// Current-state recovery only. All fields remain inside MLS encryption.
+// The authenticated MLS sender is the requester, not a body-supplied identity.
+message GroupTopicRequest {
+  bytes request_id = 1; // 16 bytes, fresh for each bounded recovery attempt
+  bytes responder_device = 2; // 32-byte intended responder MLS identity
+}
+
+// A current member attests to one winning state, not its original authorship.
+// Unknown state MUST NOT produce an attestation or be encoded as a clear.
+message GroupTopicAttestation {
+  bytes request_id = 1; // Echo the encrypted request ID, exactly 16 bytes.
+  bytes recipient_device = 2; // 32-byte requesting MLS identity
+  GroupTopicState state = 3; // Required, including for an explicit clear.
+}
+
+message GroupTopicState {
+  string text = 1; // At most 512 UTF-8 bytes; empty is an explicit clear.
+  uint64 clock = 2; // 1..=9007199254740991, unchanged from the winning update.
+  bytes original_author_account = 3; // 16 bytes; claimed ordering value only
+  bytes original_author_device = 4; // 16 bytes; claimed ordering value only
 }
 
 // Experimental ephemeral Content body for a separate transport. It must not

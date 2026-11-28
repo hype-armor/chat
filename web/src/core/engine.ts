@@ -7,7 +7,7 @@ import { DELETE_WINDOW_MS, addCandidate, emptyDeletions, equivalent, mergeDeleti
 import { bindingMatches, validReaction, reactionStates, reactionChips, type ReactionUpdate } from './reactions'
 import { matchesRestrictedChannelRoster } from './restrictedChannel'
 import { acceptsRestrictedChannelInfo, authenticatedChannelRoster, restrictedInviteRoster, revokedRestrictedChannelDevices } from './restrictedChannelRoster'
-import { applyGroupTopic, MAX_GROUP_TOPIC_BYTES, nextGroupTopicClock, type GroupTopic } from './groupTopic'
+import { applyGroupTopic, applyGroupTopicSnapshot, compareTopic, MAX_GROUP_TOPIC_BYTES, nextGroupTopicClock, type GroupTopic } from './groupTopic'
 
 import init, {
   AttachmentView,
@@ -20,6 +20,7 @@ import init, {
   decodeServerFrame,
   encodeAck,
   encodeAuthenticate,
+  encodeExactRosterSend,
   encodePing,
   encodeSend,
   encodeSendWithWelcome,
@@ -149,6 +150,8 @@ const MEMBER_CHECK_MS = 10 * 60_000
 const KEY_PACKAGE_CHECK_MS = 6 * 60 * 60_000
 const MAX_RECONNECT_MS = 30_000
 const MAX_GROUP_MEMBERS = 50
+const TOPIC_RECOVERY_WAIT_MS = 15_000
+const TOPIC_RECOVERY_MAX_SKEW_MS = 60_000
 const MAX_DISPLAY_NAME_LENGTH = 64
 /** Envelopes held for conversations not yet joined (see `onDeliver`). */
 const MAX_EARLY = 200
@@ -252,6 +255,10 @@ type LiveSession = {
   last?: LocationInfo
 }
 
+type TopicRecoveryControl = { recovery: 'request' } | {
+  recovery: 'attestation'; snapshot: GroupTopic; requesterAccount: string; expires: number
+}
+
 /** An envelope waiting to be accepted by the server (FR-MSG-9). */
 type Outgoing = {
   messageId: string
@@ -269,7 +276,9 @@ type Outgoing = {
   /** Identifies a Welcome or binding that must not be replayed after revocation. */
   restrictedChannelSetup?: 'welcome' | 'binding'
   /** Device-local fences only; never encoded in the transport. */
-  groupTopic?: { generation: number; members: string[]; candidate: GroupTopic }
+  groupTopic?: { generation: number; members: string[] } & (
+    { candidate: GroupTopic; recovery?: never } | ({ candidate?: never } & TopicRecoveryControl)
+  )
 }
 
 /**
@@ -302,6 +311,7 @@ type State = {
   groupTopicGenerations?: Record<string, number>
   /** Bound topic-only skipped generations when experimental work is cancelled. */
   groupTopicSends?: Record<string, number>
+  topicRecoverySends?: Record<string, { requests: number; attestations: number }>
   groupTopicClocks?: Record<string, number>
   /** Account id (hex) → display name from their profile message. */
   names: Record<string, string>
@@ -513,6 +523,11 @@ export class Engine {
   /** Topics must not replay before a replacement socket processes its backlog. */
   private topicSockets = new Map<string, WebSocket>()
   private topicReady?: { socket: WebSocket; epoch: number; accountId: string }
+  private exactRosterSocket?: WebSocket
+  private readonly topicRecoveryPending = new Map<string, {
+    requestId: string; messageId: string; target: string; generation: number; expires: number; socket: WebSocket
+  }>()
+  private readonly incomingTopicAttestations = new Set<string>()
   /** Hide pending topic mutations from all summary reads until the batch succeeds. */
   private pendingTopicViews = new Map<string, { topic: GroupTopic | undefined; accountId: string; epoch: number }>()
 
@@ -3241,11 +3256,84 @@ export class Engine {
     void this.flushOutbox()
   }
 
-  private groupTopicSummary(conversationId: string): { topic?: string; canEditTopic?: boolean } {
+  /** Fetch only the current topic, not history, from one selected current device. */
+  async requestGroupTopic(conversationId: string) {
+    const session = this.draftSession()
+    await this.exclusive(async () => {
+      this.assertReactionSession(session)
+      if (!this.groupTopicTransportAllowed(conversationId) || this.state.groupTopics?.[conversationId] ||
+          this.state.outbox.some((item) => item.groupTopic && item.conversationId === conversationId)) {
+        throw new Error('Topic recovery is unavailable for this conversation')
+      }
+      const now = Date.now()
+      const pending = this.topicRecoveryPending.get(conversationId)
+      if (pending && now < pending.expires) throw new Error('A topic request is still waiting for a response')
+      const { core } = this.ready()
+      const self = toHex(core.identity())
+      const devices = this.topicMembers(conversationId).filter((id) => {
+        const member = trySplitIdentity(fromHex(id))
+        return id !== self && member && !this.state.blocked.includes(member.account)
+      }).sort()
+      const attempts = this.topicRecoveryBudget(conversationId).requests
+      if (attempts >= Math.min(devices.length, 4)) throw new Error('No more topic recovery attempts are available in the current group epoch')
+      const request = randomId(), message = randomId()
+      const id = toHex(message)
+      const target = devices[attempts]
+      const envelope = core.sendGroupTopicRequest(fromHex(conversationId), request, fromHex(target), now, message)
+      this.topicRecoveryPending.set(conversationId, { requestId: toHex(request), messageId: id, target,
+        generation: this.topicGeneration(conversationId), expires: now + TOPIC_RECOVERY_WAIT_MS, socket: this.ws! })
+      this.queueTopicRecovery(conversationId, id, envelope, { recovery: 'request' })
+      this.acceptingGroupTopics.add(id)
+      try {
+        await this.persistRestrictedMembership()
+        this.assertReactionSession(session)
+      } finally {
+        this.acceptingGroupTopics.delete(id)
+      }
+    })
+    this.assertReactionSession(session)
+    void this.flushOutbox()
+  }
+
+  private dropTopicRecoveryRequest(conversationId: string, id: string) {
+    if (this.topicRecoveryPending.get(conversationId)?.messageId === id) this.topicRecoveryPending.delete(conversationId)
+  }
+
+  private topicGeneration(id: string): number { return this.state.groupTopicGenerations?.[id] ?? 0 }
+
+  private topicRecoveryBudget(id: string) {
+    return this.state.topicRecoverySends?.[id] ?? { requests: 0, attestations: 0 }
+  }
+
+  private queueTopicRecovery(conversationId: string, messageId: string, envelope: Uint8Array, control: TopicRecoveryControl) {
+    const budget = { ...this.topicRecoveryBudget(conversationId) }
+    if (control.recovery === 'request') budget.requests++
+    else budget.attestations++
+    this.state.topicRecoverySends = { ...this.state.topicRecoverySends, [conversationId]: budget }
+    this.topicSockets.set(messageId, this.ws!)
+    this.state.outbox.push({ messageId, conversationId, envelope: toBase64(envelope), recipients: this.recipients(conversationId), silent: true,
+      groupTopic: { generation: this.topicGeneration(conversationId), members: this.topicMembers(conversationId), ...control } })
+  }
+
+  private staleTopicRecovery({ conversationId, messageId, groupTopic }: Outgoing): boolean {
+    if (groupTopic?.recovery === 'request') {
+      const pending = this.topicRecoveryPending.get(conversationId)
+      return !pending || pending.messageId !== messageId || pending.expires <= Date.now()
+    }
+    if (groupTopic?.recovery === 'attestation') {
+      const latest = this.state.groupTopics?.[conversationId]
+      return groupTopic.expires <= Date.now() || this.state.blocked.includes(groupTopic.requesterAccount) ||
+        !latest || compareTopic(latest, groupTopic.snapshot) !== 0
+    }
+    return false
+  }
+
+  private groupTopicSummary(conversationId: string): { topic?: string; canEditTopic?: boolean; canRequestTopic?: boolean } {
     const conv = this.conv(conversationId)
     if (!this.options.groupTopics || !conv?.name || conv.channelParentId || conv.channelInfoCandidate) return {}
     const topic = this.visibleGroupTopic(conversationId)
-    return { ...(topic ? { topic: topic.text } : {}), canEditTopic: this.groupTopicAllowed(conversationId) }
+    return { ...(topic ? { topic: topic.text } : {}), canEditTopic: this.groupTopicAllowed(conversationId),
+      canRequestTopic: !topic && this.groupTopicTransportAllowed(conversationId) }
   }
 
   private visibleGroupTopic(conversationId: string): GroupTopic | undefined {
@@ -3278,7 +3366,8 @@ export class Engine {
   }
 
   private groupTopicTransportAllowed(conversationId: string): boolean {
-    return this.hasAppliedSocketBacklog() && this.groupTopicContext(conversationId) && !this.topicMembershipMutations.has(conversationId) &&
+    return !!this.exactRosterSocket && this.exactRosterSocket === this.ws && this.hasAppliedSocketBacklog() &&
+      this.groupTopicContext(conversationId) && !this.topicMembershipMutations.has(conversationId) &&
       this.state.pendingCommit?.conversationId !== conversationId && !(this.state.leaving[conversationId]?.length) &&
       !this.core!.hasPendingProposals(fromHex(conversationId))
   }
@@ -3291,6 +3380,8 @@ export class Engine {
 
   private advanceTopicGeneration(conversationId: string) {
     this.state.groupTopicSends = { ...this.state.groupTopicSends, [conversationId]: 0 }
+    delete this.state.topicRecoverySends?.[conversationId]
+    this.topicRecoveryPending.delete(conversationId)
     this.state.groupTopicGenerations = { ...this.state.groupTopicGenerations,
       [conversationId]: (this.state.groupTopicGenerations?.[conversationId] ?? 0) + 1 }
   }
@@ -4821,6 +4912,8 @@ export class Engine {
     ws.binaryType = 'arraybuffer'
     this.ws = ws
     this.topicReady = undefined
+    this.exactRosterSocket = undefined
+    this.topicRecoveryPending.clear()
     this.setConnection('connecting')
 
     const currentSocket = () => this.ws === ws && !this.endingSession &&
@@ -4851,6 +4944,8 @@ export class Engine {
       if (!currentSocket()) return // replaced or signed out
       this.ws = undefined
       this.topicReady = undefined
+      this.exactRosterSocket = undefined
+      this.topicRecoveryPending.clear()
       for (const resolve of this.waiters.values()) resolve(undefined)
       this.waiters.clear()
       this.setConnection('offline')
@@ -4864,6 +4959,7 @@ export class Engine {
     switch (frame.kind) {
       case 'auth':
         this.topicReady = undefined
+        this.exactRosterSocket = frame.exactRosterSends ? this.ws : undefined
         this.reconnectMs = 1000
         this.setConnection('online')
         this.syncUsername()
@@ -4973,7 +5069,11 @@ export class Engine {
           this.reconcileRestrictedChannelNames()
         }
         await this.persist()
-        if (sameSession()) this.pendingChannelNames.clear()
+        if (sameSession()) {
+          for (const id of this.incomingTopicAttestations) this.acceptingGroupTopics.delete(id)
+          this.incomingTopicAttestations.clear()
+          this.pendingChannelNames.clear()
+        }
         if (this.pendingRestrictedChannels.size && sameSession()) {
           this.pendingRestrictedChannels.clear()
           if (currentSocket()) this.emitView()
@@ -5037,7 +5137,8 @@ export class Engine {
   private async process(envelope: Uint8Array, messageId: string, deliveredId?: string) {
     const event = this.core!.receive(envelope)
     // Consume the ratchet, but reject a conflicting outer routing hint.
-    if ((event.kind === 'restrictedChannelInfo' || event.kind === 'groupTopic') && deliveredId !== undefined && toHex(event.conversationId) !== deliveredId) return
+    if ((event.kind === 'restrictedChannelInfo' || event.kind === 'groupTopic' || event.kind === 'groupTopicRequest' || event.kind === 'groupTopicAttestation') &&
+        deliveredId !== undefined && toHex(event.conversationId) !== deliveredId) return
     await this.apply(event, messageId)
   }
 
@@ -5120,10 +5221,59 @@ export class Engine {
     this.pendingRestrictedChannels.add(channelId)
   }
 
+  private applyTopicRecovery(conversationId: string, event: ReturnType<CoreClient['receive']>) {
+    if (!this.groupTopicTransportAllowed(conversationId) || !this.core) return
+    const requestId = event.groupTopicRecoveryId
+    const target = event.groupTopicRecoveryTarget
+    if (!requestId || !target || toHex(target) !== toHex(this.core.identity())) return
+    const sender = trySplitIdentity(event.sender)
+    const senderId = toHex(event.sender)
+    if (!sender || this.state.blocked.includes(sender.account) || senderId === toHex(target) ||
+        !this.topicMembers(conversationId).includes(senderId)) return
+    if (event.kind === 'groupTopicRequest') {
+      // The MLS body authenticates this timestamp. Bound stale work and allow
+      // clock skew; it is not an authorization check or a source of time.
+      const now = Date.now()
+      if (Math.abs(now - event.sentAtMs) >= TOPIC_RECOVERY_MAX_SKEW_MS) return
+      const expires = Math.min(now + TOPIC_RECOVERY_WAIT_MS, event.sentAtMs + TOPIC_RECOVERY_MAX_SKEW_MS)
+      const known = this.visibleGroupTopic(conversationId)
+      if (!known || this.topicRecoveryBudget(conversationId).attestations >= 8 ||
+          this.state.outbox.some((item) => item.groupTopic?.recovery === 'attestation' && item.conversationId === conversationId)) return
+      const msg = randomId()
+      const id = toHex(msg)
+      const envelope = this.core.sendGroupTopicAttestation(fromHex(conversationId), requestId, event.sender, known.text, known.clock,
+        makeIdentity(known.account, known.device), now, msg)
+      this.queueTopicRecovery(conversationId, id, envelope, { recovery: 'attestation', snapshot: known, requesterAccount: sender.account, expires })
+      // The triggering delivery and the attestation ratchet must be durable together.
+      this.incomingTopicAttestations.add(id)
+      this.acceptingGroupTopics.add(id)
+      return
+    }
+    const pending = this.topicRecoveryPending.get(conversationId)
+    if (!pending || pending.requestId !== toHex(requestId) || pending.target !== senderId || pending.socket !== this.ws ||
+        pending.generation !== this.topicGeneration(conversationId) || pending.expires <= Date.now()) return
+    const author = event.groupTopicOriginalAuthor && trySplitIdentity(event.groupTopicOriginalAuthor)
+    if (!author) return
+    const current = this.state.groupTopics?.[conversationId]
+    const next = applyGroupTopicSnapshot(current, { text: event.groupTopicText, clock: event.groupTopicClock,
+      account: author.account, device: author.deviceId })
+    this.topicRecoveryPending.delete(conversationId)
+    this.stageGroupTopic(conversationId, current, next)
+  }
+
+  private stageGroupTopic(conversationId: string, current: GroupTopic | undefined, next: GroupTopic | undefined) {
+    if (!next || next === current) return
+    if (!this.pendingTopicViews.has(conversationId)) this.pendingTopicViews.set(conversationId, { topic: current, ...this.draftSession() })
+    this.state.groupTopics = { ...this.state.groupTopics, [conversationId]: next }
+  }
+
   private async apply(event: ReturnType<CoreClient['receive']>, messageId: string) {
     const conversationId = toHex(event.conversationId)
     if (event.kind === 'restrictedChannelInfo') {
       this.applyRestrictedChannelInfo(event, conversationId)
+      return
+    } else if (event.kind === 'groupTopicRequest' || event.kind === 'groupTopicAttestation') {
+      this.applyTopicRecovery(conversationId, event)
       return
     } else if (event.kind === 'groupTopic') {
       if (!this.groupTopicContext(conversationId)) return
@@ -5135,10 +5285,7 @@ export class Engine {
       const current = this.state.groupTopics?.[conversationId]
       const next = applyGroupTopic(current, { text: event.groupTopicText, clock: event.groupTopicClock },
         { account: sender.account, device: toHex(sender.device) })
-      if (next !== current) {
-        if (!this.pendingTopicViews.has(conversationId)) this.pendingTopicViews.set(conversationId, { topic: current, ...this.draftSession() })
-        this.state.groupTopics = { ...this.state.groupTopics, [conversationId]: next! }
-      }
+      this.stageGroupTopic(conversationId, current, next)
       // onDeliver persists the topic with the ratchet before publication or ack.
       return
     } else if (event.kind === 'joined') {
@@ -5173,7 +5320,7 @@ export class Engine {
       this.state.early = this.state.early.filter((e) => e.conversationId !== conversationId)
       for (const e of early) await this.process(fromBase64(e.envelope), e.messageId, e.conversationId)
     } else if (event.kind === 'epoch') {
-      if (this.options.groupTopics || this.state.groupTopics || this.state.outbox.some((item) => item.groupTopic)) this.advanceTopicGeneration(conversationId)
+      if (this.options.groupTopics || this.state.groupTopics || this.state.topicRecoverySends || this.state.outbox.some((item) => item.groupTopic)) this.advanceTopicGeneration(conversationId)
       const conv = this.state.conversations[conversationId]
       if (!conv) return
       if (conv.channelParentId) {
@@ -5446,7 +5593,8 @@ export class Engine {
           continue
         }
         if (this.acceptingGroupTopics.has(item.messageId)) return
-        if (item.groupTopic && (!this.topicSockets.has(item.messageId) || this.topicSockets.get(item.messageId) !== this.ws || !this.groupTopicTransportAllowed(item.conversationId) ||
+        if (item.groupTopic && (!this.topicSockets.has(item.messageId) || this.topicSockets.get(item.messageId) !== this.ws ||
+            this.staleTopicRecovery(item) || !this.groupTopicTransportAllowed(item.conversationId) ||
             item.groupTopic.generation !== (this.state.groupTopicGenerations?.[item.conversationId] ?? 0) ||
             item.groupTopic.members.join(',') !== this.topicMembers(item.conversationId).join(',') ||
             item.recipients.join(',') !== this.recipients(item.conversationId).join(','))) {
@@ -5456,7 +5604,8 @@ export class Engine {
             if (!currentSession() || !this.state.outbox.includes(item)) return
             this.state.outbox = this.state.outbox.filter((queued) => queued !== item)
             this.topicSockets.delete(item.messageId)
-            this.state.alerts.push({ id: item.messageId, text: 'Could not confirm group topic delivery because its connection or group changed. Set the topic again.' })
+            if (item.groupTopic?.recovery === 'request') this.dropTopicRecoveryRequest(item.conversationId, item.messageId)
+            if (!item.groupTopic?.recovery) this.state.alerts.push({ id: item.messageId, text: 'Could not confirm group topic delivery because its connection or group changed. Set the topic again.' })
             try { await this.persist() } catch (error) { this.deliveryFenced = true; try { this.ws?.close() } catch { /* Preserve the failure. */ } throw error }
             this.emitView()
           }
@@ -5467,21 +5616,19 @@ export class Engine {
         this.sendingOutboxId = item.messageId
         let result: ServerFrameView | undefined
         try {
-          result = await this.request((id) =>
-            encodeSend(
-              id,
-              fromBase64(item.envelope),
-              item.recipients.map(fromHex),
-              item.silent ?? false,
-              [],
-            ),
-          )
+          const envelope = fromBase64(item.envelope)
+          const recipients = item.recipients.map(fromHex)
+          const silent = item.silent ?? false
+          result = await this.request((id) => item.groupTopic
+            ? encodeExactRosterSend(id, envelope, recipients, silent)
+            : encodeSend(id, envelope, recipients, silent, []))
         } finally {
           if (this.sendingOutboxId === item.messageId) this.sendingOutboxId = undefined
         }
         if (!currentSession() || !result) return // disconnected or invalidated: do not settle another session
         // A request sent before invalidation cannot be recalled.
-        let outcome = sendOutcome(result)
+        const rosterConflict = !!item.groupTopic && result.kind === 'send_result' && result.rosterConflict
+        let outcome = rosterConflict ? { kind: 'failed' as const, reason: 'Group membership or epoch is not current' } : sendOutcome(result)
         if (outcome.kind === 'retry') {
           item.attempts = (item.attempts ?? 0) + 1
           if (item.attempts <= MAX_SEND_RETRIES) {
@@ -5502,14 +5649,15 @@ export class Engine {
             this.topicSockets.delete(item.messageId)
             const current = this.state.groupTopics?.[item.conversationId]
             if (outcome.kind === 'failed') {
-              this.state.alerts.push({ id: item.messageId, text: 'Group topic delivery failed. Set the topic again to retry.' })
-            } else {
+              if (item.groupTopic.recovery === 'request') {
+                this.dropTopicRecoveryRequest(item.conversationId, item.messageId)
+                this.state.alerts.push({ id: item.messageId, text: 'Could not request the current topic. Wait for the group to sync and try again.' })
+              } else if (!item.groupTopic.recovery) this.state.alerts.push({ id: item.messageId, text: rosterConflict
+                ? 'The relay could not confirm the current group membership. Wait for group changes to sync, then set the topic again.'
+                : 'Group topic delivery failed. Set the topic again to retry.' })
+            } else if (item.groupTopic.candidate) {
               const candidate = item.groupTopic.candidate
-              const next = applyGroupTopic(current, candidate, candidate)
-              if (next !== current) {
-                this.pendingTopicViews.set(item.conversationId, { topic: current, ...session })
-                this.state.groupTopics = { ...this.state.groupTopics, [item.conversationId]: next! }
-              }
+              this.stageGroupTopic(item.conversationId, current, applyGroupTopic(current, candidate, candidate))
             }
             try { await this.persist() } catch (error) {
               if (currentSession()) {
@@ -5673,7 +5821,7 @@ export class Engine {
     this.core!.confirmCommit(fromHex(p.conversationId))
     if (conv?.channelParentId) this.pruneRestrictedRevocations(conv)
     else if (this.options.restrictedChannels) await this.rememberRestrictedRevocations(p.conversationId)
-    if (this.options.groupTopics || this.state.groupTopics || this.state.outbox.some((item) => item.groupTopic)) this.advanceTopicGeneration(p.conversationId)
+    if (this.options.groupTopics || this.state.groupTopics || this.state.topicRecoverySends || this.state.outbox.some((item) => item.groupTopic)) this.advanceTopicGeneration(p.conversationId)
     this.refreshCallKeys(p.conversationId)
     if (conv && !conv.self) {
       const peers = this.peersOf(p.conversationId)

@@ -464,6 +464,16 @@ impl Conversation {
     }
 
     pub fn receive(&mut self, device: &Device, message: &[u8]) -> Result<Received> {
+        self.receive_with_epoch(device, message)
+            .map(|(received, _)| received)
+    }
+
+    /// Epoch of the successfully authenticated MLS message, not relay metadata.
+    pub(crate) fn receive_with_epoch(
+        &mut self,
+        device: &Device,
+        message: &[u8],
+    ) -> Result<(Received, u64)> {
         let message = MlsMessageIn::tls_deserialize_exact(message)
             .map_err(mls_err)?
             .try_into_protocol_message()
@@ -473,16 +483,17 @@ impl Conversation {
             .process_message(&device.provider, message)
             .map_err(mls_err)?;
         let sender = credential_identity(processed.credential()).to_vec();
-        match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(app) => Ok(Received::Application {
+        let epoch = processed.epoch().as_u64();
+        let received = match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => Received::Application {
                 sender,
                 data: app.into_bytes(),
-            }),
+            },
             ProcessedMessageContent::StagedCommitMessage(commit) => {
                 self.group
                     .merge_staged_commit(&device.provider, *commit)
                     .map_err(mls_err)?;
-                Ok(Received::EpochChanged(self.epoch()))
+                Received::EpochChanged(self.epoch())
             }
             ProcessedMessageContent::ProposalMessage(proposal) => {
                 // The app treats every proposal as a voluntary departure. Do
@@ -493,13 +504,14 @@ impl Conversation {
                 self.group
                     .store_pending_proposal(device.provider.storage(), *proposal)
                     .map_err(mls_err)?;
-                Ok(Received::Proposal { sender })
+                Received::Proposal { sender }
             }
             // Only members propose in this app; ignore external joins.
             ProcessedMessageContent::ExternalJoinProposalMessage(_) => {
-                Ok(Received::Proposal { sender })
+                Received::Proposal { sender }
             }
-        }
+        };
+        Ok((received, epoch))
     }
 
     /// Every member's identity with its leaf index (the SFrame sender index).

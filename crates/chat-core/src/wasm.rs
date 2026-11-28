@@ -2,9 +2,9 @@
 
 use chat_proto::v1::{
     Ack, Attachment, Authenticate, Call, ClientFrame, Content, ContentType, Deletion, DeviceSync,
-    Envelope, GroupInfo, GroupTopic, LiveLocation, Locality, Location, Ping, Profile, Reaction,
-    Receipt, RestrictedChannelInfo, SendEnvelope, ServerFrame, Text, Typing, client_frame, content,
-    receipt, server_frame,
+    Envelope, GroupInfo, GroupTopic, GroupTopicAttestation, GroupTopicRequest, LiveLocation,
+    Locality, Location, Ping, Profile, Reaction, Receipt, RestrictedChannelInfo, SendEnvelope,
+    ServerFrame, Text, Typing, client_frame, content, receipt, server_frame,
 };
 use js_sys::{Array, Uint8Array};
 use prost::Message;
@@ -212,7 +212,7 @@ pub struct AddedView {
 
 /// A received envelope, flattened for JavaScript. `kind` is one of
 /// `message`, `joined`, `epoch`, `proposal`, `groupTopic`,
-/// `restrictedChannelInfo`, `ignored`.
+/// `groupTopicRequest`, `groupTopicAttestation`, `restrictedChannelInfo`, `ignored`.
 #[wasm_bindgen]
 pub struct EventView {
     #[wasm_bindgen(getter_with_clone)]
@@ -232,6 +232,13 @@ pub struct EventView {
     pub group_topic_text: Option<String>,
     #[wasm_bindgen(js_name = groupTopicClock)]
     pub group_topic_clock: Option<f64>,
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicRecoveryId)]
+    pub group_topic_recovery_id: Option<Vec<u8>>,
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicRecoveryTarget)]
+    pub group_topic_recovery_target: Option<Vec<u8>>,
+    /// Claimed original ordering identity. `sender` is the authenticated attester.
+    #[wasm_bindgen(getter_with_clone, js_name = groupTopicOriginalAuthor)]
+    pub group_topic_original_author: Option<Vec<u8>>,
     /// Unaccepted encrypted association. The worker must independently authorize it.
     #[wasm_bindgen(getter_with_clone, js_name = restrictedChannelParentId)]
     pub restricted_channel_parent_id: Option<Vec<u8>>,
@@ -379,6 +386,9 @@ impl EventView {
             reaction: None,
             group_topic_text: None,
             group_topic_clock: None,
+            group_topic_recovery_id: None,
+            group_topic_recovery_target: None,
+            group_topic_original_author: None,
             restricted_channel_parent_id: None,
             restricted_channel_name: None,
             restricted_channel_name_revision: None,
@@ -961,6 +971,81 @@ impl CoreClient {
         )
     }
 
+    /// Encrypts a structurally valid recovery request. The worker must bound
+    /// attempts and validate the selected responder against current membership.
+    #[wasm_bindgen(js_name = sendGroupTopicRequest)]
+    pub fn send_group_topic_request(
+        &mut self,
+        conversation_id: &[u8],
+        request_id: Vec<u8>,
+        responder_device: Vec<u8>,
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        let request = GroupTopicRequest {
+            request_id,
+            responder_device,
+        };
+        if !crate::group_topic::valid_request(&request)
+            || conversation_id.len() != 16
+            || message_id.len() != 16
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid topic request"));
+        }
+        self.send(
+            conversation_id,
+            sent_at_ms,
+            content::Body::GroupTopicRequest(request),
+            message_id,
+        )
+    }
+
+    /// Encrypts one current-state attestation. This does not prove the claimed
+    /// original authorship. An absent state is invalid, not an explicit clear.
+    #[wasm_bindgen(js_name = sendGroupTopicAttestation)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_group_topic_attestation(
+        &mut self,
+        conversation_id: &[u8],
+        request_id: Vec<u8>,
+        recipient_device: Vec<u8>,
+        text: String,
+        clock: f64,
+        original_author: &[u8],
+        sent_at_ms: f64,
+        message_id: Vec<u8>,
+    ) -> Result<Vec<u8>, JsError> {
+        let clock = exact_timestamp(clock).ok_or_else(|| JsError::new("invalid topic clock"))?;
+        if original_author.len() != 32 {
+            return Err(JsError::new("invalid topic ordering identity"));
+        }
+        let (account, device) = original_author.split_at(16);
+        let attestation = GroupTopicAttestation {
+            request_id,
+            recipient_device,
+            state: Some(chat_proto::v1::GroupTopicState {
+                text,
+                clock,
+                original_author_account: account.to_vec(),
+                original_author_device: device.to_vec(),
+            }),
+        };
+        if !crate::group_topic::valid_attestation(&attestation)
+            || conversation_id.len() != 16
+            || message_id.len() != 16
+            || exact_timestamp(sent_at_ms).is_none()
+        {
+            return Err(JsError::new("invalid topic attestation"));
+        }
+        self.send(
+            conversation_id,
+            sent_at_ms,
+            content::Body::GroupTopicAttestation(attestation),
+            message_id,
+        )
+    }
+
     /// Encrypts channel metadata only in the child MLS conversation. The worker
     /// must authorize the sender and verify parent/channel membership before use.
     #[wasm_bindgen(js_name = sendRestrictedChannelInfo)]
@@ -1237,6 +1322,7 @@ impl CoreClient {
                 let mut view = EventView::new("message", conversation_id);
                 view.sender = sender;
                 view.sent_at_ms = content.sent_at_ms as f64;
+                let valid_topic_control = crate::group_topic::valid_control_context(&content);
                 if matches!(
                     &content.body,
                     Some(
@@ -1366,6 +1452,38 @@ impl CoreClient {
                             view.restricted_channel_parent_id = Some(info.parent_conversation_id);
                             view.restricted_channel_name = Some(info.name);
                             view.restricted_channel_name_revision = Some(info.name_revision);
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::GroupTopicRequest(ref request)) => {
+                        if crate::group_topic::valid_request(request) && valid_topic_control {
+                            view.kind = "groupTopicRequest".to_owned();
+                            view.group_topic_recovery_id = Some(request.request_id.clone());
+                            view.group_topic_recovery_target =
+                                Some(request.responder_device.clone());
+                        } else {
+                            view.kind = "ignored".to_owned();
+                        }
+                    }
+                    Some(content::Body::GroupTopicAttestation(ref attestation)) => {
+                        if valid_topic_control
+                            && crate::group_topic::valid_attestation(attestation)
+                            && let Some(topic) = &attestation.state
+                        {
+                            view.kind = "groupTopicAttestation".to_owned();
+                            view.group_topic_recovery_id = Some(attestation.request_id.clone());
+                            view.group_topic_recovery_target =
+                                Some(attestation.recipient_device.clone());
+                            view.group_topic_text = Some(topic.text.clone());
+                            view.group_topic_clock = Some(topic.clock as f64);
+                            view.group_topic_original_author = Some(
+                                [
+                                    topic.original_author_account.as_slice(),
+                                    topic.original_author_device.as_slice(),
+                                ]
+                                .concat(),
+                            );
                         } else {
                             view.kind = "ignored".to_owned();
                         }
@@ -1633,6 +1751,163 @@ mod interaction_tests {
     }
 
     #[test]
+    fn topic_recovery_preserves_attester_and_claimed_original_ordering() {
+        let sender_id = vec![1; 32];
+        let receiver_id = vec![2; 32];
+        let mut sender = Client::new(Device::new(&sender_id).unwrap());
+        let mut receiver = Client::new(Device::new(&receiver_id).unwrap());
+        let kp = receiver.key_packages(1).unwrap().remove(0);
+        let started = sender
+            .start_conversation(
+                &[JoinPackage {
+                    identity: &receiver_id,
+                    key_package: &kp,
+                }],
+                vec![1; 16],
+            )
+            .unwrap();
+        receiver.receive(&started.welcome).unwrap();
+        let id = started.conversation_id;
+        let mut sender = CoreClient {
+            inner: sender,
+            last_sent_content_hash: None,
+        };
+        let mut receiver = CoreClient {
+            inner: receiver,
+            last_sent_content_hash: None,
+        };
+        let request = GroupTopicRequest {
+            request_id: vec![7; 16],
+            responder_device: sender_id.clone(),
+        };
+        let envelope = receiver
+            .send_group_topic_request(
+                &id,
+                request.request_id.clone(),
+                request.responder_device.clone(),
+                10.0,
+                vec![2; 16],
+            )
+            .unwrap();
+        let event = sender.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "groupTopicRequest");
+        assert_eq!(event.sender, receiver_id);
+        assert_eq!(
+            event.group_topic_recovery_id,
+            Some(request.request_id.clone())
+        );
+        assert_eq!(
+            event.group_topic_recovery_target,
+            Some(request.responder_device)
+        );
+        assert!(event.content_hash.is_none());
+        let attestation = GroupTopicAttestation {
+            request_id: request.request_id,
+            recipient_device: receiver_id,
+            state: Some(chat_proto::v1::GroupTopicState {
+                text: String::new(),
+                clock: crate::group_topic::MAX_TOPIC_CLOCK,
+                original_author_account: vec![3; 16],
+                original_author_device: vec![4; 16],
+            }),
+        };
+        let state = attestation.state.as_ref().unwrap();
+        let author = [
+            state.original_author_account.as_slice(),
+            state.original_author_device.as_slice(),
+        ]
+        .concat();
+        let envelope = sender
+            .send_group_topic_attestation(
+                &id,
+                attestation.request_id.clone(),
+                attestation.recipient_device.clone(),
+                state.text.clone(),
+                state.clock as f64,
+                &author,
+                11.0,
+                vec![3; 16],
+            )
+            .unwrap();
+        let event = receiver.receive(&envelope).unwrap();
+        assert_eq!(event.kind, "groupTopicAttestation");
+        assert_eq!(event.sender, sender_id);
+        assert_eq!(event.conversation_id, id);
+        assert_eq!(
+            event.group_topic_recovery_id,
+            Some(attestation.request_id.clone())
+        );
+        assert_eq!(
+            event.group_topic_recovery_target,
+            Some(attestation.recipient_device.clone())
+        );
+        assert_eq!(event.group_topic_original_author, Some(author));
+        assert_eq!(event.group_topic_text.as_deref(), Some(""));
+        assert_eq!(event.group_topic_clock, Some(state.clock as f64));
+        assert!(event.content_hash.is_none());
+        assert!(event.text.is_none());
+        // Malicious authenticated peers can bypass the sending validator.
+        let mut absent = attestation.clone();
+        absent.state = None;
+        let mut bad_clock = attestation.clone();
+        bad_clock.state.as_mut().unwrap().clock = 0;
+        let mut oversized = attestation.clone();
+        oversized.state.as_mut().unwrap().text = "é".repeat(257);
+        let mut bad_author = attestation.clone();
+        bad_author
+            .state
+            .as_mut()
+            .unwrap()
+            .original_author_account
+            .clear();
+        let cases = [
+            (content::Body::GroupTopicAttestation(absent), 12, None),
+            (content::Body::GroupTopicAttestation(bad_clock), 12, None),
+            (content::Body::GroupTopicAttestation(oversized), 12, None),
+            (content::Body::GroupTopicAttestation(bad_author), 12, None),
+            (
+                content::Body::GroupTopicAttestation(attestation.clone()),
+                0,
+                None,
+            ),
+            (
+                content::Body::GroupTopicAttestation(attestation),
+                12,
+                Some(vec![1; 16]),
+            ),
+            (
+                content::Body::GroupTopicRequest(GroupTopicRequest::default()),
+                12,
+                None,
+            ),
+        ];
+        for (body, sent_at_ms, reply_to) in cases {
+            let content = Content {
+                body: Some(body),
+                sent_at_ms,
+                reply_to,
+                reply_to_hash: None,
+            };
+            let env = sender.inner.send(&id, &content, vec![4; 16]).unwrap();
+            let event = receiver.receive(&env.encode_to_vec()).unwrap();
+            assert_eq!(event.kind, "ignored");
+            assert!(event.group_topic_recovery_id.is_none());
+            assert!(event.group_topic_recovery_target.is_none());
+            assert!(event.group_topic_original_author.is_none());
+            assert!(event.group_topic_text.is_none());
+            assert!(event.content_hash.is_none());
+        }
+        let mut receiver = CoreClient::restore(&receiver.snapshot().unwrap()).unwrap();
+        let next = sender
+            .send_text(&id, "next".into(), 13.0, vec![5; 16], None, None)
+            .unwrap();
+        assert_eq!(
+            receiver.receive(&next).unwrap().text.as_deref(),
+            Some("next")
+        );
+    }
+
+    #[test]
     fn restricted_channel_info_validates_ids_and_utf8_bytes() {
         assert!(valid_restricted_channel_info(&[1; 16], &[2; 16], ""));
         assert!(valid_restricted_channel_info(
@@ -1855,6 +2130,26 @@ pub fn encode_send(
     Ok(client_frame(request_id, client_frame::Body::Send(send)))
 }
 
+/// Require an exact current epoch and recipient set. Use only after the
+/// authenticated relay advertises support on this connection.
+#[wasm_bindgen(js_name = encodeExactRosterSend)]
+pub fn encode_exact_roster_send(
+    request_id: u32,
+    envelope: &[u8],
+    recipients: &Array,
+    silent: bool,
+) -> Result<Vec<u8>, JsError> {
+    let envelope = Envelope::decode(envelope).map_err(|e| JsError::new(&e.to_string()))?;
+    let send = SendEnvelope {
+        envelope: Some(envelope),
+        recipient_devices: array_bytes(recipients),
+        silent,
+        require_exact_roster: true,
+        ..Default::default()
+    };
+    Ok(client_frame(request_id, client_frame::Body::Send(send)))
+}
+
 /// A commit plus the welcome for the members it adds; the server accepts
 /// both together (ADR-0017).
 #[wasm_bindgen(js_name = encodeSendWithWelcome)]
@@ -1874,6 +2169,7 @@ pub fn encode_send_with_welcome(
         welcome_recipients: array_bytes(welcome_recipients),
         silent: false,
         members: array_bytes(members),
+        require_exact_roster: false,
     };
     Ok(client_frame(request_id, client_frame::Body::Send(send)))
 }
@@ -1911,6 +2207,11 @@ pub struct ServerFrameView {
     pub accepted: bool,
     #[wasm_bindgen(js_name = epochConflict)]
     pub epoch_conflict: bool,
+    #[wasm_bindgen(js_name = rosterConflict)]
+    pub roster_conflict: bool,
+    /// `auth`: this relay supports conditional application sends.
+    #[wasm_bindgen(js_name = exactRosterSends)]
+    pub exact_roster_sends: bool,
     #[wasm_bindgen(js_name = errorCode)]
     pub error_code: u32,
     #[wasm_bindgen(getter_with_clone, js_name = errorMessage)]
@@ -1933,6 +2234,8 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
         welcome: false,
         accepted: false,
         epoch_conflict: false,
+        roster_conflict: false,
+        exact_roster_sends: false,
         error_code: 0,
         error_message: String::new(),
         key_packages: 0,
@@ -1943,6 +2246,7 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
             view.kind = "auth".to_owned();
             view.device_id = a.device_id;
             view.key_packages = a.key_packages;
+            view.exact_roster_sends = a.exact_roster_sends;
         }
         Some(server_frame::Body::Deliver(env)) => {
             view.kind = "deliver".to_owned();
@@ -1955,6 +2259,7 @@ pub fn decode_server_frame(bytes: &[u8]) -> Result<ServerFrameView, JsError> {
             view.kind = "send_result".to_owned();
             view.accepted = r.accepted;
             view.epoch_conflict = r.epoch_conflict;
+            view.roster_conflict = r.roster_conflict;
         }
         Some(server_frame::Body::Pong(_)) => view.kind = "pong".to_owned(),
         Some(server_frame::Body::Error(e)) => {

@@ -7,6 +7,7 @@ pub mod attachment;
 pub mod call;
 pub mod client;
 pub mod envelope;
+pub mod group_topic;
 pub mod mls;
 pub mod padding;
 pub mod presence;

@@ -49,6 +49,10 @@ export function canEncryptCalls(): boolean {
 }
 import workerUrl from './worker.ts?worker&url'
 
+// One worker per page in the topic experiment. React can call its render
+// initializer twice in development; an unused worker must not take the lock.
+let topicClient: CoreClient | undefined
+
 /** The subset of `Worker` the client uses, so tests can substitute a fake. */
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void
@@ -76,7 +80,9 @@ export class CoreClient {
   }
 
   static start(): CoreClient {
-    return new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' }))
+    const create = () => new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' }))
+    if (import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true') return (topicClient ??= create())
+    return create()
   }
 
   /** Subscribes to worker events; returns an unsubscribe function. */
@@ -131,6 +137,10 @@ export class CoreClient {
 
   async setGroupTopic(conversationId: string, text: string) {
     expect(await this.call({ type: 'setGroupTopic', conversationId, text }), 'ok')
+  }
+
+  async requestGroupTopic(conversationId: string) {
+    expect(await this.call({ type: 'requestGroupTopic', conversationId }), 'ok')
   }
 
   async renameGroup(conversationId: string, name: string) {

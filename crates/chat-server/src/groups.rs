@@ -39,11 +39,14 @@ pub async fn epoch(
         .ok_or(ApiError::BadRequest(
             "group_id must be base64, 1 to 64 bytes",
         ))?;
-    let row: Option<(i64, Vec<u8>)> =
-        sqlx::query_as("SELECT epoch, last_commit_hash FROM group_epochs WHERE group_id = $1")
-            .bind(group_id)
-            .fetch_optional(db)
-            .await?;
+    // An initial Welcome records an epoch but has no commit to recover.
+    let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT epoch, last_commit_hash FROM group_epochs
+         WHERE group_id = $1 AND last_commit_hash <> ''::bytea",
+    )
+    .bind(group_id)
+    .fetch_optional(db)
+    .await?;
     let (epoch, hash) = row.ok_or(ApiError::NotFound("no commits recorded for this group"))?;
     Ok(Json(Epoch {
         epoch,

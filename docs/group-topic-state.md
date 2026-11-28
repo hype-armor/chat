@@ -4,33 +4,60 @@ ADR-0051 permits an experimental send and receive path for accepted private
 chat groups. An isolated web build can opt in with
 `VITE_EXPERIMENTAL_GROUP_TOPICS=true`. The default build does not send, apply,
 or display topics. An opted-in worker queues a normal MLS-encrypted envelope,
-with no push notification. It persists the MLS ratchet, outbox and accepted
-edit in the same encrypted storage batch before it sends the update. A sender
-only displays the edit as the current topic after relay acceptance and a
-second durable write. The editor reports local queue acceptance, not
+with no push notification. It persists the MLS ratchet and queued edit in the
+same encrypted storage batch before it sends the update. A sender only displays
+the edit as the current topic after relay acceptance and a second durable write. The editor reports local queue acceptance, not
 delivery to every member. An observed membership or epoch change can invalidate a queued edit.
 The worker does not retry queued topics on a different socket. Before it enables
 posting on a new socket, it waits for a Pong after the relay's initial backlog
 and for the preceding deliveries to finish storage. A failed initial backlog
-read closes the relay session. This barrier does not enforce the exact relay
-roster during later concurrent membership changes. Test with the matching relay;
-older relays could answer Ping after a failed initial backlog read.
+read closes the relay session. Topic sends also require the authenticated
+socket to advertise conditional application sends. The relay compares the
+existing envelope epoch and recipient list with its recorded epoch and exact
+current member devices, excluding only the device sending the request. The
+check and queue writes serialize with membership changes. On conflict the
+worker keeps its last accepted topic and asks for a new edit after group
+changes synchronize. It never falls back to an unconditional send. An exact-roster
+send cannot evict queued messages or commits. If any destination queue is full,
+the relay rejects the whole send. Ordinary subset sends keep their existing semantics.
+
+The condition is generic transport metadata, not a topic body, author, clock,
+or snapshot identifier. The relay can infer likely topic traffic while this
+feature is the only caller of that condition. A new initial Welcome records its
+epoch for conditional sends. Groups without a recorded epoch must wait for a later authenticated
+membership commit. All relay writers sharing the database must run the new
+locking protocol before opt-in clients rely on it. Upgrade older opt-in clients
+as well: their existing topic sends do not request this check.
 
 A recipient must opt in too. The worker verifies the authenticated MLS sender
 against its current device membership. A message from a retained epoch can
 apply only while that exact device is still a current member. No sender or
 epoch from outer metadata grants authority. Topic state is device-local; a
-new device or new member can have an unknown topic until another edit arrives.
+new member or device can fetch the current topic if another member has it.
 The experiment requires at least 3 distinct accounts in the authenticated MLS
 roster. The normal group UI also accepts 2-account groups; the topic editor
-cannot use that UI classification to distinguish them from direct chats. The
-first topic slice applies to parent groups, not their restricted channels.
+cannot use that UI classification to distinguish them from direct chats.
+Do not lift this guard using editable metadata. A new authenticated MLS kind
+would require a compatibility and migration decision (#182). Topics apply to
+parent groups, not their restricted channels.
 Editing requires an online connection. Only 1 topic per group can wait in the
 outbox, and each device can author at most 32 updates per observed epoch. This
 bounds the skipped MLS generations if queued updates are canceled.
 
-The current snapshot protocol described below is not implemented. Do not
-enable this experiment by default or deploy it as a complete group feature.
+Do not enable this experiment by default or deploy it as a complete group feature.
+
+### Browser storage ownership
+
+An opt-in build allows one active Chat tab per origin and browser storage
+partition. Its worker acquires an exclusive Web Lock before opening shared
+IndexedDB or connecting. Waiting tabs show a message and reject commands.
+When the browser releases the lock, a waiting tab starts a fresh engine from
+storage. The opt-in build cannot start without worker Web Locks. Default builds
+do not participate.
+
+Before switching builds, close all Chat tabs and installed windows for that
+origin, including older tabs. The lock cannot protect against nonparticipating
+builds. Prefer a separate origin for experiments.
 
 CI runs the real-relay browser check in a separate opt-in build. To repeat it
 from `web` with a disposable `DATABASE_URL`, run:
@@ -40,8 +67,10 @@ VITE_EXPERIMENTAL_GROUP_TOPICS=true pnpm exec vite build --outDir dist-group-top
 E2E_SERVER=1 E2E_GROUP_TOPICS=1 pnpm exec playwright test e2e/group-topic-send.spec.ts
 ```
 
-The test uses 3 accounts. It checks sending, reload, clearing and the absence
-of topic events in normal chat history.
+The browser tests check sending, clearing, same-context tab handoff, and late
+member recovery of a clear without topic events or prior messages in history. To test waiting, handoff, and reload
+without a relay, run `pnpm exec playwright test -c playwright.topic-tabs.config.ts`
+from `web`.
 
 Older clients ignore the unknown body. They must still persist the advanced MLS
 ratchet after decryption, or later messages can fail. They do not display or
@@ -81,23 +110,58 @@ against malicious members. Epoch changes do not reset the clock.
 
 ## New members and snapshots
 
-New members do not receive old history by default. The intended snapshot is an
-MLS-encrypted current-state attestation sent by an existing current member to
-the group after the newcomer joins. It must carry the winning update's text,
-clock, and original account/device ordering values, including a cleared topic.
-The authenticated sender attests to those values; forwarding is not proof of
-original authorship. A newcomer must not treat the snapshot as an independently
-verified original update or as moderation evidence. Snapshots must merge by the
-same ordering and must not replace a newer local state. The pure snapshot
-reducer implements this merge only; its caller must authenticate the attester
-and validate current membership and group binding. A malicious member can
-lie about the state, including its ordering values. Offline members and lost
-snapshots can leave newcomers without a topic; the UI must show unknown, not
-claim an empty topic. Snapshot request, delivery, retry, membership races,
-persistence, and rollback protection are not implemented or security reviewed.
-They must be resolved before enabling this feature.
+New members do not receive old history by default. When the topic is unknown,
+**Fetch current topic** requests an MLS-encrypted attestation from one current
+device. If it does not respond in 15 seconds, the user can ask the next device.
+Per group epoch, one device can make at most 4 requests and send at most 8
+attestations. The budgets persist locally; a restarted worker must start a fresh
+request. Socket and membership changes invalidate outstanding requests. Old MLS
+epochs and delayed requests do not trigger replies. The worker discards a queued
+attestation before transport if it expires, the requester becomes blocked, or a
+newer topic supersedes it.
+Both controls use the exact-roster send condition and the durable outbox.
+A response and its ratchet changes persist before transport. The receiving
+worker persists the ratchet and accepted winner before publishing or acknowledging.
 
-No topic content, topic-specific type flag, author, clock, or snapshot metadata
-may be sent in plaintext to the server. Use the existing encrypted message
-transport without adding server-visible topic metadata. This foundation adds no
-channel membership, server policy, or stronger moderation.
+The attester supplies its current accepted state and ordering values. Forwarding
+is not proof of original authorship or proof that no newer topic exists.
+Attestations merge by the live-update ordering and cannot replace a newer local
+winner. A malicious current member can lie or claim an extreme clock. An offline
+member, unknown state, or a lost snapshot can leave recovery incomplete. The UI
+continues to show unknown rather than an empty topic.
+
+### Current-state recovery wire format
+
+`Content.group_topic_request` and `Content.group_topic_attestation` are encrypted
+MLS application bodies. They add no relay or envelope metadata. A request carries
+a fresh 16-byte `request_id` and the intended responder's 32-byte MLS device
+identity. The encrypted request ID is independent of the relay-visible envelope
+message ID. The authenticated MLS sender supplies the requester identity.
+
+An attestation echoes `request_id`, names the 32-byte requesting device as
+`recipient_device`, and requires one `GroupTopicState`. That state preserves the
+winning text, clock, and original 16-byte account and device ordering values.
+The original author can be a removed member. The authenticated `EventView.sender`
+remains the attester; the original author fields are only claims. This protocol
+adds no proof of original authorship and no new cryptographic primitive.
+
+An unknown topic produces no attestation. An absent state is invalid. An explicit
+clear requires a present state with empty text, a positive safe-integer clock,
+and both original ordering identities. The codec limits text to 512 UTF-8 bytes.
+It rejects invalid identity widths, invalid timestamps, and reply metadata on
+recovery controls. WASM returns structurally validated recovery fields with a
+separate event kind. A recovery control is not a quote target or history message.
+
+The worker must match each response to a pending request in the same authenticated
+conversation. It must verify the intended recipient, selected responder, current
+membership, request lifetime, and lifecycle/epoch fences before acceptance. The
+request ID and intended responder permit bounded matching; they do not enforce
+budgets, freshness, or authorization themselves. Retries and responder selection
+belong in the worker. All group members can decrypt these fields; the recipient
+field does not provide confidentiality from other members. No prior revisions
+or history lists are included.
+
+No topic content, topic-specific type flag, author, clock, or snapshot fields
+are sent in plaintext. The relay sees the generic conditional-send requirement
+and existing envelope metadata. This work adds no channel membership policy
+or stronger moderation.

@@ -420,11 +420,25 @@ impl Client {
             .conversations
             .get_mut(&env.conversation_id)
             .ok_or(Error::Malformed("unknown conversation"))?;
-        Ok(match envelope::open(conv, &self.device, env)? {
+        let (received, message_epoch) = envelope::open_with_epoch(conv, &self.device, env)?;
+        Ok(match received {
             Received::Application { sender, data } => {
                 let content = Content::decode(data.as_slice())?;
                 // Presence is never exposed through the durable receive path.
                 if matches!(content.body, Some(content::Body::Presence(_))) {
+                    return Ok(Event::Ignored);
+                }
+                // Recovery controls do not cross epochs, even when the sender is
+                // still a member. Discard the body, not the advanced ratchet.
+                if message_epoch != conv.epoch()
+                    && matches!(
+                        content.body,
+                        Some(
+                            content::Body::GroupTopicRequest(_)
+                                | content::Body::GroupTopicAttestation(_)
+                        )
+                    )
+                {
                     return Ok(Event::Ignored);
                 }
                 if let Some(content::Body::Deletion(deletion)) = &content.body

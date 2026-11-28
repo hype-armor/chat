@@ -122,6 +122,11 @@ A topic is authenticated, encrypted group state. Define bounded length,
 authorized authors, ordering, conflict handling, and an authenticated current
 snapshot for newly added members. Do not expose it to the server.
 
+The opt-in topic build requires exclusive ownership of browser chat storage
+before it starts an engine. This constraint does not apply to default builds.
+See [the topic storage ownership rules](../group-topic-state.md#browser-storage-ownership)
+for the Web Locks requirement and upgrade procedure.
+
 The proposed controls are moderated mode, speaking permission (voice), and
 account bans for invite-only groups. Define their exact enforcement and
 privacy model before implementation. Removing access requires an MLS

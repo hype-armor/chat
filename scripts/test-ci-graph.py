@@ -143,12 +143,15 @@ def validate(workflow):
     browser_tests = [step for step in jobs["web-browser"]["steps"]
                      if "playwright test" in step.get("run", "")
                      or step.get("run") == "pnpm --filter web e2e"]
-    assert len(browser_tests) == 4
+    assert len(browser_tests) == 5
     for step in browser_tests:
         assert step["env"]["PW_ALL_BROWSERS"] == "1"
         assert step["env"]["CI"] == "1"
-    fixtures, standard, channels, topics = browser_tests
+    fixtures, topic_tabs, standard, channels, topics = browser_tests
     assert "playwright.fixtures.config.ts" in fixtures["run"]
+    assert "playwright.topic-tabs.config.ts" in topic_tabs["run"]
+    assert "DATABASE_URL" not in topic_tabs["env"]
+    assert browser.index(topic_tabs["run"]) < browser.index("docker run")
     assert standard["run"] == "pnpm --filter web e2e"
     assert standard["env"]["E2E_SERVER"] == "1"
     assert standard["env"]["E2E_LIVEKIT"] == "ws://127.0.0.1:7880"
@@ -162,7 +165,7 @@ def validate(workflow):
     assert channels["env"]["E2E_RESTRICTED_CHANNELS"] == "1"
     assert channels["env"]["E2E_SERVER"] == "1"
     assert channels["env"]["DATABASE_URL"] == standard["env"]["DATABASE_URL"]
-    for step in (fixtures, standard, channels):
+    for step in (fixtures, topic_tabs, standard, channels):
         assert "VITE_EXPERIMENTAL_GROUP_TOPICS" not in step["env"]
         assert "E2E_GROUP_TOPICS" not in step["env"]
     assert "vite build --outDir dist-group-topics" in topics["run"]

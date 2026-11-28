@@ -124,8 +124,15 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - The opt-in pre-topic WASM compatibility check uses independently built old/current packages
   and explicit provenance manifests; see `docs/testing-topic-legacy-wasm.md`.
   A current-only smoke test is not evidence of old-client compatibility.
-- Keep `VITE_EXPERIMENTAL_GROUP_TOPICS` off in release builds. See
-  `docs/group-topic-state.md` for scope and the isolated real-server browser check.
+- Topic recovery controls carry encrypted request correlation and a required current
+  state. An absent state is unknown, never a clear. Keep authenticated attesters
+  separate from claimed original ordering identities. Require conditional sends
+  on a capable authenticated socket. Do not fall back to unconditional sends.
+- Keep `VITE_EXPERIMENTAL_GROUP_TOPICS` off in release builds. An opt-in worker
+  must own the origin's exclusive chat storage lock before starting its engine.
+  Waiting workers must reject commands, not queue them. Use same-context tabs
+  to test handoff. Close nonparticipating tabs before switching builds.
+  See `docs/group-topic-state.md` for scope and the isolated browser checks.
 - Run browser tests against isolated test services, never a live deployment.
 - Restricted channels are opt-in via `VITE_EXPERIMENTAL_RESTRICTED_CHANNELS=true`.
   Do not send channel names or child conversation IDs in parent group traffic.
