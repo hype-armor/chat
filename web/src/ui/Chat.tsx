@@ -151,6 +151,7 @@ export function Chat({
   }, [calls, groupCalls])
   calls.relayOnly = view.relayCalls
   const conversation = view.conversations.find((c) => c.id === selected)
+  const contacts = contactChoices(view.conversations)
   const select = (id: string) => {
     setPanel('chats')
     setSelected(id)
@@ -273,7 +274,7 @@ export function Chat({
                 </button>
                 <h2>{panel === 'chat' ? 'New chat' : 'New group'}</h2>
               </div>
-              {panel === 'chat' ? <NewChat core={core} onStarted={select} /> : <NewGroup core={core} onCreated={select} />}
+              {panel === 'chat' ? <NewChat core={core} onStarted={select} /> : <NewGroup core={core} contacts={contacts} onCreated={select} />}
             </section>
           ) : (
             <>
@@ -298,6 +299,7 @@ export function Chat({
             scrollPositions={scrollPositions}
             calls={calls}
             groupCalls={groupCalls}
+            contacts={contacts}
             id={conversation.id}
             title={conversation.title}
             isGroup={conversation.isGroup}
@@ -901,6 +903,7 @@ function NewChat({ core, onStarted }: { core: CoreClient; onStarted: (id: string
 
 function GroupInfo({
   core,
+  contacts,
   messages,
   id,
   title,
@@ -912,6 +915,7 @@ function GroupInfo({
   onAdded,
 }: {
   core: CoreClient
+  contacts: ContactChoice[]
   messages: ChatMessage[]
   id: string
   title: string
@@ -923,6 +927,8 @@ function GroupInfo({
   onAdded: () => void
 }) {
   const [members, setMembers] = useState<MemberInfo[]>([])
+  const [membersLoaded, setMembersLoaded] = useState(false)
+  const [membersError, setMembersError] = useState(false)
   const [verifying, setVerifying] = useState<MemberInfo>()
   const [name, setName] = useState(title)
   const [editing, setEditing] = useState(false)
@@ -945,7 +951,9 @@ function GroupInfo({
 
   useEffect(() => {
     let live = true
-    const load = () => core.members(id).then((m) => live && setMembers(m))
+    const load = () => core.members(id).then((m) => {
+      if (live) { setMembers(m); setMembersLoaded(true); setMembersError(false) }
+    }).catch(() => { if (live) setMembersError(true) })
     load()
     const unsubscribe = core.subscribe((e) => e.type === 'view' && load())
     return () => {
@@ -1019,7 +1027,9 @@ function GroupInfo({
       <div className="details-members" hidden={!!verifying}>
         <h3>Members</h3>
         {active && <button type="button" className="link add-member" onClick={onAdd}>＋ Add people</button>}
-        {adding && active && <AddPeople core={core} id={id} onDone={onAdded} />}
+        {adding && active && (membersLoaded && !membersError
+          ? <AddPeople core={core} id={id} contacts={contacts} excluded={members.map((m) => m.account)} onDone={onAdded} />
+          : <p role="status">{membersError ? 'Could not load members. Close and reopen group details to retry.' : 'Loading members…'}</p>)}
         <ul className="members" aria-label="Members">
           {members.map((m) => (
             <li key={m.account}>
@@ -1085,6 +1095,54 @@ function GroupInfo({
   )
 }
 
+export type ContactChoice = { account: string; name: string }
+
+/** Only accepted, active direct chats provide contacts for this picker. */
+export function contactChoices(conversations: ConversationSummary[]): ContactChoice[] {
+  const contacts = new Map<string, ContactChoice>()
+  for (const conversation of conversations) {
+    if (conversation.isGroup || !conversation.peer || conversation.status !== 'active' || conversation.request || conversation.blocked) continue
+    contacts.set(conversation.peer, { account: conversation.peer, name: conversation.title })
+  }
+  return [...contacts.values()].sort((a, b) => a.name.localeCompare(b.name) || a.account.localeCompare(b.account))
+}
+
+function ContactPicker({ contacts, selected, onChange, busy }: {
+  contacts: ContactChoice[]
+  selected: string[]
+  onChange: (selected: string[]) => void
+  busy: boolean
+}) {
+  if (!contacts.length) return null
+  return (
+    <fieldset className="contact-picker" disabled={busy}>
+      <legend>Existing contacts</legend>
+      {contacts.map((contact) => (
+        <label key={contact.account}>
+          <input type="checkbox" checked={selected.includes(contact.account)} onChange={(event) => onChange(
+            event.target.checked ? [...selected, contact.account] : selected.filter((id) => id !== contact.account),
+          )} />
+          <span>{contact.name}<small> · {contact.account}</small></span>
+        </label>
+      ))}
+    </fieldset>
+  )
+}
+
+function useSelectedContacts(contacts: ContactChoice[]) {
+  const [selected, setSelected] = useState<string[]>([])
+  const [removed, setRemoved] = useState(false)
+  const available = new Set(contacts.map((contact) => contact.account))
+  const valid = selected.filter((id) => available.has(id))
+  useEffect(() => {
+    if (valid.length !== selected.length) {
+      setSelected(valid)
+      setRemoved(true)
+    }
+  })
+  return { selected: valid, setSelected, removed }
+}
+
 /** Splits a free-form list of usernames (commas, spaces or new lines). */
 export function parseUsernames(text: string): string[] {
   return text.split(/[\s,;]+/).filter(Boolean)
@@ -1108,17 +1166,19 @@ function useAction() {
   return { busy, error, run }
 }
 
-function NewGroup({ core, onCreated }: { core: CoreClient; onCreated: (id: string) => void }) {
+function NewGroup({ core, contacts, onCreated }: { core: CoreClient; contacts: ContactChoice[]; onCreated: (id: string) => void }) {
   const [name, setName] = useState('')
   const [usernames, setUsernames] = useState('')
+  const { selected: selectedContacts, setSelected, removed } = useSelectedContacts(contacts)
   const { busy, error, run } = useAction()
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
     run(async () => {
-      onCreated(await core.createGroup(name, parseUsernames(usernames)))
+      onCreated(await core.createGroup(name, parseUsernames(usernames), selectedContacts))
       setName('')
       setUsernames('')
+      setSelected([])
     })
   }
 
@@ -1126,19 +1186,21 @@ function NewGroup({ core, onCreated }: { core: CoreClient; onCreated: (id: strin
     <form className="new-group" onSubmit={submit}>
       <label>
         Group name
-        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={64} />
+        <input autoFocus value={name} onChange={(e) => setName(e.target.value)} required maxLength={64} disabled={busy} />
       </label>
+      <ContactPicker contacts={contacts} selected={selectedContacts} onChange={setSelected} busy={busy} />
+      {removed && <p role="status">A selected contact is no longer available and was removed.</p>}
       <label>
-        Members' usernames
+        Members' usernames (optional)
         <textarea
           value={usernames}
           onChange={(e) => setUsernames(e.target.value)}
-          required
+          disabled={busy}
           rows={3}
           placeholder={'alex.27\nsam.04'}
         />
       </label>
-      <button type="submit" disabled={busy}>
+      <button type="submit" disabled={busy || (!selectedContacts.length && !parseUsernames(usernames).length)}>
         Create group
       </button>
       {error && (
@@ -1150,33 +1212,38 @@ function NewGroup({ core, onCreated }: { core: CoreClient; onCreated: (id: strin
   )
 }
 
-function AddPeople({ core, id, onDone }: { core: CoreClient; id: string; onDone: () => void }) {
+function AddPeople({ core, id, contacts, excluded, onDone }: { core: CoreClient; id: string; contacts: ContactChoice[]; excluded: string[]; onDone: () => void }) {
   const [usernames, setUsernames] = useState('')
+  const available = contacts.filter((contact) => !excluded.includes(contact.account))
+  const { selected: selectedContacts, setSelected, removed } = useSelectedContacts(available)
   const { busy, error, run } = useAction()
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
     run(async () => {
-      await core.addMembers(id, parseUsernames(usernames))
+      await core.addMembers(id, parseUsernames(usernames), selectedContacts)
       setUsernames('')
+      setSelected([])
       onDone()
     })
   }
 
   return (
     <form className="add-people" onSubmit={submit}>
+      <ContactPicker contacts={available} selected={selectedContacts} onChange={setSelected} busy={busy} />
+      {removed && <p role="status">A selected contact is no longer available and was removed.</p>}
       <label>
-        Usernames to add
+        Usernames to add (optional)
         <input
           value={usernames}
           onChange={(e) => setUsernames(e.target.value)}
-          required
+          disabled={busy}
           placeholder="alex.27"
           autoCapitalize="none"
           spellCheck={false}
         />
       </label>
-      <button type="submit" disabled={busy}>
+      <button type="submit" disabled={busy || (!selectedContacts.length && !parseUsernames(usernames).length)}>
         Add
       </button>
       {error && (
@@ -1194,6 +1261,7 @@ function Conversation({
   scrollPositions,
   calls,
   groupCalls,
+  contacts,
   id,
   title,
   isGroup,
@@ -1215,6 +1283,7 @@ function Conversation({
   scrollPositions: Map<string, MessageScrollPosition>
   calls: CallController
   groupCalls: GroupCallController
+  contacts: ContactChoice[]
   id: string
   title: string
   isGroup: boolean
@@ -1954,6 +2023,7 @@ function Conversation({
             <GroupInfo
               key={detailsVersion}
               core={core}
+              contacts={contacts}
               messages={messages}
               id={id}
               title={title}
@@ -1972,7 +2042,7 @@ function Conversation({
                 <VerificationBadge status={verification} />
               </div>
               {panel === 'add' && active ? (
-                <AddPeople core={core} id={id} onDone={() => setPanel(undefined)} />
+                <AddPeople core={core} id={id} contacts={contacts} excluded={peer ? [peer] : []} onDone={() => setPanel(undefined)} />
               ) : panel === 'report' && peer ? (
                 <ReportForm
                   core={core}

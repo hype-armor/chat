@@ -101,12 +101,12 @@ export class CoreClient {
     return expect(await this.call({ type: 'startChat', username }), 'conversation').conversationId
   }
 
-  async createGroup(name: string, usernames: string[]): Promise<string> {
-    return expect(await this.call({ type: 'createGroup', name, usernames }), 'conversation').conversationId
+  async createGroup(name: string, usernames: string[], accountIds?: string[]): Promise<string> {
+    return expect(await this.call({ type: 'createGroup', name, usernames, accountIds }), 'conversation').conversationId
   }
 
-  async addMembers(conversationId: string, usernames: string[]) {
-    expect(await this.call({ type: 'addMembers', conversationId, usernames }), 'ok')
+  async addMembers(conversationId: string, usernames: string[], accountIds?: string[]) {
+    expect(await this.call({ type: 'addMembers', conversationId, usernames, accountIds }), 'ok')
   }
 
   async pushKey(): Promise<string> {

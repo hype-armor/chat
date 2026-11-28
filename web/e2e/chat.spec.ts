@@ -1,5 +1,5 @@
 import { type Page, expect, test } from './fixtures'
-import { conversationAction, createGroup, memberAction, messages, openChat, randomUsername, signUp, startChat } from './support'
+import { compose, conversationAction, createGroup, memberAction, messages, openChat, randomUsername, signUp, startChat } from './support'
 
 test.skip(!process.env.E2E_SERVER, 'needs chat-server and PostgreSQL (set E2E_SERVER=1 and DATABASE_URL)')
 
@@ -379,6 +379,35 @@ for (const colorScheme of ['light', 'dark'] as const) {
     })
   }
 }
+
+test('groups: select existing contacts without knowing their usernames', async ({ browser }) => {
+  test.setTimeout(60_000)
+  const annUsername = randomUsername()
+  const ann = await signUp(browser, 'Ann', annUsername)
+  const ben = await signUp(browser, 'Ben', randomUsername())
+  const cat = await signUp(browser, 'Cat', randomUsername())
+  for (const [page, name] of [[ben, 'Ben'], [cat, 'Cat']] as const) {
+    await startChat(page, annUsername)
+    await page.getByRole('textbox', { name: 'Message', exact: true }).fill(`Hello from ${name}`)
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await openChat(ann, new RegExp(name))
+  }
+  await compose(ann, 'New group')
+  await ann.getByLabel('Group name', { exact: true }).fill('Contacts')
+  await ann.getByRole('checkbox', { name: /^Ben · / }).check()
+  await ann.getByRole('button', { name: 'Create group', exact: true }).click()
+  await expect(ann.getByRole('heading', { name: 'Contacts', exact: true })).toBeVisible()
+  await openChat(ben, /Contacts/)
+  await conversationAction(ann, 'Add people')
+  await expect(ann.getByRole('checkbox', { name: /^Ben · / })).toHaveCount(0)
+  await ann.getByRole('checkbox', { name: /^Cat · / }).check()
+  await ann.getByRole('button', { name: 'Add', exact: true }).click()
+  await openChat(cat, /Contacts/)
+  await ann.getByRole('textbox', { name: 'Message', exact: true }).fill('Hello everyone')
+  await ann.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages(ben).last()).toContainText('Hello everyone')
+  await expect(messages(cat).last()).toContainText('Hello everyone')
+})
 
 test('groups: create, talk, and add someone later', async ({ browser }) => {
   const [annUsername, benUsername, catUsername, danUsername] = [randomUsername(), randomUsername(), randomUsername(), randomUsername()]

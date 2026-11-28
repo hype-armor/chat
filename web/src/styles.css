@@ -725,6 +725,26 @@ textarea {
   border-bottom: 1px solid var(--border);
 }
 
+.new-group .contact-picker,
+.add-people .contact-picker {
+  display: grid;
+  gap: 0.25rem;
+  max-height: 15rem;
+  overflow-y: auto;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  padding: 0.5rem;
+}
+
+.contact-picker label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  overflow-wrap: anywhere;
+}
+
 .messages .sender {
   font-weight: 600;
 }

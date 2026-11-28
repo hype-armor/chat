@@ -22,9 +22,9 @@ async function handle({ request }: RequestEnvelope): Promise<CoreResponseBody> {
     case 'startChat':
       return { type: 'conversation', conversationId: await engine.startChat(request.username) }
     case 'createGroup':
-      return { type: 'conversation', conversationId: await engine.createGroup(request.name, request.usernames) }
+      return { type: 'conversation', conversationId: await engine.createGroup(request.name, request.usernames, request.accountIds) }
     case 'addMembers':
-      await engine.addMembers(request.conversationId, request.usernames)
+      await engine.addMembers(request.conversationId, request.usernames, request.accountIds)
       return { type: 'ok' }
     case 'pushKey':
       return { type: 'pushKey', key: await engine.pushKey() }
