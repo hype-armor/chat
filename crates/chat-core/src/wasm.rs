@@ -215,6 +215,9 @@ pub struct AddedView {
 /// `groupTopicRequest`, `groupTopicAttestation`, `restrictedChannelInfo`, `ignored`.
 #[wasm_bindgen]
 pub struct EventView {
+    /// Authenticated MLS classification, set on Joined only.
+    #[wasm_bindgen(js_name = restrictedChannel)]
+    pub restricted_channel: bool,
     #[wasm_bindgen(getter_with_clone)]
     pub kind: String,
     #[wasm_bindgen(getter_with_clone, js_name = conversationId)]
@@ -378,6 +381,7 @@ fn valid_restricted_channel_info(channel_id: &[u8], parent_id: &[u8], name: &str
 impl EventView {
     fn new(kind: &str, conversation_id: Vec<u8>) -> Self {
         Self {
+            restricted_channel: false,
             kind: kind.to_owned(),
             conversation_id,
             sender: Vec::new(),
@@ -828,6 +832,27 @@ impl CoreClient {
         let started = self
             .inner
             .start_conversation(&joins, message_id)
+            .map_err(js_err)?;
+        Ok(StartedView {
+            conversation_id: started.conversation_id,
+            welcome: started.welcome.encode_to_vec(),
+        })
+    }
+
+    /// Creates a new group with an authenticated private restricted-channel marker.
+    #[wasm_bindgen(js_name = startRestrictedConversation)]
+    pub fn start_restricted_conversation(
+        &mut self,
+        identities: &Array,
+        key_packages: &Array,
+        welcome_id: Vec<u8>,
+    ) -> Result<StartedView, JsError> {
+        let identities = array_bytes(identities);
+        let kps = array_bytes(key_packages);
+        let joins = join_packages(&identities, &kps)?;
+        let started = self
+            .inner
+            .start_restricted_conversation(&joins, welcome_id)
             .map_err(js_err)?;
         Ok(StartedView {
             conversation_id: started.conversation_id,
@@ -1492,7 +1517,14 @@ impl CoreClient {
                 }
                 view
             }
-            Event::Joined { conversation_id } => EventView::new("joined", conversation_id),
+            Event::Joined {
+                conversation_id,
+                restricted_channel,
+            } => {
+                let mut view = EventView::new("joined", conversation_id);
+                view.restricted_channel = restricted_channel;
+                view
+            }
             Event::EpochChanged {
                 conversation_id, ..
             } => EventView::new("epoch", conversation_id),
@@ -1603,6 +1635,39 @@ fn valid_typing_times(sent: u64, expires: u64) -> bool {
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+
+    #[test]
+    fn joined_binding_exposes_only_authenticated_restricted_classification() {
+        for restricted in [false, true] {
+            let sender_id = vec![1; 32];
+            let receiver_id = vec![2; 32];
+            let mut sender = Client::new(Device::new(&sender_id).unwrap());
+            let receiver = Client::new(Device::new(&receiver_id).unwrap());
+            let kp = receiver.key_packages(1).unwrap().remove(0);
+            let joins = [JoinPackage {
+                identity: &receiver_id,
+                key_package: &kp,
+            }];
+            let started = if restricted {
+                sender.start_restricted_conversation(&joins, vec![1; 16])
+            } else {
+                sender.start_conversation(&joins, vec![1; 16])
+            }
+            .unwrap();
+            let mut receiver = CoreClient {
+                inner: receiver,
+                last_sent_content_hash: None,
+            };
+            let envelope = started.welcome.encode_to_vec();
+            let joined = receiver.receive(&envelope).unwrap();
+            assert_eq!(joined.kind, "joined");
+            assert_eq!(joined.restricted_channel, restricted);
+            assert_eq!(joined.conversation_id, started.conversation_id);
+            let duplicate = receiver.receive(&envelope).unwrap();
+            assert_eq!(duplicate.kind, "ignored");
+            assert!(!duplicate.restricted_channel);
+        }
+    }
 
     #[test]
     fn deletion_bindings_expose_authenticated_fields_and_clear_visible_hashes() {

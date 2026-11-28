@@ -1,5 +1,5 @@
 import { expect, test, type Page } from './fixtures'
-import { closeDetails, conversationAction, conversationDetails, createGroup, linkDevice, memberAction, messages, openChat, randomUsername, signUp } from './support'
+import { closeDetails, conversationAction, conversationDetails, createGroup, linkDevice, memberAction, messages, openChat, openSetting, randomUsername, signUp } from './support'
 
 test.skip(process.env.E2E_SERVER !== '1' || process.env.E2E_RESTRICTED_CHANNELS !== '1',
   'needs a disposable relay and a build with VITE_EXPERIMENTAL_RESTRICTED_CHANNELS=true')
@@ -99,6 +99,62 @@ test('a linked device joins a private channel only after explicit admission', as
   await expect(messages(bobLinked).filter({ hasText: 'After device admission' })).toHaveCount(1)
   await expect(messages(bob).filter({ hasText: 'After device admission' })).toHaveCount(1)
   await expect(cathyLinked.getByText('Device channel', { exact: true })).toHaveCount(0)
+})
+
+test('backup restore keeps only local history and requires a fresh private channel invitation', async ({ browser }) => {
+  test.setTimeout(150_000)
+  const [bobName, cathyName] = [randomUsername(), randomUsername()]
+  const alice = await signUp(browser, 'Alice', randomUsername())
+  const bob = await signUp(browser, 'Bob', bobName)
+  const cathy = await signUp(browser, 'Cathy', cathyName)
+  await createGroup(alice, 'Restore parent', [bobName, cathyName])
+  await message(alice, 'Parent ready')
+  for (const page of [bob, cathy]) {
+    await openChat(page, /Restore parent/)
+    await expect(messages(page).filter({ hasText: 'Parent ready' })).toHaveCount(1)
+  }
+  await (await channelList(alice)).getByRole('button', { name: 'Create private channel' }).click()
+  const form = alice.getByRole('form', { name: 'Create private channel' })
+  await form.getByLabel('Channel name').fill('Restore channel')
+  await form.getByRole('checkbox', { name: new RegExp(bobName.replace('.', '\\.')) }).check()
+  await form.getByRole('button', { name: 'Create private channel' }).click()
+  await expect(alice.getByRole('heading', { name: 'Restore channel', exact: true })).toBeVisible()
+  await (await channelList(bob)).getByRole('button', { name: 'Restore channel' }).click()
+  await message(alice, 'Included in Bob’s backup')
+  await expect(messages(bob).filter({ hasText: 'Included in Bob’s backup' })).toHaveCount(1)
+  await openSetting(bob, 'Backup')
+  await bob.getByRole('button', { name: 'Turn on backup' }).click()
+  const recoveryKey = (await bob.getByTestId('recovery-key').textContent())!.trim()
+  await bob.getByLabel("I've stored my recovery key somewhere safe").check()
+  await bob.getByRole('button', { name: 'Done' }).click()
+  await expect(bob.getByTestId('backup-status')).toContainText('Last backup')
+  await bob.context().close()
+  await message(alice, 'Not in Bob’s backup')
+
+  const restored = await (await browser.newContext()).newPage()
+  await restored.goto('/')
+  await restored.getByRole('button', { name: /Restore from backup/ }).click()
+  await restored.getByRole('textbox', { name: 'Username', exact: true }).fill(bobName)
+  await restored.getByRole('textbox', { name: 'Recovery key', exact: true }).fill(recoveryKey)
+  await restored.getByRole('button', { name: 'Restore', exact: true }).click()
+  await expect(restored.getByRole('status', { name: 'Connection status' })).toHaveText('Connected')
+  await openChat(restored, /Restore parent/)
+  await (await channelList(restored)).getByRole('button', { name: 'Restore channel' }).click()
+  await closeDetails(restored)
+  await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toBeHidden()
+  await expect(messages(restored)).toHaveText([/Included in Bob’s backup/])
+
+  await conversationAction(alice, 'Invite to private channel')
+  const invite = alice.getByRole('form', { name: 'Invite to private channel' })
+  await invite.getByRole('checkbox', { name: new RegExp(bobName.replace('.', '\\.')) }).check()
+  await invite.getByRole('button', { name: 'Invite members' }).click()
+  // The archived selection may clear while a replacement binding is pending.
+  await restored.getByRole('button', { name: /Restore parent/ }).click()
+  await (await channelList(restored)).getByRole('button', { name: 'Restore channel' }).click()
+  await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible({ timeout: 30_000 })
+  await message(alice, 'After the new invitation')
+  await expect(messages(restored)).toHaveText([/Included in Bob’s backup/, /After the new invitation/])
+  await expect(cathy.getByText('Restore channel', { exact: true })).toHaveCount(0)
 })
 
 test('parent removal repairs the private channel without readmitting the removed member', async ({ browser }) => {

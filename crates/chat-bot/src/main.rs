@@ -840,7 +840,9 @@ impl App {
                             );
                         }
                     }
-                    Ok(CoreEvent::Joined { conversation_id }) => {
+                    Ok(CoreEvent::Joined {
+                        conversation_id, ..
+                    }) => {
                         let epoch = match client.epoch(&conversation_id) {
                             Ok(v) => v,
                             Err(_) => {

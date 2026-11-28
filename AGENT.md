@@ -136,6 +136,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Run browser tests against isolated test services, never a live deployment.
 - Restricted channels are opt-in via `VITE_EXPERIMENTAL_RESTRICTED_CHANNELS=true`.
   Do not send channel names or child conversation IDs in parent group traffic.
+  Require the authenticated private MLS marker for new joins. Hide the child and
+  block ordinary traffic until the child-only binding passes the parent checks.
+  Do not fall back to unmarked Welcomes for older KeyPackages.
   Authorize name edits using current parent admins and exact child device membership.
   Send and reconcile name revisions only in the child MLS conversation.
   Wait for initial relay catch-up. Repair observed removals using exact MLS devices.

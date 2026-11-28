@@ -85,7 +85,9 @@ that receipt if it lost the reply and the relay has since accepted another
 commit. An uncertain request can resend the exact commit once per fresh socket,
 only if the authenticated removal plan still matches. If the worker cannot
 confirm the outcome, that channel stays paused. Queue eviction can prevent
-recovery. A revoked, unsent Welcome is not retried; the creator may
+recovery. A queued initial Welcome can go to its original recipients if
+every existing child leaf remains eligible. A parent addition does not change
+those recipients. A revoked, unsent Welcome is not retried; the creator may
 need to recreate the channel.
 
 Linked or restored devices do not join a known restricted channel automatically.
@@ -96,16 +98,27 @@ only authenticated parent devices of existing child accounts. It must settle
 observed removals first, and it does not replay older queued ciphertext. If all
 child leaves of an account have been removed, an admin must invite the account
 again. Admission does not transfer history from other devices. The account's
-own encrypted backup can contain its previous local history.
+own encrypted backup can contain its previous local history. After a new
+invitation, the restored device validates a new binding to the same parent
+before sending. Key claims use at most 200 devices per request; the client
+stages no membership change until all claims succeed. A failed attempt can
+still charge the configured quota or leave temporary leases.
+
+The encrypted Welcome for a new restricted channel authenticates a versioned
+MLS GroupContext marker. The marker does not carry the name or parent ID.
+Until a child-only binding passes the parent checks, the client hides the
+channel, excludes it from ordinary device sync, and blocks ordinary sends.
+KeyPackages from before marker support cannot join new marked channels. Wait
+for compatible packages before creating or changing a marked channel. There
+is no unmarked fallback. Existing legacy bindings remain restricted, but new
+invitations require creating a marked channel. Update all participating
+clients and retire unfinished legacy setups before enabling the experiment.
 
 Without a surviving eligible child device, the channel can remain paused.
 The local check cannot see a commit the relay has not delivered. It does not
-enforce an atomic cutoff across the parent and child. An invited device can
-briefly see an unnamed conversation before its encrypted channel metadata
-arrives. The first Welcome does not authenticate the channel classification.
-That interval needs a separate join design before default enablement.
-Rejoining on a fresh device is distinct from accepting a Welcome for an
-already-known, inactive MLS conversation, which this change does not support.
+enforce an atomic cutoff across the parent and child. Rejoining on a fresh
+device is distinct from replacing already-known, inactive MLS state on the
+same device; this protocol does not replace that state.
 
 The conversation list nests locally visible private channels under the parent.
 An eligible parent admin who is also a current child member can rename the
@@ -115,8 +128,9 @@ parent admins. Names are sent through the child only. A binding from a current
 client carries its latest accepted name revision for newly invited devices.
 Compare revisions first and names second to resolve concurrent edits
 independently of delivery order. A legacy binding without a revision cannot
-replace an established name. Older clients can continue to use the channel,
-but do not update or forward names that changed after their initial binding.
+replace an established name. Older clients can continue to use an existing
+legacy channel, but do not update or forward names that changed after their
+initial binding.
 
 CI runs a separate opt-in build for the real-relay test against disposable
 services. To repeat it from `web` with a disposable `DATABASE_URL`, run:

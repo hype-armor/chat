@@ -17,6 +17,33 @@ pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_
 /// membership change (and delivered after it) still decrypt. A small
 /// forward-secrecy trade-off: those few epochs' keys live a little longer.
 const MAX_PAST_EPOCHS: usize = 5;
+/// Private-use MLS extension. Its payload is a version, not a parent identifier.
+const RESTRICTED_CHANNEL_EXTENSION: u16 = 0xff01;
+const RESTRICTED_CHANNEL_V1: &[u8] = &[1];
+
+fn channel_capabilities() -> Capabilities {
+    Capabilities::builder()
+        .extensions(vec![ExtensionType::Unknown(RESTRICTED_CHANNEL_EXTENSION)])
+        .build()
+}
+
+fn restricted_channel(extensions: &Extensions<GroupContext>) -> Result<bool> {
+    match extensions.unknown(RESTRICTED_CHANNEL_EXTENSION) {
+        None => Ok(false),
+        Some(marker) if marker.0 == RESTRICTED_CHANNEL_V1 => Ok(true),
+        Some(_) => Err(Error::Malformed("unsupported restricted channel marker")),
+    }
+}
+
+fn validate_marker_transition(
+    current: &Extensions<GroupContext>,
+    next: &Extensions<GroupContext>,
+) -> Result<()> {
+    if restricted_channel(current)? != restricted_channel(next)? {
+        return Err(Error::Malformed("restricted channel marker changed"));
+    }
+    Ok(())
+}
 /// Lower bounds on serialized sizes, checked before the MLS library parses
 /// bytes that came from the server (see `Device::parse_key_package`).
 const MIN_KEY_PACKAGE_BYTES: usize = 128;
@@ -177,6 +204,7 @@ impl Device {
     /// A fresh single-use key package, as uploaded to the key directory.
     pub fn key_package(&self) -> Result<Vec<u8>> {
         let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(channel_capabilities())
             .build(
                 CIPHERSUITE,
                 &self.provider,
@@ -226,6 +254,21 @@ impl Device {
     }
 }
 
+fn accept_restricted_package(device: &Device, join: &JoinPackage<'_>) -> Result<KeyPackage> {
+    let package = device.accept_key_package(join)?;
+    if !package
+        .leaf_node()
+        .capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(RESTRICTED_CHANNEL_EXTENSION))
+    {
+        return Err(Error::Malformed(
+            "key package lacks restricted channel capability",
+        ));
+    }
+    Ok(package)
+}
+
 fn credential_identity(credential: &Credential) -> &[u8] {
     // Only basic credentials are ever created; others have no identity.
     match credential.credential_type() {
@@ -262,7 +305,30 @@ pub struct Conversation {
 
 impl Conversation {
     pub fn create(device: &Device) -> Result<Self> {
+        Self::create_with_classification(device, false)
+    }
+
+    pub fn create_restricted(device: &Device, joins: &[JoinPackage<'_>]) -> Result<Self> {
+        // Validate before creating persistent MLS state.
+        for join in joins {
+            accept_restricted_package(device, join)?;
+        }
+        Self::create_with_classification(device, true)
+    }
+
+    fn create_with_classification(device: &Device, restricted: bool) -> Result<Self> {
+        let extensions = if restricted {
+            Extensions::single(Extension::Unknown(
+                RESTRICTED_CHANNEL_EXTENSION,
+                UnknownExtension(RESTRICTED_CHANNEL_V1.to_vec()),
+            ))
+            .map_err(mls_err)?
+        } else {
+            Extensions::default()
+        };
         let config = MlsGroupCreateConfig::builder()
+            .capabilities(channel_capabilities())
+            .with_group_context_extensions(extensions)
             .ciphersuite(CIPHERSUITE)
             .use_ratchet_tree_extension(true)
             .max_past_epochs(MAX_PAST_EPOCHS)
@@ -278,6 +344,14 @@ impl Conversation {
     }
 
     pub fn join(device: &Device, welcome: &[u8]) -> Result<Self> {
+        Self::join_checked(device, welcome, None)
+    }
+
+    pub(crate) fn join_checked(
+        device: &Device,
+        welcome: &[u8],
+        expected_id: Option<&[u8]>,
+    ) -> Result<Self> {
         // Same reason as `parse_key_package`: a welcome is attacker-supplied
         // bytes that reach the HPKE/KEM code.
         if welcome.len() < MIN_WELCOME_BYTES {
@@ -293,6 +367,19 @@ impl Conversation {
             .use_ratchet_tree_extension(true)
             .max_past_epochs(MAX_PAST_EPOCHS)
             .build();
+        // OpenMLS consumes the matching KeyPackage while staging. Validate on
+        // isolated storage first, so altered relay metadata cannot burn it.
+        // Restage accepted Welcomes on live storage to retain OpenMLS's normal
+        // single-use semantics without replacing unrelated provider entries.
+        let isolated = Provider::import(device.provider.export());
+        let checked = StagedWelcome::new_from_welcome(&isolated, &config, welcome.clone(), None)
+            .map_err(mls_err)?;
+        if expected_id.is_some_and(|id| checked.group_context().group_id().as_slice() != id) {
+            return Err(Error::Malformed("welcome group id mismatch"));
+        }
+        restricted_channel(checked.group_context().extensions())?;
+        drop(checked);
+        drop(isolated);
         let group = StagedWelcome::new_from_welcome(&device.provider, &config, welcome, None)
             .map_err(mls_err)?
             .into_group(&device.provider)
@@ -304,11 +391,20 @@ impl Conversation {
     pub fn load(device: &Device, id: &[u8]) -> Result<Option<Self>> {
         let group =
             MlsGroup::load(device.provider.storage(), &GroupId::from_slice(id)).map_err(mls_err)?;
-        Ok(group.map(|group| Self { group }))
+        group
+            .map(|group| {
+                restricted_channel(group.extensions())?;
+                Ok(Self { group })
+            })
+            .transpose()
     }
 
     pub fn id(&self) -> Vec<u8> {
         self.group.group_id().as_slice().to_vec()
+    }
+
+    pub fn is_restricted_channel(&self) -> Result<bool> {
+        restricted_channel(self.group.extensions())
     }
 
     pub fn epoch(&self) -> u64 {
@@ -358,7 +454,13 @@ impl Conversation {
     ) -> Result<MembershipChange> {
         let key_packages = joins
             .iter()
-            .map(|join| device.accept_key_package(join))
+            .map(|join| {
+                if self.is_restricted_channel()? {
+                    accept_restricted_package(device, join)
+                } else {
+                    device.accept_key_package(join)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let (commit, welcome, _group_info) = self
             .group
@@ -375,6 +477,12 @@ impl Conversation {
     }
 
     pub fn merge_pending_commit(&mut self, device: &Device) -> Result<()> {
+        if let Some(commit) = self.group.pending_commit() {
+            validate_marker_transition(
+                self.group.extensions(),
+                commit.group_context().extensions(),
+            )?;
+        }
         self.group
             .merge_pending_commit(&device.provider)
             .map_err(mls_err)
@@ -449,9 +557,7 @@ impl Conversation {
                 LeafNodeParameters::default(),
             )
             .map_err(mls_err)?;
-        self.group
-            .merge_pending_commit(&device.provider)
-            .map_err(mls_err)?;
+        self.merge_pending_commit(device)?;
         bundle.commit().tls_serialize_detached().map_err(mls_err)
     }
 
@@ -490,6 +596,10 @@ impl Conversation {
                 data: app.into_bytes(),
             },
             ProcessedMessageContent::StagedCommitMessage(commit) => {
+                validate_marker_transition(
+                    self.group.extensions(),
+                    commit.group_context().extensions(),
+                )?;
                 self.group
                     .merge_staged_commit(&device.provider, *commit)
                     .map_err(mls_err)?;
@@ -537,6 +647,204 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marker(bytes: &[u8]) -> Extensions<GroupContext> {
+        Extensions::single(Extension::Unknown(
+            RESTRICTED_CHANNEL_EXTENSION,
+            UnknownExtension(bytes.to_vec()),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn restricted_marker_survives_welcome_membership_and_reload() {
+        let alice = Device::new(b"alice").unwrap();
+        let bob = Device::new(b"bob").unwrap();
+        let kp = bob.key_package().unwrap();
+        let joins = [JoinPackage::of(&bob, &kp)];
+        let mut conv = Conversation::create_restricted(&alice, &joins).unwrap();
+        assert!(conv.is_restricted_channel().unwrap());
+        let welcome = conv.add_members(&alice, &joins).unwrap().welcome;
+        let mut joined = Conversation::join_checked(&bob, &welcome, Some(&conv.id())).unwrap();
+        assert!(joined.is_restricted_channel().unwrap());
+        let carol = Device::new(b"carol").unwrap();
+        let kp = carol.key_package().unwrap();
+        let added = conv
+            .stage_add_members(&alice, &[JoinPackage::of(&carol, &kp)])
+            .unwrap();
+        conv.merge_pending_commit(&alice).unwrap();
+        joined.receive(&bob, &added.commit).unwrap();
+        assert!(joined.is_restricted_channel().unwrap());
+        let update = conv.self_update(&alice).unwrap();
+        joined.receive(&bob, &update).unwrap();
+        assert!(joined.is_restricted_channel().unwrap());
+        let remove = conv.stage_remove_members(&alice, &[b"carol"]).unwrap();
+        conv.merge_pending_commit(&alice).unwrap();
+        joined.receive(&bob, &remove).unwrap();
+        assert!(joined.is_restricted_channel().unwrap());
+        assert_eq!(joined.member_count(), 2);
+        assert!(
+            Conversation::load(&bob, &conv.id())
+                .unwrap()
+                .unwrap()
+                .is_restricted_channel()
+                .unwrap()
+        );
+        assert!(
+            !Conversation::create(&alice)
+                .unwrap()
+                .is_restricted_channel()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn restricted_creation_and_add_refuse_incapable_packages() {
+        let alice = Device::new(b"alice").unwrap();
+        let bob = Device::new(b"bob").unwrap();
+        // Model a legacy client that does not advertise the private extension.
+        let kp = KeyPackage::builder()
+            .build(
+                CIPHERSUITE,
+                &bob.provider,
+                &bob.signer,
+                bob.credential.clone(),
+            )
+            .unwrap()
+            .key_package()
+            .tls_serialize_detached()
+            .unwrap();
+        let joins = [JoinPackage::of(&bob, &kp)];
+        let before = alice.provider.export().len();
+        assert!(Conversation::create_restricted(&alice, &joins).is_err());
+        assert_eq!(alice.provider.export().len(), before);
+        let mut marked = Conversation::create_restricted(&alice, &[]).unwrap();
+        assert!(marked.stage_add_members(&alice, &joins).is_err());
+        assert!(!marked.has_pending_commit());
+        assert_eq!(marked.member_count(), 1);
+        // Legacy packages remain valid for ordinary groups.
+        Conversation::create(&alice)
+            .unwrap()
+            .add_members(&alice, &joins)
+            .unwrap();
+    }
+
+    #[test]
+    fn malformed_and_unsupported_markers_are_rejected() {
+        for bytes in [&[][..], &[0][..], &[2][..], &[1, 0][..]] {
+            assert!(restricted_channel(&marker(bytes)).is_err());
+            assert!(validate_marker_transition(&marker(&[1]), &marker(bytes)).is_err());
+        }
+        assert!(validate_marker_transition(&marker(&[1]), &Extensions::default()).is_err());
+        assert!(validate_marker_transition(&Extensions::default(), &marker(&[1])).is_err());
+    }
+
+    #[test]
+    fn authenticated_marker_changes_are_rejected_before_merge() {
+        for bytes in [None, Some(&[2][..]), Some(&[1, 0][..])] {
+            let mut next = bytes.map(marker).unwrap_or_default();
+            let expected = if bytes.is_some() {
+                // OpenMLS requires a private extension in an update to also
+                // appear in RequiredCapabilities before it can stage the commit.
+                next.add(Extension::RequiredCapabilities(
+                    RequiredCapabilitiesExtension::new(
+                        &[ExtensionType::Unknown(RESTRICTED_CHANNEL_EXTENSION)],
+                        &[],
+                        &[],
+                    ),
+                ))
+                .unwrap();
+                "unsupported restricted channel marker"
+            } else {
+                "restricted channel marker changed"
+            };
+            let alice = Device::new(b"alice").unwrap();
+            let bob = Device::new(b"bob").unwrap();
+            let kp = bob.key_package().unwrap();
+            let joins = [JoinPackage::of(&bob, &kp)];
+            let mut conv = Conversation::create_restricted(&alice, &joins).unwrap();
+            let welcome = conv.add_members(&alice, &joins).unwrap().welcome;
+            let mut joined = Conversation::join(&bob, &welcome).unwrap();
+            let epoch = joined.epoch();
+            let (commit, _, _) = conv
+                .group
+                .update_group_context_extensions(&alice.provider, next, &alice.signer)
+                .unwrap();
+            assert!(matches!(
+                conv.merge_pending_commit(&alice),
+                Err(Error::Malformed(reason)) if reason == expected
+            ));
+            assert!(matches!(
+                joined.receive(&bob, &commit.tls_serialize_detached().unwrap()),
+                Err(Error::Malformed(reason)) if reason == expected
+            ));
+            assert_eq!(joined.epoch(), epoch);
+            assert_eq!(joined.member_count(), 2);
+            assert!(joined.is_restricted_channel().unwrap());
+            assert_eq!(
+                Conversation::load(&bob, &joined.id())
+                    .unwrap()
+                    .unwrap()
+                    .epoch(),
+                epoch
+            );
+            conv.clear_pending_commit(&alice).unwrap();
+            let message = conv.encrypt(&alice, b"still valid").unwrap();
+            assert!(matches!(
+                joined.receive(&bob, &message).unwrap(),
+                Received::Application { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn unsupported_welcome_marker_is_not_installed() {
+        let alice = Device::new(b"alice").unwrap();
+        let bob = Device::new(b"bob").unwrap();
+        let kp = bob.key_package().unwrap();
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(CIPHERSUITE)
+            .use_ratchet_tree_extension(true)
+            .capabilities(channel_capabilities())
+            .with_group_context_extensions(marker(&[2]))
+            .build();
+        let mut group = MlsGroup::new(
+            &alice.provider,
+            &alice.signer,
+            &config,
+            alice.credential.clone(),
+        )
+        .unwrap();
+        let package = alice
+            .accept_key_package(&JoinPackage::of(&bob, &kp))
+            .unwrap();
+        let (_, welcome, _) = group
+            .add_members(&alice.provider, &alice.signer, &[package])
+            .unwrap();
+        let id = group.group_id().as_slice().to_vec();
+        assert!(
+            Conversation::join_checked(&bob, &welcome.tls_serialize_detached().unwrap(), Some(&id))
+                .is_err()
+        );
+        assert!(Conversation::load(&bob, &id).unwrap().is_none());
+    }
+
+    #[test]
+    fn welcome_outer_id_must_match_before_install() {
+        let alice = Device::new(b"alice").unwrap();
+        let bob = Device::new(b"bob").unwrap();
+        let kp = bob.key_package().unwrap();
+        let mut conv = Conversation::create(&alice).unwrap();
+        let welcome = conv
+            .add_members(&alice, &[JoinPackage::of(&bob, &kp)])
+            .unwrap()
+            .welcome;
+        assert!(Conversation::join_checked(&bob, &welcome, Some(b"wrong")).is_err());
+        assert!(Conversation::load(&bob, &conv.id()).unwrap().is_none());
+        let joined = Conversation::join_checked(&bob, &welcome, Some(&conv.id())).unwrap();
+        assert_eq!(joined.id(), conv.id());
+        assert!(Conversation::join_checked(&bob, &welcome, Some(&conv.id())).is_err());
+    }
 
     #[test]
     fn a_package_must_carry_the_identity_its_owner_was_asked_for() {

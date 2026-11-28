@@ -150,6 +150,7 @@ const MEMBER_CHECK_MS = 10 * 60_000
 const KEY_PACKAGE_CHECK_MS = 6 * 60 * 60_000
 const MAX_RECONNECT_MS = 30_000
 const MAX_GROUP_MEMBERS = 50
+const MAX_DEVICES_PER_KEY_CLAIM = 200 // chat-server/src/keys.rs MAX_CLAIM
 const TOPIC_RECOVERY_WAIT_MS = 15_000
 const TOPIC_RECOVERY_MAX_SKEW_MS = 60_000
 const MAX_DISPLAY_NAME_LENGTH = 64
@@ -207,10 +208,16 @@ type Conversation = {
   name?: string
   /** An authenticated binding to a parent group. Never include this in parent traffic. */
   channelParentId?: string
+  /** Latched from the authenticated Welcome, not an outer routing hint. */
+  channelMarked?: boolean
+  /** A replacement device must validate a fresh binding before sending. */
+  channelBindingRequired?: boolean
   /** Devices observed leaving the parent, until removed from this child. Never sync this state. */
   channelRevokedDevices?: string[]
   /** A queued channel binding was canceled and must be issued under the repaired epoch. */
   channelNeedsBinding?: boolean
+  /** The initial Welcome could not settle. This channel must not advance its roster. */
+  channelSetupFailed?: boolean
   /** Authenticated child metadata awaiting the parent's local roster reconciliation. */
   channelInfoCandidate?: ChannelInfoCandidate
   /** Child-only name metadata, independent of membership and parent identity. */
@@ -228,6 +235,14 @@ type Conversation = {
   unread?: number
   lastText?: string
   lastAt: number
+}
+
+function awaitingChannelBinding(conv: Conversation | undefined): boolean {
+  return !!conv && (!!conv.channelBindingRequired || (!conv.channelParentId && (!!conv.channelMarked || !!conv.channelInfoCandidate)))
+}
+
+function channelRosterKey(devices?: readonly ChannelDevice[]): string | undefined {
+  return devices?.map(({ account, device }) => account + device).join(',')
 }
 
 /** A contact resolved through the key directory, with one key package per device. */
@@ -518,7 +533,7 @@ export class Engine {
   private readonly settlingRestrictedChannels = new Set<string>()
   private restrictedRepairRunning = false
   private restrictedRepairAttempt?: { socket: WebSocket; messageId: string }
-  private restrictedAdmission?: { parentId: string; childId: string; deliveryWaiting: boolean }
+  private restrictedDeliveries = new Map<string, number>()
   private acceptingGroupTopics = new Set<string>()
   private topicMembershipMutations = new Set<string>()
   /** Topics must not replay before a replacement socket processes its backlog. */
@@ -578,7 +593,7 @@ export class Engine {
     if (!this.store) return { phase: 'loading' }
     if (!this.account) return { phase: 'signed-out', notice: this.notice }
     const conversations = Object.values(this.state.conversations)
-      .filter((c) => !c.self && !c.channelInfoCandidate && !this.isBlockedChat(c) &&
+      .filter((c) => !c.self && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
       .sort((a, b) => b.lastAt - a.lastAt)
       .map((c) => ({
@@ -946,7 +961,7 @@ export class Engine {
       const messages: Record<string, StoredMessage[]> = {}
       const conversations: State['conversations'] = {}
       for (const c of Object.values(this.state.conversations)) {
-        if (c.self) continue
+        if (c.self || (!c.channelParentId && awaitingChannelBinding(c))) continue
         conversations[c.id] = c
         messages[c.id] = await this.stored(c.id)
       }
@@ -1444,7 +1459,7 @@ export class Engine {
   }
 
   private directorySyncEligible(conv: Conversation): boolean {
-    return !conv.status && !conv.channelParentId && !conv.channelInfoCandidate
+    return !conv.status && !conv.channelParentId && !awaitingChannelBinding(conv)
   }
 
   private syncRosterMatches(conversationId: string, expected: SyncRoster): boolean {
@@ -1643,7 +1658,7 @@ export class Engine {
       blocked: this.state.blocked,
       conversations: Object.fromEntries(
         Object.values(this.state.conversations)
-          .filter((c) => !c.self && !c.status && !c.request && !c.channelParentId && !c.channelInfoCandidate)
+          .filter((c) => !c.self && !c.status && !c.request && !c.channelParentId && !awaitingChannelBinding(c))
           .map((c) => [c.id, { name: c.name, admins: c.admins }]),
       ),
     }
@@ -1711,6 +1726,7 @@ export class Engine {
     for (const [id, meta] of Object.entries(sync.conversations)) {
       const target = this.state.conversations[id]
       if (target) {
+        if (target.channelParentId || awaitingChannelBinding(target)) continue
         this.applyMeta(target, meta)
         if (target.request) this.forgetLocality(id)
         target.request = undefined
@@ -1865,7 +1881,7 @@ export class Engine {
     await this.exclusive(async () => {
       for (const [conversationId, { delivered, read }] of batch) {
         const conv = this.state.conversations[conversationId]
-        if (!conv || conv.status) continue
+        if (!conv || conv.status || awaitingChannelBinding(conv) || (conv.channelParentId && !this.restrictedChannelReady(conv))) continue
         const recipients = this.recipients(conversationId)
         if (recipients.length === 0) continue
         for (const [isRead, ids] of [
@@ -1989,7 +2005,7 @@ export class Engine {
   private isKnown(account: string, except: string): boolean {
     if (account === this.myAccount() || this.state.usernames[account]) return true
     return Object.values(this.state.conversations).some(
-      (c) => c.id !== except && !c.request && !c.self && c.peers.includes(account),
+      (c) => c.id !== except && !c.request && !c.self && !awaitingChannelBinding(c) && c.peers.includes(account),
     )
   }
 
@@ -2105,7 +2121,7 @@ export class Engine {
     const found = await api.lookup(account.token, username)
     const peer = found.account_id.replaceAll('-', '').toLowerCase()
     if (peer === account.accountId.replaceAll('-', '').toLowerCase()) throw new Error("You can't start a chat with yourself")
-    const existing = Object.values(this.state.conversations).find((c) => c.peers.length === 1 && c.peers[0] === peer)
+    const existing = Object.values(this.state.conversations).find((c) => !c.channelParentId && !awaitingChannelBinding(c) && c.peers.length === 1 && c.peers[0] === peer)
     if (existing) return existing.id
 
     const claimed = await api.claim(account.token, found.device_ids)
@@ -2197,7 +2213,7 @@ export class Engine {
 
   private restrictedParent(id: string): Conversation | undefined {
     const parent = this.conv(id)
-    if (!parent || parent.self || parent.status || parent.request || parent.channelParentId || !isGroupView(parent) ||
+    if (!parent || parent.self || parent.status || parent.request || parent.channelParentId || awaitingChannelBinding(parent) || !isGroupView(parent) ||
         this.state.pendingCommit?.conversationId === id || !this.restrictedRoster(id) ||
         this.core!.hasPendingProposals(fromHex(id))) return undefined
     return parent
@@ -2210,7 +2226,7 @@ export class Engine {
   }
 
   private restrictedChannelMembership(channel: Conversation, sending = true) {
-    if (!this.options.restrictedChannels || !channel.channelParentId || channel.status || channel.request || this.endingSession || this.deliveryFenced ||
+    if (!this.options.restrictedChannels || !channel.channelParentId || awaitingChannelBinding(channel) || channel.channelSetupFailed || channel.status || channel.request || this.endingSession || this.deliveryFenced ||
         (sending && (!this.hasAppliedSocketBacklog() || this.pendingRestrictedChannels.has(channel.id) || this.settlingRestrictedChannels.has(channel.id))) ||
         this.state.pendingCommit?.conversationId === channel.id ||
         !this.restrictedParent(channel.channelParentId)) return undefined
@@ -2229,8 +2245,19 @@ export class Engine {
       [...new Set(membership.roster.map(({ account }) => account))], membership.roster)
   }
 
+  private initialRestrictedWelcomeReady(channel: Conversation, item: Outgoing): boolean {
+    if (item.restrictedChannelSetup !== 'welcome' || !channel.channelParentId ||
+        this.restrictedDeliveries.has(channel.channelParentId) || this.restrictedDeliveries.has(channel.id)) return false
+    const membership = this.restrictedChannelMembership(channel)
+    if (!membership) return false
+    const originalLeaves = membership.roster.map(({ device }) => device)
+      .filter((device) => device !== deviceHex(this.account!.deviceId)).sort()
+    return originalLeaves.length > 0 && originalLeaves.join(',') === [...item.recipients].sort().join(',')
+  }
+
   private restrictedChannelRecoveryDevices(channel: Conversation) {
-    if (this.state.pendingCommit || !channel.channelParentId || !this.restrictedChannelAdmin(channel.channelParentId)) return []
+    if (this.state.pendingCommit || !channel.channelMarked || !channel.channelParentId || !this.restrictedChannelAdmin(channel.channelParentId) ||
+        this.state.outbox.some((item) => item.conversationId === channel.id && item.restrictedChannelSetup === 'welcome')) return []
     const membership = this.restrictedChannelMembership(channel)
     return membership ? missingRestrictedChannelDevices(membership.parent, membership.roster) : []
   }
@@ -2242,10 +2269,14 @@ export class Engine {
     this.state.outbox = this.state.outbox.filter((item) => item.conversationId !== channel.id)
     for (const item of stale) {
       if (item.restrictedChannelSetup === 'binding') channel.channelNeedsBinding = true
-      if (item.restrictedChannelSetup === 'welcome') this.state.alerts.push({ id: item.messageId,
-        text: 'A membership change interrupted private channel setup. If the channel stays paused, create a new one.' })
+      if (item.restrictedChannelSetup === 'welcome') this.failRestrictedChannelSetup(channel, item.messageId)
       await this.setStatus(channel.id, item.messageId, 'failed', 'Channel membership changed. Send again after it synchronizes.')
     }
+  }
+
+  private failRestrictedChannelSetup(channel: Conversation, messageId: string) {
+    channel.channelSetupFailed = true
+    this.state.alerts.push({ id: messageId, text: 'Could not complete private channel setup. Create a new channel.' })
   }
 
   private retryRestrictedBinding(channel: Conversation): boolean {
@@ -2285,7 +2316,7 @@ export class Engine {
         if (socket && this.ws === socket) await this.resumeRestrictedRepair(socket)
         for (const channel of Object.values(this.state.conversations)) {
           if (this.ws !== socket || !this.hasAppliedSocketBacklog() || this.state.pendingCommit || this.deliveryFenced || this.endingSession) return
-          if (!channel.channelParentId || channel.status || channel.request || this.pendingRestrictedChannels.has(channel.id) ||
+          if (!channel.channelParentId || awaitingChannelBinding(channel) || channel.channelSetupFailed || channel.status || channel.request || this.pendingRestrictedChannels.has(channel.id) ||
               !this.restrictedParent(channel.channelParentId) || this.core!.hasPendingProposals(fromHex(channel.id))) continue
           const parent = this.restrictedRoster(channel.channelParentId)
           const child = this.restrictedRoster(channel.id)
@@ -2300,6 +2331,7 @@ export class Engine {
           }
           if (!retained.some(({ account, device }) => account + device === self)) continue
           await this.cancelRestrictedOutbox(channel)
+          if (channel.channelSetupFailed) { await this.persistRestrictedMembership(); continue }
           this.assertReactionSession(session)
           if (this.ws !== socket || !this.hasAppliedSocketBacklog() || this.deliveryFenced) return
           const messageId = randomId()
@@ -2353,7 +2385,7 @@ export class Engine {
     const ready = this.restrictedChannelReady(conv)
     const canManage = ready && !!this.restrictedChannelAdmin(conv.channelParentId)
     return { channelParentId: conv.channelParentId, channelSendPaused: !ready,
-      canRenameRestrictedChannel: canManage, canInviteToRestrictedChannel: canManage,
+      canRenameRestrictedChannel: canManage, canInviteToRestrictedChannel: canManage && !!conv.channelMarked,
       canAddRestrictedChannelDevices: this.restrictedChannelRecoveryDevices(conv).length > 0 }
   }
 
@@ -2371,10 +2403,10 @@ export class Engine {
       if (this.restrictedChannelAdmin(parentId) !== parent) throw new Error('Group membership changed')
       const { core } = this.ready()
       const welcomeId = randomId()
-      const started = core.startConversation(invitees.flatMap((i) => i.identities), invitees.flatMap((i) => i.keyPackages), welcomeId)
+      const started = core.startRestrictedConversation(invitees.flatMap((i) => i.identities), invitees.flatMap((i) => i.keyPackages), welcomeId)
       const id = toHex(started.conversationId)
       this.pendingRestrictedChannels.add(id)
-      this.state.conversations[id] = { id, channelParentId: parentId, name: channelName, peers: this.peersOf(id), admins: [this.myAccount()], lastAt: Date.now() }
+      this.state.conversations[id] = { id, channelParentId: parentId, channelMarked: true, name: channelName, peers: this.peersOf(id), admins: [this.myAccount()], lastAt: Date.now() }
       for (const invitee of invitees) if (invitee.username) this.state.usernames[invitee.account] = invitee.username
       this.state.outbox.push({ messageId: toHex(welcomeId), conversationId: id, envelope: toBase64(started.welcome), recipients: invitees.flatMap((i) => i.devices), silent: true, restrictedChannelSetup: 'welcome' })
       this.queueRestrictedChannelInfo(this.state.conversations[id])
@@ -2393,19 +2425,29 @@ export class Engine {
 
   async inviteToRestrictedChannel(channelId: string, usernames: string[]): Promise<void> {
     const session = this.draftSession()
-    await this.exclusive(async () => {
+    const plan = await this.exclusive(async () => {
       this.assertReactionSession(session)
       const channel = this.conv(channelId)
       if (this.state.pendingCommit || !channel?.channelParentId || !this.restrictedChannelAdmin(channel.channelParentId) || !this.restrictedChannelReady(channel)) {
         throw new Error('Channel membership is unavailable')
       }
+      if (!channel.channelMarked) throw new Error('Create a new private channel to invite more devices')
       await this.flushOutbox(true)
       this.assertReactionSession(session)
       if (this.state.outbox.some(({ conversationId }) => conversationId === channelId)) throw new Error('Finish sending queued channel updates first')
-      const invitees = await this.resolveRestrictedInvitees(channel.channelParentId, usernames, channelId)
+      return { channel, parentId: channel.channelParentId, socket: this.ws!,
+        parent: channelRosterKey(this.restrictedRoster(channel.channelParentId)), child: channelRosterKey(this.restrictedRoster(channelId)) }
+    })
+    const invitees = await this.resolveRestrictedInvitees(plan.parentId, usernames, channelId)
+    await this.exclusive(async () => {
       this.assertReactionSession(session)
-      if (this.state.pendingCommit || !this.restrictedChannelAdmin(channel.channelParentId) || !this.restrictedChannelReady(channel)) throw new Error('Channel membership changed')
-      await this.commitRestrictedChannelAddition(channelId, invitees)
+      const canSend = () => this.canSendRestrictedAdmission(plan.parentId, channelId, plan.socket)
+      if (!canSend() || this.state.pendingCommit || this.conv(channelId) !== plan.channel ||
+          !this.restrictedChannelAdmin(plan.parentId) || !this.restrictedChannelReady(plan.channel) ||
+          channelRosterKey(this.restrictedRoster(plan.parentId)) !== plan.parent || channelRosterKey(this.restrictedRoster(channelId)) !== plan.child ||
+          invitees.some(({ account }) => this.state.blocked.includes(account))) throw new Error('Channel membership changed')
+      if (this.state.outbox.some(({ conversationId }) => conversationId === channelId)) throw new Error('Finish sending queued channel updates first')
+      await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
     this.emitView()
     void this.flushOutbox()
@@ -2419,47 +2461,44 @@ export class Engine {
       const channel = this.conv(channelId)
       const devices = channel ? this.restrictedChannelRecoveryDevices(channel) : []
       if (!channel?.channelParentId || !devices.length) throw new Error('No eligible channel devices can be added now')
-      if (this.state.outbox.some((item) => item.conversationId === channelId && item.restrictedChannelSetup === 'welcome')) {
-        throw new Error('Channel setup has not completed')
-      }
       return { channel, parentId: channel.channelParentId, socket: this.ws!, devices,
         parent: this.restrictedRoster(channel.channelParentId)!, child: this.restrictedRoster(channelId)! }
     })
     const accounts = [...new Set(plan.devices.map(({ account }) => account))]
     // Do not hold the delivery lock while the directory leases key packages.
     const invitees = await this.claimRestrictedInvitees(plan.devices, accounts.map((account) => ({ account, username: this.state.usernames[account] ?? '' })))
-    const identities = (devices?: readonly ChannelDevice[]) => devices?.map(({ account, device }) => account + device).join(',')
     await this.exclusive(async () => {
       this.assertReactionSession(session)
-      if (this.ws !== plan.socket || this.conv(channelId) !== plan.channel ||
-          identities(this.restrictedRoster(plan.parentId)) !== identities(plan.parent) ||
-          identities(this.restrictedRoster(channelId)) !== identities(plan.child) ||
-          identities(this.restrictedChannelRecoveryDevices(plan.channel)) !== identities(plan.devices)) {
+      const canSend = () => this.canSendRestrictedAdmission(plan.parentId, channelId, plan.socket)
+      if (!canSend() || this.conv(channelId) !== plan.channel ||
+          channelRosterKey(this.restrictedRoster(plan.parentId)) !== channelRosterKey(plan.parent) ||
+          channelRosterKey(this.restrictedRoster(channelId)) !== channelRosterKey(plan.child) ||
+          channelRosterKey(this.restrictedChannelRecoveryDevices(plan.channel)) !== channelRosterKey(plan.devices)) {
         throw new Error('Channel membership changed')
       }
-      const admission = { parentId: plan.parentId, childId: channelId, deliveryWaiting: false }
-      this.restrictedAdmission = admission
-      const canSend = () => !admission.deliveryWaiting && this.ws === plan.socket && plan.socket.readyState === WebSocket.OPEN &&
-        this.hasAppliedSocketBacklog() && !this.endingSession && !this.deliveryFenced
-      try {
-        // Save the removal of old ciphertext even if no commit can be staged.
-        if (this.state.outbox.some((item) => item.conversationId === channelId)) {
-          try { await this.cancelRestrictedOutbox(plan.channel) } catch (error) {
-            this.deliveryFenced = true
-            try { this.ws?.close() } catch { /* Preserve the write failure. */ }
-            throw error
-          }
-          await this.persistRestrictedMembership()
+      // Save the removal of old ciphertext even if no commit can be staged.
+      if (this.state.outbox.some((item) => item.conversationId === channelId)) {
+        try { await this.cancelRestrictedOutbox(plan.channel) } catch (error) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the write failure. */ }
+          throw error
         }
-        if (!canSend()) throw new Error('Channel membership changed')
-        await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
-      } finally { this.restrictedAdmission = undefined }
+        await this.persistRestrictedMembership()
+      }
+      if (!canSend()) throw new Error('Channel membership changed')
+      await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
     this.emitView()
     void this.flushOutbox()
   }
 
-  private async commitRestrictedChannelAddition(channelId: string, invitees: Invitee[], canSend?: () => boolean) {
+  private canSendRestrictedAdmission(parentId: string, channelId: string, socket: WebSocket): boolean {
+    // A delivery can wait for the lock while admission staging writes state.
+    return !this.restrictedDeliveries.has(parentId) && !this.restrictedDeliveries.has(channelId) &&
+      this.ws === socket && socket.readyState === WebSocket.OPEN && this.hasAppliedSocketBacklog() && !this.endingSession && !this.deliveryFenced
+  }
+
+  private async commitRestrictedChannelAddition(channelId: string, invitees: Invitee[], canSend: () => boolean) {
     const { core } = this.ready()
     const existing = this.recipients(channelId)
     const added = core.addMembers(fromHex(channelId), invitees.flatMap((i) => i.identities), invitees.flatMap((i) => i.keyPackages), randomId(), randomId())
@@ -2491,17 +2530,24 @@ export class Engine {
   private async claimRestrictedInvitees(needed: readonly ChannelDevice[], people: { account: string; username: string }[]): Promise<Invitee[]> {
     const { account } = this.ready()
     const uuid = (hex: string) => `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-    const claimed = await api.claim(account.token, needed.map((d) => uuid(d.device)))
-    return people.flatMap((person) => {
-      const devices = needed.filter((d) => d.account === person.account).map((d) => d.device)
-      if (!devices.length) return []
-      const identities = devices.map((device) => makeIdentity(person.account, device))
-      const keyPackages = devices.map((device) => {
+    if (new Set(needed.map(({ device }) => device)).size !== needed.length) throw new Error('Invalid parent group device roster')
+    const packages = new Map<string, Uint8Array>()
+    for (let i = 0; i < needed.length; i += MAX_DEVICES_PER_KEY_CLAIM) {
+      const batch = needed.slice(i, i + MAX_DEVICES_PER_KEY_CLAIM)
+      const claimed = await api.claim(account.token, batch.map(({ device }) => uuid(device)))
+      const keys = batch.map(({ device }) => {
         const encoded = claimed.key_packages[uuid(device)]
         if (!encoded) throw new Error('A parent group device has no available keys; try again later')
         return fromBase64(encoded)
       })
-      this.checkIdentities(identities, keyPackages)
+      this.checkIdentities(batch.map(({ account, device }) => makeIdentity(account, device)), keys)
+      batch.forEach(({ device }, index) => packages.set(device, keys[index]))
+    }
+    return people.flatMap((person) => {
+      const devices = needed.filter((d) => d.account === person.account).map((d) => d.device)
+      if (!devices.length) return []
+      const identities = devices.map((device) => makeIdentity(person.account, device))
+      const keyPackages = devices.map((device) => packages.get(device)!)
       return [{ ...person, devices, identities, keyPackages }]
     })
   }
@@ -2514,7 +2560,7 @@ export class Engine {
     const { core } = this.ready()
     const conv = this.conv(conversationId)
     if (!conv) throw new Error('Unknown conversation')
-    if (conv.channelParentId || conv.channelInfoCandidate) throw new Error('Use the private channel invite control')
+    if (conv.channelParentId || awaitingChannelBinding(conv)) throw new Error('Use the private channel invite control')
     if (this.connection !== 'online') throw new Error('You need to be online to add people')
     if (this.state.pendingCommit) throw new Error('Still finishing an earlier group change; try again shortly')
     const invitees = (await this.resolve(usernames)).filter((i) => !conv.peers.includes(i.account))
@@ -3680,7 +3726,7 @@ export class Engine {
   private async sendTypingLocked(conversationId: string, active: boolean) {
     const conv = this.conv(conversationId)
     if (!this.core || !this.account || !conv || conv.status || conv.self || conv.request ||
-        conv.channelParentId || this.state.typingIndicators === false || this.connection !== 'online' || this.state.pendingCommit ||
+        conv.channelParentId || awaitingChannelBinding(conv) || this.state.typingIndicators === false || this.connection !== 'online' || this.state.pendingCommit ||
         (conv.peers.length === 1 && this.state.blocked.includes(conv.peers[0]))) return
     const now = this.typingNow()
     const last = this.typingSent.get(conversationId)
@@ -3738,7 +3784,7 @@ export class Engine {
     }
     const conv = this.conv(conversationId)
     if (conv?.status) throw new Error("You're no longer in this group")
-    if (conv?.channelInfoCandidate) throw new Error('Channel membership is not verified yet')
+    if (awaitingChannelBinding(conv)) throw new Error('Channel membership is not verified yet')
     if (conv?.channelParentId && !this.restrictedChannelReady(conv)) throw new Error('Channel sends are paused while group membership is changing')
   }
 
@@ -5102,20 +5148,32 @@ export class Engine {
       const pending = this.state.pendingCommit
       if (!socket || this.ws !== socket || !currentSocket() || this.deliveryFenced || this.endingSession || (pending && !pending.repairReceipt) ||
           session.epoch !== this.draftEpoch || session.accountId !== this.account?.accountId) return
+      if (this.options.restrictedChannels && await this.bindRestrictedChannels()) {
+        await this.persistRestrictedMembership()
+        this.pendingRestrictedChannels.clear()
+      }
+      if (!currentSocket() || this.ws !== socket || this.endingSession) return
       this.topicReady = { socket, epoch: session.epoch, accountId: session.accountId }
       this.emitView()
     })
   }
 
+  private async bindRestrictedChannels(): Promise<boolean> {
+    let changed = false
+    for (const conv of Object.values(this.state.conversations)) {
+      if (conv.channelInfoCandidate && this.acceptRestrictedChannelInfo(conv)) {
+        await this.observeKeysIn(conv.id)
+        changed = true
+      }
+    }
+    return changed
+  }
+
   private async onDeliver(frame: ServerFrameView, currentSocket: () => boolean = () => true) {
     const { envelope, messageId } = frame
     const conversationId = toHex(frame.conversationId)
-    const admission = this.restrictedAdmission
-    if (currentSocket() && admission && (admission.parentId === conversationId || admission.childId === conversationId)) {
-      // A delivery can already be queued behind the admission's durable write.
-      // Do not send a Welcome using state that has not applied that delivery.
-      admission.deliveryWaiting = true
-    }
+    const trackRestrictedDelivery = this.options.restrictedChannels && currentSocket()
+    if (trackRestrictedDelivery) this.restrictedDeliveries.set(conversationId, (this.restrictedDeliveries.get(conversationId) ?? 0) + 1)
     const epoch = this.draftEpoch
     const account = this.account
     const sameSession = () => !this.endingSession && this.draftEpoch === epoch && this.account === account
@@ -5139,9 +5197,7 @@ export class Engine {
             }
           }
           this.recent.add(id)
-          for (const conv of Object.values(this.state.conversations)) {
-            if (conv.channelInfoCandidate) this.acceptRestrictedChannelInfo(conv)
-          }
+          await this.bindRestrictedChannels()
           this.reconcileRestrictedChannelNames()
         }
         await this.persist()
@@ -5168,7 +5224,12 @@ export class Engine {
         }
         throw error
       }
-    }, true)
+    }, true).finally(() => {
+      if (!trackRestrictedDelivery) return
+      const remaining = (this.restrictedDeliveries.get(conversationId) ?? 1) - 1
+      if (remaining) this.restrictedDeliveries.set(conversationId, remaining)
+      else this.restrictedDeliveries.delete(conversationId)
+    })
     if (!currentSocket() || this.deliveryFenced) return
     this.commitDepartures()
     void this.repairRestrictedChannels()
@@ -5185,7 +5246,7 @@ export class Engine {
       const core = this.core!
       const conv = this.state.conversations[conversationId]
       const leavers = this.state.leaving[conversationId] ?? []
-      if (!conv || conv.status || this.state.pendingCommit || this.connection !== 'online') return
+      if (!conv || awaitingChannelBinding(conv) || conv.status || this.state.pendingCommit || this.connection !== 'online') return
       if (!core.hasPendingProposals(fromHex(conversationId))) {
         delete this.state.leaving[conversationId]
         return
@@ -5236,15 +5297,17 @@ export class Engine {
   private applyRestrictedChannelInfo(event: ReturnType<CoreClient['receive']>, channelId: string) {
     const { restrictedChannelParentId, restrictedChannelName: name, restrictedChannelNameRevision: revision = 0 } = event
     const channel = this.conv(channelId)
-    if (!this.options.restrictedChannels || restrictedChannelParentId?.length !== 16 || !name || name !== name.trim() ||
-        !channel || channel.self || channel.status || !this.core) return
+    if (restrictedChannelParentId?.length !== 16 || !name || name !== name.trim() ||
+        !channel || (!this.options.restrictedChannels && !awaitingChannelBinding(channel)) || channel.self ||
+        (channel.status && !channel.channelBindingRequired) || !this.core) return
     const parentId = toHex(restrictedChannelParentId)
     if (channel.channelParentId && channel.channelParentId !== parentId) return
-    // A binding can classify a newly joined conversation, not repurpose a named group.
-    if (!channel.channelParentId && (channel.name || channel.admins?.length)) return
+    // Only a marked Welcome can create a new restricted binding. Existing
+    // legacy bindings stay restricted but cannot send new Welcomes.
+    if (!channel.channelParentId && (!channel.channelMarked || channel.name || channel.admins?.length)) return
     if (!this.restrictedChannelInfoSender(channelId, parentId, event.sender)) return
     const candidate = { parentId, name, sender: toHex(event.sender), revision }
-    if (channel.channelParentId) {
+    if (channel.channelParentId && !channel.channelBindingRequired) {
       const pending = channel.channelRenameCandidate
       if (this.newerChannelName(candidate, channel.name, channel.channelNameRevision) &&
           (!pending || this.newerChannelName(candidate, pending.name, pending.revision))) channel.channelRenameCandidate = candidate
@@ -5276,7 +5339,9 @@ export class Engine {
 
   private acceptRestrictedChannelInfo(channel: Conversation) {
     const candidate = channel.channelInfoCandidate
-    if (!candidate || !this.core || channel.channelParentId || channel.name || channel.admins?.length || channel.status) return
+    if (!this.options.restrictedChannels || !candidate || !this.core || !awaitingChannelBinding(channel)) return
+    const replacement = !!channel.channelBindingRequired
+    if (replacement ? channel.channelParentId !== candidate.parentId : !!(channel.name || channel.admins?.length || channel.status)) return
     const { parentId, name, sender: senderId } = candidate
     const channelId = channel.id
     const parent = this.restrictedParent(parentId)
@@ -5289,12 +5354,21 @@ export class Engine {
           parentAdmins: parent.admins ?? [], parentStable: true,
           sender: { account: sender.account, device: sender.deviceId }, self: { account: self.account, device: self.deviceId } })) return
     delete channel.channelInfoCandidate
+    delete channel.channelBindingRequired
     channel.channelParentId = parentId
-    channel.name = name
-    channel.channelNameRevision = candidate.revision
+    if (!replacement || this.newerChannelName(candidate, channel.name, channel.channelNameRevision)) {
+      channel.name = name
+      channel.channelNameRevision = candidate.revision
+    }
+    if (replacement) {
+      channel.status = undefined
+      channel.peers = this.peersOf(channelId)
+      this.pruneRestrictedRevocations(channel)
+    }
     channel.admins = [sender.account]
     channel.request = false
     this.pendingRestrictedChannels.add(channelId)
+    return true
   }
 
   private applyTopicRecovery(conversationId: string, event: ReturnType<CoreClient['receive']>) {
@@ -5366,7 +5440,16 @@ export class Engine {
       return
     } else if (event.kind === 'joined') {
       const restored = this.state.conversations[conversationId]
-      if (restored?.status === 'restoring') {
+      if (event.restrictedChannel) {
+        const conv: Conversation = restored ?? { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
+        conv.channelMarked = true
+        if (conv.channelParentId) conv.channelBindingRequired = true
+        this.state.conversations[conversationId] = conv
+        delete this.state.syncedMeta[conversationId]
+      } else if (restored?.channelParentId || restored?.channelMarked) {
+        // Never enable a known channel from an unmarked Welcome.
+        return
+      } else if (restored?.status === 'restoring') {
         // Re-added after a restore: keep the history and group details.
         restored.status = undefined
         restored.peers = this.peersOf(conversationId)
@@ -5375,23 +5458,24 @@ export class Engine {
         this.emitView()
         this.emit({ type: 'messages', conversationId })
         return
+      } else {
+        const conv: Conversation = { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
+        const meta = this.state.syncedMeta[conversationId]
+        if (meta) {
+          // Known to another of our devices, so not a request.
+          this.applyMeta(conv, meta)
+          delete this.state.syncedMeta[conversationId]
+        } else if (conv.peers.length > 0 && !conv.peers.some((p) => this.isKnown(p, conversationId))) {
+          conv.request = true
+        }
+        this.state.conversations[conversationId] = conv
+        await this.observeKeysIn(conversationId)
+        this.scheduleSync()
+        this.queueProfile(conversationId)
+        this.emitView()
       }
-      const conv: Conversation = { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
-      const meta = this.state.syncedMeta[conversationId]
-      if (meta) {
-        // Known to another of our devices, so not a request.
-        this.applyMeta(conv, meta)
-        delete this.state.syncedMeta[conversationId]
-      } else if (conv.peers.length > 0 && !conv.peers.some((p) => this.isKnown(p, conversationId))) {
-        conv.request = true
-      }
-      this.state.conversations[conversationId] = conv
-      await this.observeKeysIn(conversationId)
-      this.scheduleSync()
-      this.queueProfile(conversationId)
       // Joining consumed one of our key packages.
       void this.replenishKeyPackages()
-      this.emitView()
       const early = this.state.early.filter((e) => e.conversationId === conversationId)
       this.state.early = this.state.early.filter((e) => e.conversationId !== conversationId)
       for (const e of early) await this.process(fromBase64(e.envelope), e.messageId, e.conversationId)
@@ -5399,6 +5483,11 @@ export class Engine {
       if (this.options.groupTopics || this.state.groupTopics || this.state.topicRecoverySends || this.state.outbox.some((item) => item.groupTopic)) this.advanceTopicGeneration(conversationId)
       const conv = this.state.conversations[conversationId]
       if (!conv) return
+      if (awaitingChannelBinding(conv)) {
+        conv.peers = this.peersOf(conversationId)
+        if (!this.core!.isActive(event.conversationId)) conv.status = 'removed'
+        return
+      }
       if (conv.channelParentId) {
         this.settlingRestrictedChannels.add(conversationId)
         this.pruneRestrictedRevocations(conv)
@@ -5439,7 +5528,7 @@ export class Engine {
       const leaver = splitIdentity(event.sender).account
       this.state.leaving[conversationId] = [...new Set([...(this.state.leaving[conversationId] ?? []), leaver])]
       const conv = this.state.conversations[conversationId]
-      if (leaver === this.myAccount() && conv && !conv.status) {
+      if (leaver === this.myAccount() && conv && !conv.status && !awaitingChannelBinding(conv)) {
         // Left from another of our devices: follow (ADR-0019).
         const messageId = randomId()
         const proposal = this.core!.leave(event.conversationId, messageId)
@@ -5467,7 +5556,7 @@ export class Engine {
       }
       const from = splitIdentity(event.sender).account
       const conv = this.state.conversations[conversationId]
-      if (conv?.channelParentId && !this.restrictedChannelReady(conv, false)) return
+      if (awaitingChannelBinding(conv) || (conv?.channelParentId && !this.restrictedChannelReady(conv, false))) return
       const mine = from === this.myAccount()
       if (event.deletionTarget !== undefined || event.deletionTargetHash !== undefined || event.deletionTargetAuthor !== undefined) {
         if (!conv || conv.status || event.deletionTarget?.length !== 16 || event.deletionTargetHash?.length !== 32 || event.deletionTargetAuthor?.length !== 16) return
@@ -5647,11 +5736,13 @@ export class Engine {
     try {
       while (currentSession() && !this.deliveryFenced && this.state.outbox.length > 0 && this.connection === 'online') {
         // A paused channel must not block ordinary conversations behind it.
-        const item = this.state.outbox.find(({ conversationId, groupTopic }) => {
+        const item = this.state.outbox.find((item) => {
+          const { conversationId, groupTopic } = item
           const conv = this.conv(conversationId)
           // A topic on a channel is invalid, not paused. Select it for cancellation.
-          return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !conv?.channelInfoCandidate &&
-            (!conv?.channelParentId || this.restrictedChannelReady(conv)))
+          return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !awaitingChannelBinding(conv) &&
+            (item.restrictedChannelSetup === 'welcome' ? !!conv && this.initialRestrictedWelcomeReady(conv, item) :
+              !conv?.channelParentId || this.restrictedChannelReady(conv)))
         })
         if (!item) return
         if (item.meDeletionBatch && (!this.privateSelfContext(item.conversationId) || this.recipients(item.conversationId).sort().join(',') !== [...item.recipients].sort().join(','))) {
@@ -5752,7 +5843,12 @@ export class Engine {
             await this.removeHiddenSend(item.conversationId, item.messageId).catch(() => undefined)
             await this.cleanupDeletion(item.conversationId).catch(() => undefined)
             await this.reconcileHiddenSends(item.conversationId).catch(() => this.scheduleHiddenSendCleanup())
-            await this.persist()
+            if (item.restrictedChannelSetup === 'welcome') {
+              const channel = this.conv(item.conversationId)
+              if (outcome.kind === 'failed' && channel) this.failRestrictedChannelSetup(channel, item.messageId)
+              await this.persistRestrictedMembership()
+              this.emitView()
+            } else await this.persist()
           }
         }
         await (locked ? settle() : this.exclusive(settle))
@@ -6053,7 +6149,7 @@ export class Engine {
 
   /** An active, accepted direct conversation that may use profile recovery. */
   private profileRefreshConversation(conv: Conversation): boolean {
-    return !conv.self && !conv.status && !conv.request && conv.peers.length === 1 && !isGroupView(conv) && !this.state.blocked.includes(conv.peers[0])
+    return !conv.self && !conv.status && !conv.request && !conv.channelParentId && !awaitingChannelBinding(conv) && conv.peers.length === 1 && !isGroupView(conv) && !this.state.blocked.includes(conv.peers[0])
   }
 
   /** A returning device asks every existing direct contact for its current encrypted profile. */
@@ -6081,7 +6177,8 @@ export class Engine {
    */
   private queueProfile(conversationId: string, refresh = false) {
     const conv = this.conv(conversationId)
-    if (!conv || (conv.peers.length === 1 && !isGroupView(conv) && this.state.blocked.includes(conv.peers[0]))) return
+    if (!conv || awaitingChannelBinding(conv) || (conv.channelParentId && !this.restrictedChannelReady(conv, false)) ||
+        (conv.peers.length === 1 && !isGroupView(conv) && this.state.blocked.includes(conv.peers[0]))) return
     if (!this.account!.displayName) return // linked device still waiting for its name
     const messageId = randomId()
     const avatar = this.account!.avatar ? fromBase64(this.account!.avatar) : new Uint8Array()
@@ -6150,7 +6247,7 @@ export class Engine {
     // into what it got back (leaveGroup sets `status`, acceptRequest clears
     // `request`, the admin helpers set `admins`).
     const conv = this.conv(conversationId)
-    if (!conv) throw new Error('Unknown conversation')
+    if (!conv || awaitingChannelBinding(conv)) throw new Error('Unknown conversation')
     return conv
   }
 

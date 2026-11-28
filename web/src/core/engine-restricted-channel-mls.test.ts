@@ -122,6 +122,98 @@ describe('restricted channels with real MLS', () => {
     expect(() => cathy.core.receive(text)).toThrow()
   })
 
+  it('quarantines a marked Welcome across reload and blocks ordinary group traffic until binding', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), bob = worker('bob'), cathy = worker('cathy')
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Bound title', ['bob'])
+    const [welcome, binding] = alice.engine['state'].outbox
+    const disabled = worker('bob', false, { core: CoreClient.restore(bob.core.snapshot()), device: people.bob.device })
+    await disabled.deliver(id, fromBase64(welcome.envelope), true)
+    await disabled.deliver(id, fromBase64(binding.envelope))
+    expect(disabled.summary(id)).toBeUndefined()
+    expect(disabled.engine['state'].outbox).toEqual([])
+    expect(disabled.send).toHaveBeenCalledTimes(2)
+    const disabledSaved = JSON.parse(new TextDecoder().decode(disabled.values.get('app') as Uint8Array)) as Engine['state']
+    expect(disabledSaved.conversations[id].channelInfoCandidate).toMatchObject({ parentId, name: 'Bound title' })
+    const enabled = worker('bob', true, { core: CoreClient.restore(disabled.core.snapshot()), device: people.bob.device })
+    enabled.engine['state'] = disabledSaved
+    enabled.engine['topicReady'] = undefined
+    enabled.engine['request'] = vi.fn(async () => ({ kind: 'pong' }) as Awaited<ReturnType<Engine['request']>>)
+    expect(enabled.summary(id)).toBeUndefined()
+    await enabled.engine['finishTopicCatchup'](() => true)
+    expect(enabled.summary(id)).toMatchObject({ title: 'Bound title', channelParentId: parentId, channelSendPaused: false })
+
+    bob.engine['state'].syncedMeta[id] = { name: 'Untrusted directory title', admins: [people.bob.account] }
+    await bob.deliver(id, fromBase64(welcome.envelope), true)
+    expect(bob.summary(id)).toBeUndefined()
+    expect(bob.engine['state'].outbox).toEqual([])
+    expect(bob.engine['scheduleSync']).not.toHaveBeenCalled()
+    await expect(bob.engine.sendText(id, 'Do not send')).rejects.toThrow('Channel membership is not verified')
+    await expect(bob.engine.addMembers(id, ['cathy'])).rejects.toThrow('private channel invite')
+    expect(claim).toHaveBeenCalledTimes(1)
+    const idBytes = fromHex(id)
+    const ordinary = alice.core.sendGroupInfo(idBytes, 'Untrusted group title', [fromHex(people.alice.account)], Date.now(), randomId())
+    await bob.deliver(id, ordinary)
+    const saved = JSON.parse(new TextDecoder().decode(bob.values.get('app') as Uint8Array)) as Engine['state']
+    expect(saved.conversations[id]).toMatchObject({ channelMarked: true })
+    expect(saved.conversations[id].name).toBeUndefined()
+    expect(saved.conversations[id].admins).toBeUndefined()
+    expect(bob.engine['directorySyncEligible'](saved.conversations[id])).toBe(false)
+    const reloaded = worker('bob', true, { core: CoreClient.restore(bob.core.snapshot()), device: people.bob.device })
+    reloaded.engine['state'] = structuredClone(saved)
+    expect(reloaded.summary(id)).toBeUndefined()
+    await reloaded.deliver(id, fromBase64(binding.envelope))
+    expect(reloaded.summary(id)).toMatchObject({ title: 'Bound title', channelParentId: parentId, channelSendPaused: false })
+    expect(cathy.summary(id)).toBeUndefined()
+  })
+
+  it('settles only the original Welcome while an added parent device keeps channel traffic paused', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), cathy = worker('cathy')
+    const linkedDevice = hex('bd')
+    const linked = new PendingClient().intoClient(makeIdentity(people.bob.account, linkedDevice))
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    const [welcome, binding] = alice.engine['state'].outbox
+    await alice.engine['lock']
+    const parent = fromHex(parentId)
+    const add = cathy.core.addMembers(parent, [linked.identity()], linked.keyPackages(1), randomId(), randomId())
+    cathy.core.confirmCommit(parent)
+    const ready = alice.engine['topicReady']
+    alice.engine['topicReady'] = undefined
+    await alice.deliver(parentId, add.commit)
+    alice.engine['topicReady'] = ready
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: false })
+    expect(welcome.recipients).toEqual([people.bob.device])
+    let sends = 0
+    alice.engine['request'] = vi.fn(async () => {
+      sends++
+      return { kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>
+    })
+    await alice.engine['flushOutbox']()
+    expect(sends).toBe(1)
+    expect(alice.engine['state'].outbox).toEqual([binding])
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: true })
+    claim.mockResolvedValueOnce({ key_packages: { [uuid(linkedDevice)]: toBase64(linked.keyPackages(1)[0]) } })
+    await alice.engine.addRestrictedChannelDevices(id)
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: false, canAddRestrictedChannelDevices: false })
+    expect(alice.engine['state'].outbox).not.toContain(binding)
+  })
+
+  it('leases large rosters in bounded requests and aborts on an incomplete batch', async () => {
+    const { claim, worker } = setup()
+    const alice = worker('alice')
+    const devices = Array.from({ length: 201 }, (_, i) => ({ account: people.bob.account, device: i.toString(16).padStart(32, '0') }))
+    const peopleToAdd = [{ username: 'bob', account: people.bob.account }]
+    alice.engine['checkIdentities'] = vi.fn()
+    const complete = Object.fromEntries(devices.slice(0, 200).map(({ device }) => [uuid(device), 'AA==']))
+    claim.mockResolvedValueOnce({ key_packages: complete }).mockResolvedValueOnce({ key_packages: {} })
+    await expect(alice.engine['claimRestrictedInvitees'](devices, peopleToAdd)).rejects.toThrow('no available keys')
+    expect(claim.mock.calls.map(([, batch]) => batch.length)).toEqual([200, 1])
+    await expect(alice.engine['claimRestrictedInvitees']([devices[0], devices[0]], peopleToAdd)).rejects.toThrow('Invalid parent group device roster')
+    expect(claim).toHaveBeenCalledTimes(2)
+    expect(alice.engine['state'].pendingCommit).toBeUndefined()
+  })
+
   it('explicitly admits linked devices of current channel members without transferring earlier history', async () => {
     const { parentId, claim, worker } = setup()
     const alice = worker('alice'), bob = worker('bob'), cathy = worker('cathy')
@@ -252,6 +344,26 @@ describe('restricted channels with real MLS', () => {
     expect(alice.engine['request']).not.toHaveBeenCalled()
     expect(alice.engine['state'].pendingCommit).toBeUndefined()
     expect(alice.summary(id)).toMatchObject({ channelSendPaused: false, canAddRestrictedChannelDevices: false })
+  })
+
+  it('does not send a regular channel invitation if a parent removal arrives during the claim', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), cathy = worker('cathy')
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    alice.engine['state'].outbox = []
+    vi.mocked(alice.engine['request']).mockClear()
+    claim.mockImplementationOnce(async () => {
+      const keys = cathy.core.keyPackages(1)
+      const parent = fromHex(parentId)
+      // Alice gets an authenticated self-removal commit from Cathy.
+      const removed = cathy.core.removeMembers(parent, [identity(people.alice)], randomId())
+      cathy.core.confirmCommit(parent)
+      await alice.deliver(parentId, removed.commit)
+      return { key_packages: { [uuid(people.cathy.device)]: toBase64(keys[0]) } }
+    })
+    await expect(alice.engine.inviteToRestrictedChannel(id, ['cathy'])).rejects.toThrow('Channel membership changed')
+    expect(alice.engine['request']).not.toHaveBeenCalled()
+    expect(alice.engine['state'].pendingCommit).toBeUndefined()
   })
 
   it('requires a fresh invitation after restore replaces every old child leaf of an account', async () => {
@@ -534,6 +646,13 @@ describe('restricted channels with real MLS', () => {
     tablet.receive(fromBase64(welcome.envelope))
     await bob.deliver(channelId, fromBase64(welcome.envelope), true)
     await bob.deliver(channelId, fromBase64(info.envelope))
+    // The relay accepted the delivered Welcome. Keep only its binding queued
+    // to exercise replacement of the binding after the linked device is removed.
+    vi.mocked(alice.engine['request']).mockResolvedValueOnce(
+      { kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>,
+    )
+    await alice.engine['flushOutbox']()
+    expect(alice.engine['state'].outbox).toEqual([info])
 
     alice.engine['topicReady'] = undefined
     const revoke = bob.core.removeMembers(parent, [tabletIdentity], randomId())
@@ -587,6 +706,7 @@ describe('restricted channels with real MLS', () => {
     const [welcome, info] = alice.engine['state'].outbox
     await bob.deliver(channelId, fromBase64(welcome.envelope), true)
     await bob.deliver(channelId, fromBase64(info.envelope))
+    alice.engine['state'].outbox = [] // Both simulated initial deliveries settled.
     alice.engine['topicReady'] = undefined
     bob.engine['topicReady'] = undefined // Drive Bob's competing commit explicitly.
     const parent = fromHex(parentId), child = fromHex(channelId)
@@ -621,6 +741,7 @@ describe('restricted channels with real MLS', () => {
     const { parentId, worker } = setup()
     const alice = worker('alice'), cathy = worker('cathy')
     const channelId = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    alice.engine['state'].outbox = [] // The initial Welcome settled before removal.
     alice.engine['topicReady'] = undefined
     const removeBob = cathy.core.removeMembers(fromHex(parentId), [identity(people.bob)], randomId())
     await alice.deliver(parentId, removeBob.commit)
@@ -695,8 +816,11 @@ describe('restricted channels with real MLS', () => {
     const remove = cathy.core.removeMembers(fromHex(parentId), [fromHex(people.bob.account)], randomId())
     cathy.core.confirmCommit(fromHex(parentId))
     vi.spyOn(alice.engine as unknown as { repairRestrictedChannels(): Promise<void> }, 'repairRestrictedChannels').mockResolvedValue(undefined)
+    vi.mocked(alice.engine['request']).mockClear()
     await alice.deliver(parentId, remove.commit)
-    expect(alice.summary(channelId)?.channelSendPaused).toBe(true)
+    expect(alice.engine['state'].outbox).not.toContain(welcome)
+    expect(alice.engine['request']).not.toHaveBeenCalled()
+    expect(alice.summary(channelId)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: false })
     await expect(alice.engine.sendText(channelId, 'Must not send')).rejects.toThrow('paused')
     await expect(alice.engine.inviteToRestrictedChannel(channelId, ['cathy'])).rejects.toThrow('membership is unavailable')
   })
