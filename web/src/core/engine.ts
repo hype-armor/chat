@@ -245,6 +245,11 @@ function channelRosterKey(devices?: readonly ChannelDevice[]): string | undefine
   return devices?.map(({ account, device }) => account + device).join(',')
 }
 
+/** A staged channel addition was discarded before transport began. */
+class RestrictedAdmissionUnsent extends Error {
+  constructor() { super('Channel membership changed') }
+}
+
 /** A contact resolved through the key directory, with one key package per device. */
 type Invitee = {
   username: string
@@ -2436,19 +2441,30 @@ export class Engine {
       this.assertReactionSession(session)
       if (this.state.outbox.some(({ conversationId }) => conversationId === channelId)) throw new Error('Finish sending queued channel updates first')
       return { channel, parentId: channel.channelParentId, socket: this.ws!,
-        parent: channelRosterKey(this.restrictedRoster(channel.channelParentId)), child: channelRosterKey(this.restrictedRoster(channelId)) }
+        parent: channelRosterKey(this.restrictedRoster(channel.channelParentId)), child: channelRosterKey(this.restrictedRoster(channelId)),
+        parentPeers: this.conv(channel.channelParentId)?.peers, childPeers: channel.peers }
     })
     const invitees = await this.resolveRestrictedInvitees(plan.parentId, usernames, channelId)
-    await this.exclusive(async () => {
+    const attempt = () => this.exclusive(async () => {
       this.assertReactionSession(session)
-      const canSend = () => this.canSendRestrictedAdmission(plan.parentId, channelId, plan.socket)
-      if (!canSend() || this.state.pendingCommit || this.conv(channelId) !== plan.channel ||
+      // The engine replaces peer lists when applying an MLS commit, even
+      // when the resulting exact roster is identical. Do not retry across it.
+      if (this.ws !== plan.socket || this.state.pendingCommit || this.conv(channelId) !== plan.channel ||
+          plan.childPeers !== plan.channel.peers || plan.parentPeers !== this.conv(plan.parentId)?.peers ||
           !this.restrictedChannelAdmin(plan.parentId) || !this.restrictedChannelReady(plan.channel) ||
           channelRosterKey(this.restrictedRoster(plan.parentId)) !== plan.parent || channelRosterKey(this.restrictedRoster(channelId)) !== plan.child ||
           invitees.some(({ account }) => this.state.blocked.includes(account))) throw new Error('Channel membership changed')
       if (this.state.outbox.some(({ conversationId }) => conversationId === channelId)) throw new Error('Finish sending queued channel updates first')
+      const canSend = () => this.canSendRestrictedAdmission(plan.parentId, channelId, plan.socket)
+      if (!canSend()) throw new RestrictedAdmissionUnsent()
       await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
+    try { await attempt() } catch (error) {
+      if (!(error instanceof RestrictedAdmissionUnsent)) throw error
+      // A receipt or another application delivery can race the durable write.
+      // Apply queued deliveries, then retry once with the same unspent claims.
+      await attempt()
+    }
     this.emitView()
     void this.flushOutbox()
   }
@@ -5940,7 +5956,7 @@ export class Engine {
       this.core!.discardCommit(id)
       this.state.pendingCommit = undefined
       await this.persistRestrictedMembership()
-      if (canSend) throw new Error('Channel membership changed')
+      if (canSend) throw new RestrictedAdmissionUnsent()
       return 'lost'
     }
     if (pending.repairReceipt && socket) this.restrictedRepairAttempt = { socket, messageId: pending.repairReceipt.messageId }

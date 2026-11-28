@@ -47,6 +47,11 @@ test('only invited parent members can see and use a private channel', async ({ b
   const invite = alice.getByRole('form', { name: 'Invite to private channel' })
   await invite.getByRole('checkbox', { name: new RegExp(cathyName.replace('.', '\\.')) }).check()
   await invite.getByRole('button', { name: 'Invite members' }).click()
+  await expect.poll(async () => {
+    const alert = invite.getByRole('alert')
+    if (await alert.isVisible()) return await alert.textContent()
+    return await invite.isVisible() ? 'Invitation pending' : 'Invitation sent'
+  }, { timeout: 20_000 }).toBe('Invitation sent')
   await cathyChannels.getByRole('button', { name: 'Private planning' }).click()
   await expect(cathy.getByRole('heading', { name: 'Private planning', exact: true })).toBeVisible()
   await message(cathy, 'After Cathy joined')

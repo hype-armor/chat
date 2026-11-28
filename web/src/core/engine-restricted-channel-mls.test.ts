@@ -366,6 +366,33 @@ describe('restricted channels with real MLS', () => {
     expect(alice.summary(id)).toMatchObject({ channelSendPaused: false, canAddRestrictedChannelDevices: false })
   })
 
+  it('retries an unsent invitation after a queued parent message without claiming again', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), cathy = worker('cathy')
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    alice.engine['state'].outbox = []
+    claim.mockClear()
+    const original = alice.engine['persistRestrictedMembership'].bind(alice.engine)
+    let incoming: Promise<void> | undefined
+    const staged: (string | undefined)[] = []
+    alice.engine['persistRestrictedMembership'] = async () => {
+      const hash = alice.engine['state'].pendingCommit?.commitHash
+      if (hash && !incoming) {
+        incoming = alice.deliver(parentId, cathy.core.sendText(fromHex(parentId), 'Parent message', Date.now(), randomId()))
+      }
+      await original()
+      staged.push(hash)
+    }
+    const request = vi.fn(async () => ({ kind: 'send_result', accepted: true }) as Awaited<ReturnType<Engine['request']>>)
+    alice.engine['request'] = request
+    await alice.engine.inviteToRestrictedChannel(id, ['cathy'])
+    await incoming
+    expect(claim).toHaveBeenCalledExactlyOnceWith('', [uuid(people.cathy.device)])
+    expect(staged).toEqual([expect.any(String), undefined, expect.any(String)])
+    expect((alice.core.members(fromHex(id)) as Uint8Array[]).map(toHex)).toContain(toHex(identity(people.cathy)))
+    expect(request).toHaveBeenCalled()
+  })
+
   it('does not send a regular channel invitation if a parent removal arrives during the claim', async () => {
     const { parentId, claim, worker } = setup()
     const alice = worker('alice'), cathy = worker('cathy')
