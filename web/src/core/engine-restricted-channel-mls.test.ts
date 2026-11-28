@@ -167,6 +167,26 @@ describe('restricted channels with real MLS', () => {
     expect(cathy.summary(id)).toBeUndefined()
   })
 
+  it('never sends a binding before its initial Welcome when a parent delivery pauses setup', async () => {
+    const { parentId, worker } = setup()
+    const alice = worker('alice')
+    await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    const [welcome, binding] = alice.engine['state'].outbox
+    const delivered: string[] = []
+    alice.engine['request'] = vi.fn(async () => {
+      delivered.push(alice.engine['sendingOutboxId']!)
+      return { kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>
+    })
+    alice.engine['restrictedDeliveries'].set(parentId, 1)
+    await alice.engine['flushOutbox']()
+    expect(delivered).toEqual([])
+    expect(alice.engine['state'].outbox).toEqual([welcome, binding])
+    alice.engine['restrictedDeliveries'].delete(parentId)
+    await alice.engine['flushOutbox']()
+    expect(delivered).toEqual([welcome.messageId, binding.messageId])
+    expect(alice.engine['state'].outbox).toEqual([])
+  })
+
   it('settles only the original Welcome while an added parent device keeps channel traffic paused', async () => {
     const { parentId, claim, worker } = setup()
     const alice = worker('alice'), cathy = worker('cathy')

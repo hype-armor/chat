@@ -5736,13 +5736,14 @@ export class Engine {
     try {
       while (currentSession() && !this.deliveryFenced && this.state.outbox.length > 0 && this.connection === 'online') {
         // A paused channel must not block ordinary conversations behind it.
+        const initialWelcomes = new Set(this.state.outbox.filter((item) => item.restrictedChannelSetup === 'welcome').map((item) => item.conversationId))
         const item = this.state.outbox.find((item) => {
           const { conversationId, groupTopic } = item
           const conv = this.conv(conversationId)
           // A topic on a channel is invalid, not paused. Select it for cancellation.
           return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !awaitingChannelBinding(conv) &&
             (item.restrictedChannelSetup === 'welcome' ? !!conv && this.initialRestrictedWelcomeReady(conv, item) :
-              !conv?.channelParentId || this.restrictedChannelReady(conv)))
+              !conv?.channelParentId || (!initialWelcomes.has(conversationId) && this.restrictedChannelReady(conv))))
         })
         if (!item) return
         if (item.meDeletionBatch && (!this.privateSelfContext(item.conversationId) || this.recipients(item.conversationId).sort().join(',') !== [...item.recipients].sort().join(','))) {
