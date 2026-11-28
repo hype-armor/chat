@@ -99,10 +99,12 @@ export async function openSetting(page: Page, name: string) {
   await openSettings(page)
   const summary = page.getByRole('navigation', { name: 'Settings', exact: true })
     .locator('summary').filter({ hasText: name })
-  await expect(summary).toHaveCount(1)
+  await expect(summary).toBeVisible()
   const section = summary.locator('..')
-  if ((await section.getAttribute('open')) === null) await summary.click()
-  await expect(section).toHaveAttribute('open', '')
+  // Use native keyboard activation. These tests need the open row, not a
+  // pointer hit on a specific part of the Settings list.
+  if ((await section.getAttribute('open')) === null) await summary.press('Enter')
+  await expect(section).toHaveJSProperty('open', true)
   return section
 }
 
