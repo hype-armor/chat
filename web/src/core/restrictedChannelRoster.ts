@@ -35,6 +35,13 @@ export function revokedRestrictedChannelDevices(
   return channel.filter(({ account, device }) => revoked.has(device) || !eligible.has(account + device))
 }
 
+/** Only accounts with a surviving child leaf can recover devices without a fresh invitation. */
+export function missingRestrictedChannelDevices(parent: readonly ChannelDevice[], channel: readonly ChannelDevice[]): ChannelDevice[] {
+  const accounts = new Set(channel.map(({ account }) => account))
+  const devices = new Set(channel.map(({ account, device }) => account + device))
+  return parent.filter(({ account, device }) => accounts.has(account) && !devices.has(account + device))
+}
+
 /** A binding is only valid for a current parent admin whose exact device is in both groups. */
 export function acceptsRestrictedChannelInfo(input: {
   parentConversation: string

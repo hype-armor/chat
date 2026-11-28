@@ -88,12 +88,24 @@ confirm the outcome, that channel stays paused. Queue eviction can prevent
 recovery. A revoked, unsent Welcome is not retried; the creator may
 need to recreate the channel.
 
-Automatic admission of linked or restored devices is not implemented. Missing
-eligible devices or no surviving eligible child device can leave the channel
-paused. The local check cannot see a commit the relay has not delivered. It
-does not enforce an atomic cutoff across the parent and child.
-An invited device can briefly see an unnamed conversation before its encrypted
-channel metadata arrives. A non-invited device does not get the child Welcome.
+Linked or restored devices do not join a known restricted channel automatically.
+When an already-invited account has a surviving child leaf but is missing an
+eligible parent device, sends remain paused. A current parent admin who is also
+an eligible child member can select **Add eligible devices**. The client uses
+only authenticated parent devices of existing child accounts. It must settle
+observed removals first, and it does not replay older queued ciphertext. If all
+child leaves of an account have been removed, an admin must invite the account
+again. Admission does not transfer history from other devices. The account's
+own encrypted backup can contain its previous local history.
+
+Without a surviving eligible child device, the channel can remain paused.
+The local check cannot see a commit the relay has not delivered. It does not
+enforce an atomic cutoff across the parent and child. An invited device can
+briefly see an unnamed conversation before its encrypted channel metadata
+arrives. The first Welcome does not authenticate the channel classification.
+That interval needs a separate join design before default enablement.
+Rejoining on a fresh device is distinct from accepting a Welcome for an
+already-known, inactive MLS conversation, which this change does not support.
 
 The conversation list nests locally visible private channels under the parent.
 An eligible parent admin who is also a current child member can rename the

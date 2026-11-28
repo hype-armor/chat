@@ -18,6 +18,7 @@ export type ConversationSummary = {
   canCreateRestrictedChannel?: boolean
   canRenameRestrictedChannel?: boolean
   canInviteToRestrictedChannel?: boolean
+  canAddRestrictedChannelDevices?: boolean
   channelSendPaused?: boolean
   /** Authenticated encrypted group topic; absent means unknown, empty means cleared. */
   topic?: string
@@ -282,6 +283,7 @@ export type CoreRequest =
   | { type: 'createGroup'; name: string; usernames: string[] }
   | { type: 'createRestrictedChannel'; parentId: string; name: string; usernames: string[] }
   | { type: 'inviteToRestrictedChannel'; channelId: string; usernames: string[] }
+  | { type: 'addRestrictedChannelDevices'; channelId: string }
   | { type: 'addMembers'; conversationId: string; usernames: string[] }
   | { type: 'members'; conversationId: string }
   | { type: 'pushKey' }

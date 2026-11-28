@@ -34,8 +34,9 @@ function setup() {
     return [device, toBase64(cores[who].keyPackages(1)[0])]
   })) }))
 
-  function worker(who: keyof typeof people, enabled = true) {
-    const core = cores[who], person = people[who]
+  function worker(who: keyof typeof people, enabled = true, replacement?: { core: CoreClient; device: string }) {
+    const core = replacement?.core ?? cores[who]
+    const person = replacement ? { account: people[who].account, device: replacement.device } : people[who]
     const engine = new Engine(() => {}, { restrictedChannels: enabled })
     const values = new Map<string, unknown>()
     const send = vi.fn()
@@ -54,7 +55,7 @@ function setup() {
     } as unknown as Engine['store']
     if (who !== 'outsider') engine['state'].conversations[parentId] = {
       id: parentId, name: 'Main group', admins: [people.alice.account], lastAt: 1,
-      peers: [people.alice, people.bob, people.cathy].filter((peer) => peer !== person).map((peer) => peer.account),
+      peers: [people.alice, people.bob, people.cathy].filter((peer) => peer.account !== person.account).map((peer) => peer.account),
     }
     const deliver = (conversationId: string, envelope: Uint8Array, welcome = false, messageId = randomId()) =>
       engine['onDeliver']({ conversationId: fromHex(conversationId), envelope, messageId, welcome } as Parameters<Engine['onDeliver']>[0])
@@ -119,6 +120,203 @@ describe('restricted channels with real MLS', () => {
     expect(cathy.summary(channelId)).toMatchObject({ title: 'Current private name', channelParentId: parentId })
     expect(cathy.engine['state'].conversations[channelId].channelNameRevision).toBe(2)
     expect(() => cathy.core.receive(text)).toThrow()
+  })
+
+  it('explicitly admits linked devices of current channel members without transferring earlier history', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), bob = worker('bob'), cathy = worker('cathy')
+    const bobDevice = hex('be'), cathyDevice = hex('ce')
+    const bobLinked = worker('bob', true, { core: new PendingClient().intoClient(makeIdentity(people.bob.account, bobDevice)), device: bobDevice })
+    const cathyLinked = worker('cathy', true, { core: new PendingClient().intoClient(makeIdentity(people.cathy.account, cathyDevice)), device: cathyDevice })
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    const [welcome, binding] = alice.engine['state'].outbox
+    await bob.deliver(id, fromBase64(welcome.envelope), true)
+    await bob.deliver(id, fromBase64(binding.envelope))
+    alice.engine['state'].outbox = []
+    await alice.engine.sendText(id, 'Queued before admission')
+    const oldText = alice.engine['state'].outbox.at(-1)!
+    const parent = fromHex(parentId)
+    const parentAdd = alice.core.addMembers(parent, [bobLinked.core.identity(), cathyLinked.core.identity()],
+      [...bobLinked.core.keyPackages(1), ...cathyLinked.core.keyPackages(1)], randomId(), randomId())
+    alice.core.confirmCommit(parent)
+    await bob.deliver(parentId, parentAdd.commit)
+    await cathy.deliver(parentId, parentAdd.commit)
+    bobLinked.core.receive(parentAdd.welcome)
+    cathyLinked.core.receive(parentAdd.welcome)
+
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: true, canInviteToRestrictedChannel: false })
+    expect(bob.summary(id)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: false })
+    const disabled = worker('alice', false)
+    disabled.engine['state'].conversations[id] = structuredClone(alice.engine['state'].conversations[id])
+    expect(disabled.summary(id)).toBeUndefined()
+    await expect(disabled.engine.addRestrictedChannelDevices(id)).rejects.toThrow('No eligible')
+    await expect(bob.engine.addRestrictedChannelDevices(id)).rejects.toThrow('No eligible')
+    await expect(alice.engine.sendText(id, 'Not yet')).rejects.toThrow('Channel sends are paused')
+    expect(bobLinked.summary(id)).toBeUndefined()
+    expect(cathyLinked.summary(id)).toBeUndefined()
+
+    claim.mockClear()
+    const ready = alice.engine['topicReady']
+    claim.mockImplementationOnce(async () => {
+      alice.engine['topicReady'] = undefined
+      return { key_packages: { [uuid(bobDevice)]: toBase64(bobLinked.core.keyPackages(1)[0]) } }
+    })
+    await expect(alice.engine.addRestrictedChannelDevices(id)).rejects.toThrow('Channel membership changed')
+    expect(alice.engine['state'].outbox).toContain(oldText)
+    alice.engine['topicReady'] = ready
+
+    const claimLinkedKey = async () => ({ key_packages: { [uuid(bobDevice)]: toBase64(bobLinked.core.keyPackages(1)[0]) } })
+    const persisted = () => JSON.parse(new TextDecoder().decode(alice.values.get('app') as Uint8Array)) as Engine['state']
+    const oldRequest = vi.mocked(alice.engine['request'])
+    oldRequest.mockClear()
+    const socket = alice.engine['ws']
+    const cancel = alice.engine['cancelRestrictedOutbox'].bind(alice.engine)
+    alice.engine['cancelRestrictedOutbox'] = async (channel) => {
+      await cancel(channel)
+      alice.engine['ws'] = undefined
+    }
+    claim.mockImplementationOnce(claimLinkedKey)
+    await expect(alice.engine.addRestrictedChannelDevices(id)).rejects.toThrow('Channel membership changed')
+    expect(oldRequest).not.toHaveBeenCalled()
+    expect(persisted().outbox.some((item) => item.messageId === oldText.messageId)).toBe(false)
+    expect(persisted().pendingCommit).toBeUndefined()
+    alice.engine['cancelRestrictedOutbox'] = cancel
+    alice.engine['ws'] = socket
+
+    claim.mockImplementationOnce(claimLinkedKey)
+    const persistAdmission = alice.engine['persistRestrictedMembership'].bind(alice.engine)
+    const saved: Array<string | undefined> = []
+    let waiting: Promise<void> | undefined
+    alice.engine['persistRestrictedMembership'] = vi.fn(async () => {
+      if (!waiting && alice.engine['state'].pendingCommit?.invitees) {
+        waiting = alice.deliver(parentId, cathy.core.sendText(parent, 'Delivery during admission', Date.now(), randomId()))
+      }
+      await persistAdmission()
+      saved.push(persisted().pendingCommit?.commitHash)
+    })
+    await expect(alice.engine.addRestrictedChannelDevices(id)).rejects.toThrow('Channel membership changed')
+    expect(saved).toEqual([expect.any(String), undefined])
+    await waiting
+    expect(oldRequest).not.toHaveBeenCalled()
+    expect(alice.engine['state'].pendingCommit).toBeUndefined()
+
+    claim.mockImplementationOnce(claimLinkedKey)
+    const commit = alice.engine['sendCommit'].bind(alice.engine)
+    alice.engine['sendCommit'] = vi.fn(async (pending, staged, recipients, admission, members, canSend) => {
+      expect(recipients).toEqual([people.bob.device])
+      expect(admission?.recipients).toEqual([bobDevice])
+      expect(members).toEqual(expect.arrayContaining([people.alice.device, people.bob.device, bobDevice]))
+      expect(members).toHaveLength(3)
+      alice.engine['request'] = vi.fn(async () => {
+        await bob.deliver(id, staged)
+        await bobLinked.deliver(id, admission!.envelope, true)
+        expect(() => cathyLinked.core.receive(admission!.envelope)).toThrow()
+        alice.engine['request'] = vi.fn(async () => undefined)
+        return { kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>
+      })
+      return commit(pending, staged, recipients, admission, members, canSend)
+    })
+    await alice.engine.addRestrictedChannelDevices(id)
+    expect(claim.mock.calls).toEqual(Array.from({ length: 4 }, () => ['', [uuid(bobDevice)]]))
+    expect(alice.engine['state'].outbox).not.toContain(oldText)
+    const nextBinding = alice.engine['state'].outbox.find((item) => item.restrictedChannelSetup === 'binding')!
+    await bobLinked.deliver(id, fromBase64(nextBinding.envelope))
+    expect(bobLinked.summary(id)).toMatchObject({ title: 'Private channel', channelParentId: parentId, channelSendPaused: false })
+    expect(() => bobLinked.core.receive(fromBase64(oldText.envelope))).toThrow()
+    await alice.engine.sendText(id, 'After explicit admission')
+    const newText = fromBase64(alice.engine['state'].outbox.at(-1)!.envelope)
+    expect(bobLinked.core.receive(newText).text).toBe('After explicit admission')
+    expect(() => cathyLinked.core.receive(newText)).toThrow()
+  })
+
+  it('applies a parent removal during a key claim before it can admit a device', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), cathy = worker('cathy')
+    const linkedDevice = hex('bd')
+    const linked = new PendingClient().intoClient(makeIdentity(people.bob.account, linkedDevice))
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    alice.engine['state'].outbox = []
+    vi.mocked(alice.engine['request']).mockClear()
+    const parent = fromHex(parentId)
+    const add = cathy.core.addMembers(parent, [linked.identity()], linked.keyPackages(1), randomId(), randomId())
+    cathy.core.confirmCommit(parent)
+    await alice.deliver(parentId, add.commit)
+    expect(alice.summary(id)?.canAddRestrictedChannelDevices).toBe(true)
+    claim.mockImplementationOnce(async () => {
+      const removed = cathy.core.removeMembers(parent, [linked.identity()], randomId())
+      cathy.core.confirmCommit(parent)
+      await alice.deliver(parentId, removed.commit)
+      return { key_packages: { [uuid(linkedDevice)]: toBase64(linked.keyPackages(1)[0]) } }
+    })
+    await expect(alice.engine.addRestrictedChannelDevices(id)).rejects.toThrow('Channel membership changed')
+    expect(alice.engine['request']).not.toHaveBeenCalled()
+    expect(alice.engine['state'].pendingCommit).toBeUndefined()
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: false, canAddRestrictedChannelDevices: false })
+  })
+
+  it('requires a fresh invitation after restore replaces every old child leaf of an account', async () => {
+    const { parentId, claim, worker } = setup()
+    const alice = worker('alice'), bob = worker('bob'), cathy = worker('cathy')
+    const restoredDevice = hex('bf')
+    const restored = worker('bob', true, { device: restoredDevice, core: new PendingClient().intoClient(makeIdentity(people.bob.account, restoredDevice)) })
+    const id = await alice.engine.createRestrictedChannel(parentId, 'Private channel', ['bob'])
+    const [welcome, binding] = alice.engine['state'].outbox
+    await bob.deliver(id, fromBase64(welcome.envelope), true)
+    await bob.deliver(id, fromBase64(binding.envelope))
+    alice.engine['state'].outbox = []
+    const oldText = alice.core.sendText(fromHex(id), 'From the old child epoch', Date.now(), randomId())
+    const ready = alice.engine['topicReady']
+    alice.engine['topicReady'] = undefined
+    const parent = fromHex(parentId)
+    const add = cathy.core.addMembers(parent, [restored.core.identity()], restored.core.keyPackages(1), randomId(), randomId())
+    cathy.core.confirmCommit(parent)
+    await alice.deliver(parentId, add.commit)
+    restored.core.receive(add.welcome)
+    const revoke = cathy.core.removeMembers(parent, [bob.core.identity()], randomId())
+    cathy.core.confirmCommit(parent)
+    await alice.deliver(parentId, revoke.commit)
+    restored.core.receive(revoke.commit)
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: true, canAddRestrictedChannelDevices: false })
+    expect(restored.summary(id)).toBeUndefined()
+
+    alice.engine['topicReady'] = ready
+    const relay = () => ({ kind: 'send_result', accepted: true } as Awaited<ReturnType<Engine['request']>>)
+    const commit = alice.engine['sendCommit'].bind(alice.engine)
+    alice.engine['sendCommit'] = vi.fn(async (pending, staged, recipients, admission, members) => {
+      expect(admission).toBeUndefined()
+      expect(members).toEqual([people.alice.device])
+      alice.engine['request'] = vi.fn(async () => {
+        await bob.deliver(id, staged)
+        alice.engine['request'] = vi.fn(async () => undefined)
+        return relay()
+      })
+      return commit(pending, staged, recipients, admission, members)
+    })
+    await alice.engine['repairRestrictedChannels']()
+    expect(alice.summary(id)).toMatchObject({ channelSendPaused: false, canAddRestrictedChannelDevices: false, canInviteToRestrictedChannel: true })
+    expect(bob.summary(id)).toMatchObject({ status: 'removed', channelSendPaused: true })
+    await expect(alice.engine.addRestrictedChannelDevices(id)).rejects.toThrow('No eligible')
+    expect(restored.summary(id)).toBeUndefined()
+
+    claim.mockClear()
+    claim.mockImplementationOnce(async () => ({ key_packages: { [uuid(restoredDevice)]: toBase64(restored.core.keyPackages(1)[0]) } }))
+    alice.engine['sendCommit'] = vi.fn(async (pending, staged, recipients, admission, members) => {
+      expect(admission?.recipients).toEqual([restoredDevice])
+      alice.engine['request'] = vi.fn(async () => {
+        await restored.deliver(id, admission!.envelope, true)
+        alice.engine['request'] = vi.fn(async () => undefined)
+        return relay()
+      })
+      return commit(pending, staged, recipients, admission, members)
+    })
+    await alice.engine.inviteToRestrictedChannel(id, ['bob'])
+    expect(claim).toHaveBeenCalledExactlyOnceWith('', [uuid(restoredDevice)])
+    await restored.deliver(id, fromBase64(alice.engine['state'].outbox.at(-1)!.envelope))
+    expect(restored.summary(id)).toMatchObject({ title: 'Private channel', channelSendPaused: false })
+    expect(() => restored.core.receive(oldText)).toThrow()
+    const next = alice.core.sendText(fromHex(id), 'After the fresh invitation', Date.now(), randomId())
+    expect(restored.core.receive(next).text).toBe('After the fresh invitation')
+    expect(() => bob.core.receive(next)).toThrow()
   })
 
   it('renames in the child only using current parent authority and ignores stale or unauthorized names', async () => {

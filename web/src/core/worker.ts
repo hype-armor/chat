@@ -58,6 +58,9 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'inviteToRestrictedChannel':
       await engine.inviteToRestrictedChannel(request.channelId, request.usernames)
       return { type: 'ok' }
+    case 'addRestrictedChannelDevices':
+      await engine.addRestrictedChannelDevices(request.channelId)
+      return { type: 'ok' }
     case 'addMembers':
       await engine.addMembers(request.conversationId, request.usernames)
       return { type: 'ok' }

@@ -5,8 +5,8 @@
 import { markMeSyncDirty, meBindingKey, meDeletionBindings, meDeletionChunks, mergeMeDeletions, parseMeDeletions, validMeBinding, type MeDeletionBinding } from './me-deletion-sync'
 import { DELETE_WINDOW_MS, addCandidate, emptyDeletions, equivalent, mergeDeletions, newRequestTime, promoteCandidates, safeTime, suppresses, timely, validBinding, type DeletionBinding, type DeletionLedger, type DeletionRecord, type DeletionOriginal } from './deletions'
 import { bindingMatches, validReaction, reactionStates, reactionChips, type ReactionUpdate } from './reactions'
-import { matchesRestrictedChannelRoster } from './restrictedChannel'
-import { acceptsRestrictedChannelInfo, authenticatedChannelRoster, restrictedInviteRoster, revokedRestrictedChannelDevices } from './restrictedChannelRoster'
+import { matchesRestrictedChannelRoster, type ChannelDevice } from './restrictedChannel'
+import { acceptsRestrictedChannelInfo, authenticatedChannelRoster, missingRestrictedChannelDevices, restrictedInviteRoster, revokedRestrictedChannelDevices } from './restrictedChannelRoster'
 import { applyGroupTopic, applyGroupTopicSnapshot, compareTopic, MAX_GROUP_TOPIC_BYTES, nextGroupTopicClock, type GroupTopic } from './groupTopic'
 
 import init, {
@@ -518,6 +518,7 @@ export class Engine {
   private readonly settlingRestrictedChannels = new Set<string>()
   private restrictedRepairRunning = false
   private restrictedRepairAttempt?: { socket: WebSocket; messageId: string }
+  private restrictedAdmission?: { parentId: string; childId: string; deliveryWaiting: boolean }
   private acceptingGroupTopics = new Set<string>()
   private topicMembershipMutations = new Set<string>()
   /** Topics must not replay before a replacement socket processes its backlog. */
@@ -2208,18 +2209,30 @@ export class Engine {
     return parent?.admins?.includes(this.myAccount()) ? parent : undefined
   }
 
-  private restrictedChannelReady(channel: Conversation, sending = true): boolean {
+  private restrictedChannelMembership(channel: Conversation, sending = true) {
     if (!this.options.restrictedChannels || !channel.channelParentId || channel.status || channel.request || this.endingSession || this.deliveryFenced ||
         (sending && (!this.hasAppliedSocketBacklog() || this.pendingRestrictedChannels.has(channel.id) || this.settlingRestrictedChannels.has(channel.id))) ||
         this.state.pendingCommit?.conversationId === channel.id ||
-        !this.restrictedParent(channel.channelParentId)) return false
+        !this.restrictedParent(channel.channelParentId)) return undefined
     const parent = this.restrictedRoster(channel.channelParentId)
     const roster = this.restrictedRoster(channel.id)
-    if (!parent || !roster || this.core!.hasPendingProposals(fromHex(channel.id))) return false
-    const self = splitIdentity(this.core!.identity())
-    return roster.some(({ account, device }) => account === self.account && device === toHex(self.device)) &&
-      revokedRestrictedChannelDevices(parent, roster, channel.channelRevokedDevices).length === 0 &&
-      matchesRestrictedChannelRoster(parent, [...new Set(roster.map(({ account }) => account))], roster)
+    if (!parent || !roster || this.core!.hasPendingProposals(fromHex(channel.id))) return undefined
+    const self = toHex(this.core!.identity())
+    if (!roster.some(({ account, device }) => account + device === self) ||
+        revokedRestrictedChannelDevices(parent, roster, channel.channelRevokedDevices).length !== 0) return undefined
+    return { parent, roster }
+  }
+
+  private restrictedChannelReady(channel: Conversation, sending = true): boolean {
+    const membership = this.restrictedChannelMembership(channel, sending)
+    return !!membership && matchesRestrictedChannelRoster(membership.parent,
+      [...new Set(membership.roster.map(({ account }) => account))], membership.roster)
+  }
+
+  private restrictedChannelRecoveryDevices(channel: Conversation) {
+    if (this.state.pendingCommit || !channel.channelParentId || !this.restrictedChannelAdmin(channel.channelParentId)) return []
+    const membership = this.restrictedChannelMembership(channel)
+    return membership ? missingRestrictedChannelDevices(membership.parent, membership.roster) : []
   }
 
   /** Drop ciphertext created before an observed revocation. Never retarget it. Under the lock. */
@@ -2340,7 +2353,8 @@ export class Engine {
     const ready = this.restrictedChannelReady(conv)
     const canManage = ready && !!this.restrictedChannelAdmin(conv.channelParentId)
     return { channelParentId: conv.channelParentId, channelSendPaused: !ready,
-      canRenameRestrictedChannel: canManage, canInviteToRestrictedChannel: canManage }
+      canRenameRestrictedChannel: canManage, canInviteToRestrictedChannel: canManage,
+      canAddRestrictedChannelDevices: this.restrictedChannelRecoveryDevices(conv).length > 0 }
   }
 
   /** The parent is read locally. Its members do not receive the child ID or name. */
@@ -2391,16 +2405,68 @@ export class Engine {
       const invitees = await this.resolveRestrictedInvitees(channel.channelParentId, usernames, channelId)
       this.assertReactionSession(session)
       if (this.state.pendingCommit || !this.restrictedChannelAdmin(channel.channelParentId) || !this.restrictedChannelReady(channel)) throw new Error('Channel membership changed')
-      const { core } = this.ready()
-      const existing = this.recipients(channelId)
-      const added = core.addMembers(fromHex(channelId), invitees.flatMap((i) => i.identities), invitees.flatMap((i) => i.keyPackages), randomId(), randomId())
-      const devices = invitees.flatMap((i) => i.devices)
-      const pending: PendingCommit = { conversationId: channelId, commitHash: toBase64(added.commitHash), invitees: invitees.map(({ account, username, devices }) => ({ account, username, devices })) }
-      throwUnlessAccepted(await this.sendCommit(pending, added.commit, existing, { envelope: added.welcome, recipients: devices },
-        [...new Set([...this.memberDevices(channelId), ...devices])]), 'inviting to the channel')
+      await this.commitRestrictedChannelAddition(channelId, invitees)
     })
     this.emitView()
     void this.flushOutbox()
+  }
+
+  /** Explicitly admit eligible devices of accounts that still have a child leaf. */
+  async addRestrictedChannelDevices(channelId: string): Promise<void> {
+    const session = this.draftSession()
+    const plan = await this.exclusive(async () => {
+      this.assertReactionSession(session)
+      const channel = this.conv(channelId)
+      const devices = channel ? this.restrictedChannelRecoveryDevices(channel) : []
+      if (!channel?.channelParentId || !devices.length) throw new Error('No eligible channel devices can be added now')
+      if (this.state.outbox.some((item) => item.conversationId === channelId && item.restrictedChannelSetup === 'welcome')) {
+        throw new Error('Channel setup has not completed')
+      }
+      return { channel, parentId: channel.channelParentId, socket: this.ws!, devices,
+        parent: this.restrictedRoster(channel.channelParentId)!, child: this.restrictedRoster(channelId)! }
+    })
+    const accounts = [...new Set(plan.devices.map(({ account }) => account))]
+    // Do not hold the delivery lock while the directory leases key packages.
+    const invitees = await this.claimRestrictedInvitees(plan.devices, accounts.map((account) => ({ account, username: this.state.usernames[account] ?? '' })))
+    const identities = (devices?: readonly ChannelDevice[]) => devices?.map(({ account, device }) => account + device).join(',')
+    await this.exclusive(async () => {
+      this.assertReactionSession(session)
+      if (this.ws !== plan.socket || this.conv(channelId) !== plan.channel ||
+          identities(this.restrictedRoster(plan.parentId)) !== identities(plan.parent) ||
+          identities(this.restrictedRoster(channelId)) !== identities(plan.child) ||
+          identities(this.restrictedChannelRecoveryDevices(plan.channel)) !== identities(plan.devices)) {
+        throw new Error('Channel membership changed')
+      }
+      const admission = { parentId: plan.parentId, childId: channelId, deliveryWaiting: false }
+      this.restrictedAdmission = admission
+      const canSend = () => !admission.deliveryWaiting && this.ws === plan.socket && plan.socket.readyState === WebSocket.OPEN &&
+        this.hasAppliedSocketBacklog() && !this.endingSession && !this.deliveryFenced
+      try {
+        // Save the removal of old ciphertext even if no commit can be staged.
+        if (this.state.outbox.some((item) => item.conversationId === channelId)) {
+          try { await this.cancelRestrictedOutbox(plan.channel) } catch (error) {
+            this.deliveryFenced = true
+            try { this.ws?.close() } catch { /* Preserve the write failure. */ }
+            throw error
+          }
+          await this.persistRestrictedMembership()
+        }
+        if (!canSend()) throw new Error('Channel membership changed')
+        await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
+      } finally { this.restrictedAdmission = undefined }
+    })
+    this.emitView()
+    void this.flushOutbox()
+  }
+
+  private async commitRestrictedChannelAddition(channelId: string, invitees: Invitee[], canSend?: () => boolean) {
+    const { core } = this.ready()
+    const existing = this.recipients(channelId)
+    const added = core.addMembers(fromHex(channelId), invitees.flatMap((i) => i.identities), invitees.flatMap((i) => i.keyPackages), randomId(), randomId())
+    const devices = invitees.flatMap((i) => i.devices)
+    const pending: PendingCommit = { conversationId: channelId, commitHash: toBase64(added.commitHash), invitees: invitees.map(({ account, username, devices }) => ({ account, username, devices })) }
+    throwUnlessAccepted(await this.sendCommit(pending, added.commit, existing, { envelope: added.welcome, recipients: devices },
+      [...new Set([...this.memberDevices(channelId), ...devices])], canSend), 'adding channel members')
   }
 
   /** Resolve usernames, then claim keys only for exact authenticated parent devices. */
@@ -2419,8 +2485,12 @@ export class Engine {
     const people = includeSelf ? [...found, { username: account.username, account: self.account }] : found
     const selected = restrictedInviteRoster(parent, people.map((person) => person.account))
     if (!selected) throw new Error('Only current parent group members can be invited')
+    return this.claimRestrictedInvitees(selected.filter((d) => d.device !== toHex(self.device)), people)
+  }
+
+  private async claimRestrictedInvitees(needed: readonly ChannelDevice[], people: { account: string; username: string }[]): Promise<Invitee[]> {
+    const { account } = this.ready()
     const uuid = (hex: string) => `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-    const needed = selected.filter((d) => d.device !== toHex(self.device))
     const claimed = await api.claim(account.token, needed.map((d) => uuid(d.device)))
     return people.flatMap((person) => {
       const devices = needed.filter((d) => d.account === person.account).map((d) => d.device)
@@ -5039,6 +5109,13 @@ export class Engine {
 
   private async onDeliver(frame: ServerFrameView, currentSocket: () => boolean = () => true) {
     const { envelope, messageId } = frame
+    const conversationId = toHex(frame.conversationId)
+    const admission = this.restrictedAdmission
+    if (currentSocket() && admission && (admission.parentId === conversationId || admission.childId === conversationId)) {
+      // A delivery can already be queued behind the admission's durable write.
+      // Do not send a Welcome using state that has not applied that delivery.
+      admission.deliveryWaiting = true
+    }
     const epoch = this.draftEpoch
     const account = this.account
     const sameSession = () => !this.endingSession && this.draftEpoch === epoch && this.account === account
@@ -5047,7 +5124,6 @@ export class Engine {
       try {
         const id = toHex(messageId)
         if (!this.recent.has(id)) {
-          const conversationId = toHex(frame.conversationId)
           if (!frame.welcome && !this.state.conversations[conversationId]) {
             // When someone adds us, other members can react to the commit
             // (e.g. send their profile) before the adder's welcome reaches the
@@ -5729,10 +5805,11 @@ export class Engine {
      * removed member keeps send and call access.
      */
     membersAfter?: string[],
+    canSend?: () => boolean,
   ): Promise<CommitOutcome> {
     this.topicMembershipMutations.add(pending.conversationId)
     try {
-      return await this.sendStagedCommit(pending, commit, recipients, welcome, membersAfter)
+      return await this.sendStagedCommit(pending, commit, recipients, welcome, membersAfter, canSend)
     } finally {
       this.topicMembershipMutations.delete(pending.conversationId)
     }
@@ -5744,6 +5821,7 @@ export class Engine {
     recipients: string[],
     welcome?: { envelope: Uint8Array; recipients: string[] },
     membersAfter?: string[],
+    canSend?: () => boolean,
   ): Promise<CommitOutcome> {
     const id = fromHex(pending.conversationId)
     const socket = this.ws
@@ -5759,16 +5837,16 @@ export class Engine {
       this.state.pendingCommit = pending
       await this.persistRestrictedMembership()
     }
-    if (pending.repairReceipt) {
-      if (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession) {
-        // No request was issued. Discard the staged state durably before retrying.
-        this.core!.discardCommit(id)
-        this.state.pendingCommit = undefined
-        await this.persistRestrictedMembership()
-        return 'lost'
-      }
-      this.restrictedRepairAttempt = { socket, messageId: pending.repairReceipt.messageId }
+    if ((canSend && !canSend()) || (pending.repairReceipt &&
+        (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession))) {
+      // No request was issued. Discard the staged state durably before retrying.
+      this.core!.discardCommit(id)
+      this.state.pendingCommit = undefined
+      await this.persistRestrictedMembership()
+      if (canSend) throw new Error('Channel membership changed')
+      return 'lost'
     }
+    if (pending.repairReceipt && socket) this.restrictedRepairAttempt = { socket, messageId: pending.repairReceipt.messageId }
     const result = await this.request((requestId) =>
       welcome
         ? encodeSendWithWelcome(
