@@ -279,10 +279,10 @@ export type CoreRequest =
   | { type: 'signUp'; username: string; displayName: string; invite?: string }
   | { type: 'createInvite' }
   | { type: 'startChat'; username: string }
-  | { type: 'createGroup'; name: string; usernames: string[] }
+  | { type: 'createGroup'; name: string; usernames: string[]; accountIds?: string[] }
   | { type: 'createRestrictedChannel'; parentId: string; name: string; usernames: string[] }
   | { type: 'inviteToRestrictedChannel'; channelId: string; usernames: string[] }
-  | { type: 'addMembers'; conversationId: string; usernames: string[] }
+  | { type: 'addMembers'; conversationId: string; usernames: string[]; accountIds?: string[] }
   | { type: 'members'; conversationId: string }
   | { type: 'pushKey' }
   | { type: 'enablePush'; subscription: PushSubscriptionJSON }
