@@ -1,7 +1,7 @@
 //! Security regressions for the internal experiment. These tests do not enable presence.
 //! Run ignored tests against an isolated PostgreSQL instance with:
 //! `cargo test -p chat-server presence_replacement::tests::security_regressions -- --ignored`
-//! Each ignored test currently fails at the security assertion described below.
+//! Ignored recovery tests remain unresolved. Regrant tests run by default.
 
 use super::*;
 
@@ -44,7 +44,6 @@ async fn recovery_device_must_not_reactivate_retired_group(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "security regression: regrant validates and retries the pre-revocation group"]
 async fn regrant_requires_fresh_group_and_retains_tombstones(pool: PgPool) {
     let (device, token, recipient) = setup(&pool).await;
     let mut s = scope(device, &token, recipient);
@@ -80,7 +79,6 @@ async fn regrant_requires_fresh_group_and_retains_tombstones(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-#[ignore = "security regression: an old operation succeeds after regrant"]
 async fn regrant_must_reject_old_operation_retry(pool: PgPool) {
     let (device, token, recipient) = setup(&pool).await;
     let mut s = scope(device, &token, recipient);
