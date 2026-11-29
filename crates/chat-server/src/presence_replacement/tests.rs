@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 #[path = "security_regressions.rs"]
 mod security_regressions;
 
+#[path = "consent_stamp_tests.rs"]
+mod consent_stamp_tests;
+
 async fn setup(db: &PgPool) -> (Uuid, String, Uuid) {
     let sender = Uuid::new_v4();
     let recipient = Uuid::new_v4();
@@ -72,7 +75,11 @@ async fn replay_idempotency_and_revocation(pool: PgPool) {
         replace(&pool, &s, 2, 3, b"A", Uuid::new_v4()).await,
         Err(Error::Conflict)
     ));
-    assert!(validate(&pool, &s, 2, b"B").await.unwrap());
+    assert!(!validate(&pool, &s, 2, b"B").await.unwrap());
+    replace(&pool, &s, 2, 3, b"C", Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(validate(&pool, &s, 3, b"C").await.unwrap());
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -5,8 +5,6 @@
 # --dry-run inspects the current checkout without pulling or deploying.
 # --build-only pulls and builds but does not stop or start services.
 # A supervisor may inherit the existing update lock via CHAT_UPDATE_LOCK_FD.
-# After deployment, prune unused builder cache older than 24h (builder-wide).
-# Override retention with CHAT_BUILD_CACHE_MAX_AGE, e.g. 72h.
 set -euo pipefail
 
 fingerprints() {
@@ -231,12 +229,6 @@ PY
     mv -f -- "$temporary" "$state/$service"
   done <<< "$plan"
 
-  # Use the same sudo/default Buildx builder as compose-build.sh. Keep recent
-  # reusable layers; never prune images, containers, volumes, or app data.
-  if ! sudo docker buildx prune --force --filter "until=${CHAT_BUILD_CACHE_MAX_AGE:-24h}"; then
-    printf 'Deployment succeeded, but build-cache cleanup failed.\n' >&2
-    return 1
-  fi
 }
 
 main "$@"; exit
