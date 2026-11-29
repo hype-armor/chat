@@ -61,9 +61,8 @@ The first build still downloads and compiles dependencies. Warm builds can be
 faster, but retained caches consume disk and do not guarantee lower peak usage.
 BuildKit can discard cache mounts; builds must work with empty caches. Mounts
 are builder-local, not automatically shared across machines or different builders.
-The updater keeps its existing builder-wide cleanup policy. It does not prune
-between stages. Docker's --no-cache option does not empty cache mounts. Only
-trusted builds must use these shared writable cache IDs.
+Docker's --no-cache option does not empty cache mounts. Only trusted builds
+must use these shared writable cache IDs.
 
 Run `python3 scripts/test-docker-caches.py` and `bash scripts/test-compose-build.sh`
 for cache-layout and build-wrapper checks without a Docker daemon. These checks

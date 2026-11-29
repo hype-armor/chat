@@ -47,12 +47,16 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
     sudo.chmod(0o755)
     log = root / 'commands.log'
     env = {**os.environ, 'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH'], 'LOG': str(log), 'COMPOSE_PROFILES': 'echo'}
+    # A deployment must not prune the shared builder, even with the old
+    # retention override set. Other projects can use the same builder cache.
+    env['CHAT_BUILD_CACHE_MAX_AGE'] = '1h'
     for https in ('0', '1'):
         log.write_text('')
         result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env={**env, 'HTTPS': https}, text=True, capture_output=True, timeout=15)
         assert result.returncode == 0, (result.stdout, result.stderr)
         lines = log.read_text().splitlines()
         commands = [(i, json.loads(line[7:])) for i, line in enumerate(lines) if line.startswith('DOCKER ')]
+        assert not any(args[:2] == ['buildx', 'prune'] for _, args in commands), commands
         down = [(i, args) for i, args in commands if 'down' in args]
         up = [(i, args) for i, args in commands if 'up' in args]
         assert len(down) == len(up) == 1 and lines.index('BUILD') < down[0][0] < up[0][0], lines
@@ -64,12 +68,12 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
     log.write_text('')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env={**env, 'FAIL_BUILD': '1'}, text=True, capture_output=True, timeout=15)
     assert result.returncode != 0
-    assert not any('"down"' in line for line in log.read_text().splitlines())
+    assert not any('"down"' in line or '"prune"' in line for line in log.read_text().splitlines())
     log.write_text('')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--force', '--build-only'], env=env, text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert 'BUILD' in log.read_text().splitlines()
-    assert not any('"down"' in line or '"up"' in line for line in log.read_text().splitlines())
+    assert not any('"down"' in line or '"up"' in line or '"prune"' in line for line in log.read_text().splitlines())
     # A supervisor keeps the same lock across the build and deployment phases.
     log.write_text('')
     with (root / 'state/lock').open('w') as lock:
@@ -109,5 +113,5 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
     log.write_text('')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--dry-run'], env=env, text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
-    assert not any('"down"' in line or '"up"' in line for line in log.read_text().splitlines())
+    assert not any('"down"' in line or '"up"' in line or '"prune"' in line for line in log.read_text().splitlines())
 print('PASS: build-before-down, echo excluded from build/start, HTTPS preservation, volume safety, failed build, build-only, inherited lock, durable maintenance gate, dry run')
