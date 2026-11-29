@@ -231,6 +231,10 @@ export class CoreClient {
      */
     startConversation(identities: Array<any>, key_packages: Array<any>, message_id: Uint8Array): StartedView;
     /**
+     * Creates a new group with an authenticated private restricted-channel marker.
+     */
+    startRestrictedConversation(identities: Array<any>, key_packages: Array<any>, welcome_id: Uint8Array): StartedView;
+    /**
      * Read immediately after a successful serialized visible-message send.
      */
     readonly lastSentContentHash: Uint8Array | undefined;
@@ -351,6 +355,10 @@ export class EventView {
      * Unaccepted encrypted association. The worker must independently authorize it.
      */
     set restrictedChannelParentId(value: Uint8Array | null | undefined);
+    /**
+     * Authenticated MLS classification, set on Joined only.
+     */
+    restrictedChannel: boolean;
     sender: Uint8Array;
     sentAtMs: number;
     get text(): string | undefined;
@@ -638,6 +646,7 @@ export interface InitOutput {
     readonly __wbg_get_eventview_receiptKind: (a: number) => number;
     readonly __wbg_get_eventview_replyTo: (a: number) => [number, number];
     readonly __wbg_get_eventview_replyToHash: (a: number) => [number, number];
+    readonly __wbg_get_eventview_restrictedChannel: (a: number) => number;
     readonly __wbg_get_eventview_restrictedChannelName: (a: number) => [number, number];
     readonly __wbg_get_eventview_restrictedChannelNameRevision: (a: number) => number;
     readonly __wbg_get_eventview_restrictedChannelParentId: (a: number) => [number, number];
@@ -741,6 +750,7 @@ export interface InitOutput {
     readonly __wbg_set_eventview_receiptKind: (a: number, b: number) => void;
     readonly __wbg_set_eventview_replyTo: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_replyToHash: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_restrictedChannel: (a: number, b: number) => void;
     readonly __wbg_set_eventview_restrictedChannelName: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_restrictedChannelNameRevision: (a: number, b: number) => void;
     readonly __wbg_set_eventview_restrictedChannelParentId: (a: number, b: number, c: number) => void;
@@ -837,6 +847,7 @@ export interface InitOutput {
     readonly coreclient_sendTyping: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly coreclient_snapshot: (a: number) => [number, number, number, number];
     readonly coreclient_startConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
+    readonly coreclient_startRestrictedConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly decodeQr: (a: number, b: number, c: number, d: number) => [number, number];
     readonly decodeServerFrame: (a: number, b: number) => [number, number, number];
     readonly encodeAck: (a: number, b: number, c: number) => [number, number];

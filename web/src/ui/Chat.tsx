@@ -2,7 +2,7 @@ import { Fragment, type FormEvent, useCallback, useEffect, useId, useLayoutEffec
 import { flushSync } from 'react-dom'
 import type { CoreClient } from '../core/client'
 import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, MemberInfo } from '../core/protocol'
-import { RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
+import { RestrictedChannelDeviceRecovery, RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
 import { SetupActions, SetupBanner, useSetup } from './Banners'
 import { Devices } from './Devices'
 import { ServerStorage } from './ServerStorage'
@@ -1078,6 +1078,7 @@ function GroupInfo({
       {channel.channelParentId && <p className="small">Private channel{conversations.some((parent) => parent.id === channel.channelParentId) && <> in <button type="button" className="link" onClick={() => onSelect(channel.channelParentId!)}>{conversations.find((parent) => parent.id === channel.channelParentId)?.title}</button></>}</p>}
       <div className="details-members" hidden={!!verifying}>
         <h3>Members</h3>
+        {active && channel.canAddRestrictedChannelDevices && <RestrictedChannelDeviceRecovery key={id} core={core} channelId={id} />}
         {active && (!channel.channelParentId || channel.canInviteToRestrictedChannel) && <button type="button" className="link add-member" onClick={onAdd}>{channel.channelParentId ? 'Invite to private channel' : '＋ Add people'}</button>}
         {adding && active && (channel.channelParentId
           ? channel.canInviteToRestrictedChannel && <RestrictedChannelForm core={core} parentId={channel.channelParentId} channelId={id} onDone={onAdded} />

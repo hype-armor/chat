@@ -136,11 +136,17 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Run browser tests against isolated test services, never a live deployment.
 - Restricted channels are opt-in via `VITE_EXPERIMENTAL_RESTRICTED_CHANNELS=true`.
   Do not send channel names or child conversation IDs in parent group traffic.
+  Require the authenticated private MLS marker for new joins. Hide the child and
+  block ordinary traffic until the child-only binding passes the parent checks.
+  Do not fall back to unmarked Welcomes for older KeyPackages.
   Authorize name edits using current parent admins and exact child device membership.
   Send and reconcile name revisions only in the child MLS conversation.
   Wait for initial relay catch-up. Repair observed removals using exact MLS devices.
   Preserve revocations across parent rejoin until the child removes those leaves.
-  Do not reuse queued ciphertext or automatically add a restored device during repair.
+  Do not reuse queued ciphertext or add devices during removal repair.
+  Explicit device admission requires a current parent admin in the child and an
+  exact eligible parent device of an account with a retained child leaf.
+  Accounts without a retained child leaf need a fresh invitation.
 - Notification service reset must remain a manual action for the current app worker.
   Unsubscribe before unregistering and reload only after success. Never clear encrypted site data to repair push.
 - Browser and OS permission grants belong to the browser. Do not cache fake grants or keep

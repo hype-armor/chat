@@ -92,6 +92,7 @@ pub enum Event {
     },
     Joined {
         conversation_id: Vec<u8>,
+        restricted_channel: bool,
     },
     EpochChanged {
         conversation_id: Vec<u8>,
@@ -179,7 +180,28 @@ impl Client {
         joins: &[JoinPackage<'_>],
         message_id: Vec<u8>,
     ) -> Result<Started> {
-        let mut conv = Conversation::create(&self.device)?;
+        self.start_classified_conversation(joins, message_id, false)
+    }
+
+    pub fn start_restricted_conversation(
+        &mut self,
+        joins: &[JoinPackage<'_>],
+        message_id: Vec<u8>,
+    ) -> Result<Started> {
+        self.start_classified_conversation(joins, message_id, true)
+    }
+
+    fn start_classified_conversation(
+        &mut self,
+        joins: &[JoinPackage<'_>],
+        message_id: Vec<u8>,
+        restricted: bool,
+    ) -> Result<Started> {
+        let mut conv = if restricted {
+            Conversation::create_restricted(&self.device, joins)?
+        } else {
+            Conversation::create(&self.device)?
+        };
         let change = conv.add_members(&self.device, joins)?;
         let conversation_id = conv.id();
         let welcome = Envelope {
@@ -411,10 +433,18 @@ impl Client {
             if self.conversations.contains_key(&env.conversation_id) {
                 return Ok(Event::Ignored);
             }
-            let conv = Conversation::join(&self.device, &env.ciphertext)?;
+            let conv = Conversation::join_checked(
+                &self.device,
+                &env.ciphertext,
+                Some(&env.conversation_id),
+            )?;
             let conversation_id = conv.id();
+            let restricted_channel = conv.is_restricted_channel()?;
             self.conversations.insert(conversation_id.clone(), conv);
-            return Ok(Event::Joined { conversation_id });
+            return Ok(Event::Joined {
+                conversation_id,
+                restricted_channel,
+            });
         }
         let conv = self
             .conversations
@@ -550,6 +580,40 @@ mod tests {
     }
 
     #[test]
+    fn restricted_welcome_is_classified_before_application_binding() {
+        let mut alice = Client::new(Device::new(b"alice").unwrap());
+        let mut bob = Client::new(Device::new(b"bob").unwrap());
+        let kp = bob.key_packages(1).unwrap().remove(0);
+        let started = alice
+            .start_restricted_conversation(
+                &[JoinPackage {
+                    identity: b"bob",
+                    key_package: &kp,
+                }],
+                vec![1],
+            )
+            .unwrap();
+        let id = started.conversation_id;
+        assert_eq!(
+            bob.receive(&started.welcome).unwrap(),
+            Event::Joined {
+                conversation_id: id.clone(),
+                restricted_channel: true,
+            }
+        );
+        assert_eq!(bob.receive(&started.welcome).unwrap(), Event::Ignored);
+        let mut restored = Client::restore(&bob.snapshot().unwrap()).unwrap();
+        assert_eq!(restored.receive(&started.welcome).unwrap(), Event::Ignored);
+        assert!(
+            restored
+                .conversation(&id)
+                .unwrap()
+                .is_restricted_channel()
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn conversation_round_trip_with_restart() {
         let mut alice = Client::new(Device::new(b"alice").unwrap());
         let mut bob = Client::new(Device::new(b"bob").unwrap());
@@ -568,7 +632,8 @@ mod tests {
         assert_eq!(
             bob.receive(&started.welcome).unwrap(),
             Event::Joined {
-                conversation_id: id.clone()
+                conversation_id: id.clone(),
+                restricted_channel: false,
             }
         );
         assert_eq!(
@@ -1243,7 +1308,8 @@ mod tests {
         assert_eq!(
             carol.receive(&added.welcome).unwrap(),
             Event::Joined {
-                conversation_id: id.clone()
+                conversation_id: id.clone(),
+                restricted_channel: false,
             }
         );
 

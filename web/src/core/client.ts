@@ -119,6 +119,10 @@ export class CoreClient {
     expect(await this.call({ type: 'inviteToRestrictedChannel', channelId, usernames }), 'ok')
   }
 
+  async addRestrictedChannelDevices(channelId: string): Promise<void> {
+    expect(await this.call({ type: 'addRestrictedChannelDevices', channelId }), 'ok')
+  }
+
   async addMembers(conversationId: string, usernames: string[], accountIds?: string[]) {
     expect(await this.call({ type: 'addMembers', conversationId, usernames, accountIds }), 'ok')
   }

@@ -39,6 +39,22 @@ export function validChannelName(name: string) {
   return bytes > 0 && bytes <= 512
 }
 
+export function RestrictedChannelDeviceRecovery({ core, channelId }: { core: CoreClient; channelId: string }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  return <div className="restricted-channel-form">
+    <p className="small">Add eligible devices for current channel members. This does not share earlier messages.</p>
+    <button type="button" disabled={busy} onClick={async () => {
+      setBusy(true)
+      setError(undefined)
+      try { await core.addRestrictedChannelDevices(channelId) }
+      catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+      finally { setBusy(false) }
+    }}>{busy ? 'Adding devices…' : 'Add eligible devices'}</button>
+    {error && <p role="alert" className="error">{error}</p>}
+  </div>
+}
+
 export function RestrictedChannelForm({ core, parentId, channelId, onDone }: {
   core: CoreClient
   parentId: string

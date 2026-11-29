@@ -189,7 +189,9 @@ impl Echo {
     pub fn handle(&mut self, env: &Envelope, now_ms: u64) -> chat_core::Result<Vec<Outgoing>> {
         match self.client.receive(env)? {
             // Introduce ourselves so the conversation shows our name.
-            Event::Joined { conversation_id } => Ok(vec![self.send(
+            Event::Joined {
+                conversation_id, ..
+            } => Ok(vec![self.send(
                 &conversation_id,
                 content::Body::Profile(Profile {
                     display_name: self.name.clone(),

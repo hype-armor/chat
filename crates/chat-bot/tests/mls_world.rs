@@ -86,6 +86,7 @@ fn exercise_group(size: usize) {
             client.receive(&started.welcome).unwrap(),
             Event::Joined {
                 conversation_id: conversation_id.clone(),
+                restricted_channel: false,
             }
         );
     }
@@ -209,7 +210,8 @@ fn joining_existing_epoch_two_group_reports_epoch_two() {
     assert_eq!(
         carol.receive(&added.welcome).unwrap(),
         Event::Joined {
-            conversation_id: id.clone()
+            conversation_id: id.clone(),
+            restricted_channel: false,
         }
     );
     assert_eq!(alice.epoch(&id).unwrap(), 2);
