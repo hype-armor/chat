@@ -76,7 +76,10 @@ A fresh operation can advance the retained replacement generation with a new
 group ID. Old group IDs and operation history remain retained. This fixes
 revoke/regrant within one device scope only. Recovery to another device still
 creates a new scope and can bypass these local reuse fences and allocation limits.
-The account-scoped recovery authority remains unresolved.
+The account-scoped recovery authority remains unresolved. The draft
+[account-registry transition proposal](presence-account-registry-transition.md) compares
+empty-only cutover with complete mapped normalization. Unknown legacy sender ownership
+blocks transition; the proposal does not add an implementation or authorize activation.
 
 The store is not reachable through a route and does not enable presence. Its
 caller supplies the direct-conversation identifier: the store does not verify its
