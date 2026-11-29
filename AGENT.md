@@ -171,6 +171,8 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership
   are verified. See `docs/username-migration-deployment.md` for the release boundaries.
+  Run `python3 -B scripts/test_username_migration_real_gate_coordinator_testonly.py`
+  for offline coordinator/gate composition checks. These checks do not authorize deployment.
 - Run the opt-in Compose fence rehearsal only in a dedicated disposable guest.
   Never point it at the shared Docker socket. Follow `docs/username-migration-compose-rehearsal.md`.
 - Compose startup and shutdown must load the persistent VAPID environment explicitly.

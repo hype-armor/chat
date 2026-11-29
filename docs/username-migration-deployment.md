@@ -55,5 +55,19 @@ It verifies that the observer cannot use the maintenance listener and that
 killing the namespace controller also stops a detached worker. It does not
 exercise the Docker daemon, real stores, host power loss, or production fencing.
 
+The offline `python3 -B scripts/test_username_migration_real_gate_coordinator_testonly.py`
+check connects the coordinator to real private filesystem gates and a durable
+fake Docker state. It tests gate damage, identity mismatches, lost replies,
+controller death, and commit publication failures. It also verifies that retries
+after `old_ready` cannot restore data or release gates. Systemd, storage recovery,
+and runtime admission remain simulated. The test-only fresh-intent bridge is
+not an operational authority adapter.
+
+An operational adapter must independently establish the deployment lock, exact
+runtime and storage identities, every startup path, and continuous exclusion of
+host and external writers. It must reconcile uncertain accepted daemon effects
+before recovery proceeds. Neither marker presence nor a successful synthetic
+check establishes those conditions. Keep the operational entry point disabled.
+
 For the separate, opt-in disposable Docker exercise and reboot check, see the
 [Compose writer-fence rehearsal](username-migration-compose-rehearsal.md).
