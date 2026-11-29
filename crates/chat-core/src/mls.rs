@@ -21,6 +21,10 @@ const MAX_PAST_EPOCHS: usize = 5;
 const RESTRICTED_CHANNEL_EXTENSION: u16 = 0xff01;
 const RESTRICTED_CHANNEL_V1: &[u8] = &[1];
 
+#[cfg(test)]
+#[path = "presence_context_proof.rs"]
+mod presence_context_proof;
+
 fn channel_capabilities() -> Capabilities {
     Capabilities::builder()
         .extensions(vec![ExtensionType::Unknown(RESTRICTED_CHANNEL_EXTENSION)])

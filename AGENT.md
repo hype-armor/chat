@@ -169,6 +169,8 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   See `docs/presence-mls-ratchet-blocker.md` for the test-only isolation model.
   The proposed independent-state design and offline-only completion tests are in
   ADR-0053 and `docs/presence-independent-mls-phases.md`. They do not authorize integration or activation.
+  `mls::presence_context_proof` is test-only. Its fixture authority and purpose profile
+  are not a production protocol; see `docs/presence-typed-context-proof.md` for the gaps.
 - Migration maintenance must fence PostgreSQL and SeaweedFS writers together.
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership

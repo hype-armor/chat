@@ -31,6 +31,9 @@ design review. Record unresolved findings; do not describe this phase as impleme
 
 ## Phase 1: implementable offline/core proof — separate follow-up
 
+[Increment A](presence-typed-context-proof.md) adds a test-only typed context.
+It does not complete this phase; the increment lists its remaining acceptance gaps.
+
 ### Allowed changes
 
 Limit implementation to `chat-core` internal MLS purpose handling, a dedicated
