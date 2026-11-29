@@ -30,6 +30,7 @@ Architecture Decision Records (ADRs) under [`adr/`](adr/).
 | — | [Browser permissions](browser-permissions.md) | Browser-controlled grants, capture cleanup, and security headers |
 | — | [Bot social world](bot-social-world.md) | Offline 100-bot social graph, personalities, and scoped conversation fixtures |
 | — | [Synthetic and opt-in AI bots](ai-bots.md) | Local random-text traffic, optional free inference, room consent, and operator setup |
+| — | [Independent presence MLS phases](presence-independent-mls-phases.md) | Disabled offline proof scope, completion tests, and authority blockers |
 | — | [ADR index](adr/README.md) | Decision log |
 
 Invite-only group features, presence, and username changes are proposed in

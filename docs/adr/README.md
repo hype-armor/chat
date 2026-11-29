@@ -58,3 +58,4 @@ revisited; do it with a new ADR that supersedes the old one.
 | [0049](0049-recoverable-blob-upload-creation.md) | Device-scoped recoverable multipart upload creation | Accepted |
 | [0050](0050-username-changes-and-account-deletion.md) | Username retirement and account deletion authorization | Accepted |
 | [0051](0051-invite-only-groups-and-presence.md) | Invite-only group features and presence | Proposed |
+| [0053](0053-independent-presence-mls-state.md) | Independent MLS state for disposable presence | Proposed; offline proof only |
