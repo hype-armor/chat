@@ -60,6 +60,10 @@ pub fn valid_event(
 mod ratchet_tests;
 
 #[cfg(test)]
+#[path = "presence_isolation_experiment.rs"]
+mod isolation_experiment;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mls::{Conversation, Device, JoinPackage, Received};

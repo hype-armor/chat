@@ -164,6 +164,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   Never restore older labels as fallback or reconstruct headers on history load, request acceptance, unblock, or restore.
   Clear old global consent/caches without migration broadcasts. Retain queued MLS ciphertext to avoid ratchet gaps.
   Keep derived caches account/conversation-scoped and outside backup/sync; preserve approximate wording and GeoNames attribution.
+- Presence stays disabled. Do not expose presence operations on the ordinary
+  chat MLS ratchet or put leases into history, backup, push, or the durable queue.
+  See `docs/presence-mls-ratchet-blocker.md` for the test-only isolation model.
 - Migration maintenance must fence PostgreSQL and SeaweedFS writers together.
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership
