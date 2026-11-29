@@ -4,6 +4,7 @@
 use super::*;
 use crate::presence;
 use chat_proto::v1::PresenceEvent;
+use openmls::prelude::tls_codec::Serialize as _;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
