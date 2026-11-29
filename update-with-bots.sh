@@ -334,7 +334,7 @@ main() {
   compose=(docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.bots.yml --profile echo --profile bots)
 
   if [[ $dry_run == true ]]; then
-    printf 'Dry run: current checkout only; no pull, files, build, deployment, or prune.\n'
+    printf 'Dry run: current checkout only; no pull, files, build, or deployment.\n'
     configure_bots "$config_dir" "$data_dir" "$count_override" "$rate_override" true
   else
     mkdir -p -- "$state" "$(dirname -- "$shared_lock")" "$(dirname -- "$repository_lock")"
@@ -421,10 +421,6 @@ main() {
     printf '%s %s %s\n' "$digest" "$current" "$bind_digest" >"$temporary"
     mv -f -- "$temporary" "$state/$service"
   done <<<"$plan"
-  if ! sudo docker buildx prune --force --filter "until=${CHAT_BUILD_CACHE_MAX_AGE:-24h}"; then
-    printf 'Deployment succeeded, but build-cache cleanup failed.\n' >&2
-    return 1
-  fi
 }
 
 main "$@"
