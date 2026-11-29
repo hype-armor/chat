@@ -68,6 +68,16 @@ exhaustion fails closed. A retry succeeds only for the exact operation while its
 result remains current. Reads are point-in-time checks. Database rollback or a
 malicious server defeats these guarantees.
 
+Migration `0024_presence_replacement_consent_stamp.sql` records the authorizing
+consent generation on each new active replacement and operation. Validation and
+exact operation retries reject results from an earlier grant generation. Legacy
+rows retain null stamps and fail closed; the migration does not backfill them.
+A fresh operation can advance the retained replacement generation with a new
+group ID. Old group IDs and operation history remain retained. This fixes
+revoke/regrant within one device scope only. Recovery to another device still
+creates a new scope and can bypass these local reuse fences and allocation limits.
+The account-scoped recovery authority remains unresolved.
+
 The store is not reachable through a route and does not enable presence. Its
 caller supplies the direct-conversation identifier: the store does not verify its
 membership, uniqueness, or authenticated first use. Before any integration, define

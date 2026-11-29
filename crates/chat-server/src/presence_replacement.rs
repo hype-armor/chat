@@ -87,9 +87,9 @@ pub(crate) async fn replace(
     }
     let mut tx = db.begin().await?;
     authorize(&mut tx, scope).await?;
-    let existing: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as("SELECT generation, active_group FROM presence_replacement_scopes WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 FOR UPDATE")
+    let existing: Option<(i64, Option<Vec<u8>>, Option<i64>)> = sqlx::query_as("SELECT generation, active_group, consent_generation FROM presence_replacement_scopes WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 FOR UPDATE")
         .bind(scope.device).bind(scope.recipient).bind(scope.direct).fetch_optional(&mut *tx).await?;
-    let (current, active) = if let Some(row) = existing {
+    let (current, active, active_consent) = if let Some(row) = existing {
         row
     } else {
         if expected != 0 {
@@ -106,14 +106,16 @@ pub(crate) async fn replace(
         }
         sqlx::query("INSERT INTO presence_replacement_scopes (sender_device,recipient,direct_id) VALUES ($1,$2,$3)")
             .bind(scope.device).bind(scope.recipient).bind(scope.direct).execute(&mut *tx).await?;
-        (0, None)
+        (0, None, None)
     };
-    let old: Option<(i64, i64, Vec<u8>)> = sqlx::query_as("SELECT expected,generation,group_id FROM presence_replacement_history WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 AND operation=$4")
+    let old: Option<(i64, i64, Vec<u8>, Option<i64>)> = sqlx::query_as("SELECT expected,generation,group_id,consent_generation FROM presence_replacement_history WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 AND operation=$4")
         .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(operation).fetch_optional(&mut *tx).await?;
-    if let Some((old_expected, old_generation, old_group)) = old {
+    if let Some((old_expected, old_generation, old_group, old_consent)) = old {
         if (old_expected, old_generation, old_group.as_slice()) != (expected, generation, group)
             || current != generation
             || active.as_deref() != Some(group)
+            || active_consent != Some(scope.grant_generation)
+            || old_consent != Some(scope.grant_generation)
         {
             return Err(Error::Conflict);
         }
@@ -131,10 +133,10 @@ pub(crate) async fn replace(
     if count >= MAX_HISTORY {
         return Err(Error::Limited);
     }
-    sqlx::query("INSERT INTO presence_replacement_history (sender_device,recipient,direct_id,operation,expected,generation,group_id) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(operation).bind(expected).bind(generation).bind(group).execute(&mut *tx).await?;
-    sqlx::query("UPDATE presence_replacement_scopes SET generation=$4,active_group=$5 WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3")
-        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(generation).bind(group).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO presence_replacement_history (sender_device,recipient,direct_id,operation,expected,generation,group_id,consent_generation) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(operation).bind(expected).bind(generation).bind(group).bind(scope.grant_generation).execute(&mut *tx).await?;
+    sqlx::query("UPDATE presence_replacement_scopes SET generation=$4,active_group=$5,consent_generation=$6 WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3")
+        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(generation).bind(group).bind(scope.grant_generation).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -151,8 +153,8 @@ pub(crate) async fn validate(
     }
     let mut tx = db.begin().await?;
     authorize(&mut tx, scope).await?;
-    let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM presence_replacement_scopes WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 AND generation=$4 AND active_group=$5)")
-        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(generation).bind(group).fetch_one(&mut *tx).await?;
+    let found: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM presence_replacement_scopes WHERE sender_device=$1 AND recipient=$2 AND direct_id=$3 AND generation=$4 AND active_group=$5 AND consent_generation=$6)")
+        .bind(scope.device).bind(scope.recipient).bind(scope.direct).bind(generation).bind(group).bind(scope.grant_generation).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     Ok(found)
 }
