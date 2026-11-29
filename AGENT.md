@@ -167,10 +167,15 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   Never restore older labels as fallback or reconstruct headers on history load, request acceptance, unblock, or restore.
   Clear old global consent/caches without migration broadcasts. Retain queued MLS ciphertext to avoid ratchet gaps.
   Keep derived caches account/conversation-scoped and outside backup/sync; preserve approximate wording and GeoNames attribution.
+- Presence stays disabled. Do not expose presence operations on the ordinary
+  chat MLS ratchet or put leases into history, backup, push, or the durable queue.
+  See `docs/presence-mls-ratchet-blocker.md` for the test-only isolation model.
 - Migration maintenance must fence PostgreSQL and SeaweedFS writers together.
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership
   are verified. See `docs/username-migration-deployment.md` for the release boundaries.
+  Run `python3 -B scripts/test_username_migration_real_gate_coordinator_testonly.py`
+  for offline coordinator/gate composition checks. These checks do not authorize deployment.
 - Run the opt-in Compose fence rehearsal only in a dedicated disposable guest.
   Never point it at the shared Docker socket. Follow `docs/username-migration-compose-rehearsal.md`.
 - Compose startup and shutdown must load the persistent VAPID environment explicitly.

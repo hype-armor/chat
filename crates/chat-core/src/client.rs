@@ -352,9 +352,10 @@ impl Client {
         envelope::seal(conv, &self.device, &content.encode_to_vec(), message_id)
     }
 
-    /// Experimental primitive only. Persist the snapshot before publishing the
-    /// ciphertext. A separate authorized ephemeral transport is required.
-    pub fn encrypt_presence(
+    /// Test helper for the documented shared-ratchet failure and isolation model.
+    /// Do not expose this operation on the production chat client.
+    #[cfg(test)]
+    pub(crate) fn encrypt_presence(
         &mut self,
         event: &chat_proto::v1::PresenceEvent,
         now_ms: u64,
@@ -383,9 +384,9 @@ impl Client {
         conv.encrypt(&self.device, &content.encode_to_vec())
     }
 
-    /// Consume an ephemeral ciphertext with independently authenticated current
-    /// authorization. Persist the snapshot even when the result is invalid.
-    pub fn receive_presence(
+    /// Test helper for the experimental presence ratchet model only.
+    #[cfg(test)]
+    pub(crate) fn receive_presence(
         &mut self,
         conversation_id: &[u8],
         ciphertext: &[u8],
