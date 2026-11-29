@@ -1,9 +1,10 @@
 # Experimental presence: MLS ratchet blocker
 
-Presence must stay disabled. The latest-only lease store can lose ordinary
-messages because the experimental presence primitive uses the same MLS sender
-ratchet as ordinary conversation messages. This is separate from authorization,
-privacy, and other activation blockers.
+Presence must stay disabled. A latest-only lease store can lose ordinary
+messages if presence and ordinary messages share an MLS sender ratchet. The
+shared-ratchet helper is available only in tests, not on the production chat
+client. This removes the unsafe entry point; it does not provide an isolated
+presence protocol or resolve the other activation blockers.
 
 ## Reproduction
 
@@ -41,5 +42,9 @@ the durable conversation ratchet, or otherwise guarantees reliable, ordered
 consumption without putting presence into history, backup, or the durable
 message queue. A separate, independently managed MLS context is one possible
 direction, but its membership, authorization, recovery, key lifecycle, and
-metadata need a complete design and independent review. Do not implement new
-cryptography or treat these tests as approval to enable presence.
+metadata need a complete design and independent review. The
+`presence::isolation_experiment` test uses separate MLS clients and snapshots
+and demonstrates that a lost presence stream cannot poison durable chat. Its
+provisioning and replacement are test fixtures, not an authorization protocol.
+Do not implement new cryptography or treat these tests as approval to enable
+presence.

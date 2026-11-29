@@ -1,5 +1,6 @@
 //! MLS isolation experiment, not an authorization or production protocol.
-use chat_core::{
+use crate::{
+    Error,
     client::{Client, Event},
     mls::{Device, JoinPackage},
 };
@@ -50,19 +51,36 @@ fn separate_groups_isolate_loss_and_new_group_recovers_presence() {
     let mut alice = Client::new(Device::new(&ALICE).unwrap());
     let mut bob = Client::new(Device::new(&BOB).unwrap());
     let chat = group(&mut alice, &mut bob);
-    let presence = group(&mut alice, &mut bob);
+    // A separate store for each context keeps presence state out of the chat
+    // snapshot. These test identities do not model a provisioning protocol.
+    let mut alice_presence = Client::new(Device::new(&ALICE).unwrap());
+    let mut bob_presence = Client::new(Device::new(&BOB).unwrap());
+    let presence = group(&mut alice_presence, &mut bob_presence);
     assert_ne!(chat, presence);
+    assert!(alice.encrypt_presence(&event(&presence), 1001).is_err());
+    assert!(
+        alice_presence
+            .encrypt_presence(&event(&chat), 1001)
+            .is_err()
+    );
     let old = alice.send(&chat, &message(), vec![2]).unwrap();
     let mut latest = Vec::new();
     for _ in 0..1002 {
-        latest = alice.encrypt_presence(&event(&presence), 1001).unwrap();
+        latest = alice_presence
+            .encrypt_presence(&event(&presence), 1001)
+            .unwrap();
     }
     alice = Client::restore(&alice.snapshot().unwrap()).unwrap();
     bob = Client::restore(&bob.snapshot().unwrap()).unwrap();
-    assert!(
-        bob.receive_presence(&presence, &latest, &ALICE[..16], 7, 1001)
-            .is_err()
-    );
+    assert!(matches!(
+        bob.receive_presence(&presence, &latest, &ALICE[..16], 7, 1001),
+        Err(Error::Malformed("unknown conversation"))
+    ));
+    bob_presence = Client::restore(&bob_presence.snapshot().unwrap()).unwrap();
+    assert!(matches!(
+        bob_presence.receive_presence(&presence, &latest, &ALICE[..16], 7, 1001),
+        Err(Error::Mls(_))
+    ));
     bob = Client::restore(&bob.snapshot().unwrap()).unwrap();
     assert!(
         matches!(bob.receive(&old).unwrap(), Event::Message { content, .. } if content == message())
@@ -71,12 +89,15 @@ fn separate_groups_isolate_loss_and_new_group_recovers_presence() {
     assert!(matches!(bob.receive(&next).unwrap(), Event::Message { .. }));
     // This proves only MLS mechanics. A real protocol must authenticate and
     // authorize replacement, reject stale welcomes, and synchronize devices.
-    let replacement = group(&mut alice, &mut bob);
+    let replacement = group(&mut alice_presence, &mut bob_presence);
     assert_ne!(presence, replacement);
-    let ciphertext = alice.encrypt_presence(&event(&replacement), 1001).unwrap();
-    bob = Client::restore(&bob.snapshot().unwrap()).unwrap();
+    let ciphertext = alice_presence
+        .encrypt_presence(&event(&replacement), 1001)
+        .unwrap();
+    bob_presence = Client::restore(&bob_presence.snapshot().unwrap()).unwrap();
     assert!(
-        bob.receive_presence(&replacement, &ciphertext, &ALICE[..16], 7, 1001)
+        bob_presence
+            .receive_presence(&replacement, &ciphertext, &ALICE[..16], 7, 1001)
             .unwrap()
             .is_some()
     );

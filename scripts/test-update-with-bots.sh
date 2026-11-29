@@ -50,7 +50,7 @@ cat >"$fixture/mock-bin/docker" <<'EOF'
 set -eu
 printf 'docker %s\n' "$*" >>"$MOCK_LOG"
 if [[ $1 == image && $2 == inspect ]]; then printf 'sha256:fixture-image\n'; exit 0; fi
-if [[ $1 == buildx ]]; then exit 0; fi
+if [[ $1 == buildx ]]; then exit 8; fi
 if [[ $1 != compose ]]; then exit 8; fi
 shift
 if [[ " $* " == *" config --format json "* ]]; then
@@ -125,7 +125,7 @@ assert_not run "$fixture/update-with-bots.sh" --bot-count "$huge" 2>"$sandbox/in
 assert grep -q -- '--bot-count must be an integer' "$sandbox/invalid.err"
 assert test ! -e "$fixture/log"
 
-# Dry run can inspect Compose but must not pull, write, build, start, or prune.
+# Dry run can inspect Compose but must not pull, write, build, or start.
 reset
 run "$fixture/update-with-bots.sh" --dry-run >"$sandbox/dry-run.out"
 assert test ! -e "$fixture/bot-config"
@@ -169,6 +169,8 @@ assert grep -q '^CHAT_BOT_SERVER=http://127.0.0.1:8080$' "$fixture/bot-config/bo
 assert_not grep -Fq "$key_before" "$fixture/log"
 assert_not grep -Fq "$key_before" "$sandbox/normal.out"
 assert grep -q 'Synthetic bots remain stopped' "$sandbox/normal.out"
+# Successful deployment must not prune the shared builder cache.
+assert_not grep -q '^docker buildx prune' "$fixture/log"
 
 # Bash tracing must not reveal the persisted state key.
 key_material=${key_before#CHAT_BOT_STATE_KEY=}
@@ -208,12 +210,14 @@ COMPOSE_PROJECT_NAME=bot-update-test MOCK_TRACKED_FILES='crates/chat-core/regres
 key_before=$(grep '^CHAT_BOT_STATE_KEY=' "$fixture/bot-config/bots.env")
 cp "$fixture/bot-config/invites.json" "$sandbox/invites-before.json"
 assert grep -q 'Synthetic bot runner started' "$sandbox/bootstrap-success.out"
+assert_not grep -q '^docker buildx prune' "$fixture/log"
 assert grep -q '^build-environment bot-update-test$' "$fixture/log"
 assert grep -E -q 'docker .* up -d .*--force-recreate.* bots' "$fixture/log"
 : >"$fixture/log"
 MOCK_TRACKED_FILES='crates/chat-core/regression.rs' run "$fixture/update-with-bots.sh" --enable-bots >"$sandbox/bootstrap-resume.out"
 assert test "$(grep '^CHAT_BOT_STATE_KEY=' "$fixture/bot-config/bots.env")" = "$key_before"
 assert cmp -s "$sandbox/invites-before.json" "$fixture/bot-config/invites.json"
+assert_not grep -q '^docker buildx prune' "$fixture/log"
 assert_not grep -q '^build ' "$fixture/log"
 assert_not grep -q 'create-invite' "$fixture/log"
 assert grep -E -q 'docker .* up -d .*--force-recreate.* bots' "$fixture/log"
