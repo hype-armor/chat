@@ -5072,8 +5072,12 @@ export class Engine {
 
     const currentSocket = () => this.ws === ws && !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
+    let authRequestId: number | undefined
     ws.onopen = () => {
-      if (currentSocket()) ws.send(plain(encodeAuthenticate(this.requestId(), this.account!.token)))
+      if (currentSocket()) {
+        authRequestId = this.requestId()
+        ws.send(plain(encodeAuthenticate(authRequestId, this.account!.token)))
+      }
     }
     this.keyCheckTimer ??= setInterval(() => {
       if (this.connection === 'online') void this.replenishKeyPackages()
@@ -5092,7 +5096,7 @@ export class Engine {
     }, MEMBER_CHECK_MS)
     ws.onmessage = (event) => {
       // Stale callbacks must not decode frames or touch a replacement session.
-      if (currentSocket()) this.onFrame(decodeServerFrame(new Uint8Array(event.data as ArrayBuffer)), currentSocket)
+      if (currentSocket()) this.onFrame(decodeServerFrame(new Uint8Array(event.data as ArrayBuffer)), currentSocket, authRequestId)
     }
     ws.onclose = () => {
       if (!currentSocket()) return // replaced or signed out
@@ -5108,7 +5112,7 @@ export class Engine {
     }
   }
 
-  private onFrame(frame: ServerFrameView, currentSocket: () => boolean = () => true) {
+  private onFrame(frame: ServerFrameView, currentSocket: () => boolean = () => true, authRequestId?: number) {
     if (!currentSocket()) return
     switch (frame.kind) {
       case 'auth':
@@ -5158,8 +5162,10 @@ export class Engine {
         if (waiter) {
           this.waiters.delete(frame.requestId)
           waiter(frame)
-        } else if (frame.kind === 'error' && frame.errorCode === 401 && this.connection !== 'online') {
-          // Our token was refused: removed by another device, or the account was deleted.
+        } else if (frame.kind === 'error' && frame.errorCode === 401 && this.connection !== 'online' &&
+          authRequestId !== undefined && frame.requestId === authRequestId) {
+          // Only a refusal of this socket's authentication proves that its token was rejected.
+          // A timeout uses request ID 0 and must not erase the local account.
           void this.signOut('This device is no longer signed in: it was removed, or the account was deleted.')
         } else if (frame.kind === 'error') {
           console.warn(`server error ${frame.errorCode}: ${frame.errorMessage}`)

@@ -52,6 +52,39 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
 describe('socket and account session isolation', () => {
+  it('preserves the account on an authentication timeout and retries the socket', async () => {
+    const engine = setup()
+    engine['connect']()
+    const socket = Socket.instances[0]
+    socket.onopen?.()
+    // The server sends request ID 0 for its authentication deadline, not a token refusal.
+    emit(socket, REVOKED)
+    await engine['lock']
+    expect(engine['account']?.token).toBe('synthetic-11')
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    socket.onclose?.()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(Socket.instances).toHaveLength(2)
+    expect(engine['connection']).toBe('connecting')
+    Socket.instances[1].onopen?.()
+    emit(Socket.instances[1], AUTH)
+    expect(engine['connection']).toBe('online')
+    expect(engine['account']?.token).toBe('synthetic-11')
+  })
+
+  it('still signs out when the authentication request itself is rejected', async () => {
+    const engine = setup()
+    engine['requestId'] = () => 17
+    engine['connect']()
+    const socket = Socket.instances[0]
+    socket.onopen?.()
+    // ServerFrame.request_id = 17; error.code = 401.
+    emit(socket, [0x08, 17, ...REVOKED])
+    await engine['lock']
+    expect(engine['account']).toBeUndefined()
+    expect(engine['store'].clear).toHaveBeenCalledOnce()
+  })
+
   it('resolves old waiters at sign-out without waiting for onclose or the request timeout', async () => {
     const engine = setup()
     engine['connect']()
