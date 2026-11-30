@@ -119,6 +119,124 @@ async fn linking_a_device_by_code(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn cancellation_fences_an_approved_link(pool: PgPool) {
+    let server = TestServer::start(pool).await;
+    let (_, token) = server.register("u5550006013.10").await;
+    let code = link_code(&server).await;
+    let request = json!({ "code": code });
+    let complete = json!({ "code": code, "identity_key": key() });
+    assert_eq!(
+        server
+            .post("/v1/link/approve", Some(&token), request.clone())
+            .await
+            .0,
+        204
+    );
+
+    for _ in 0..2 {
+        let (status, body) = server.post("/v1/link/cancel", None, request.clone()).await;
+        assert_eq!((status, body), (200, json!("cancelled")));
+        assert_eq!(
+            server
+                .post("/v1/link/complete", None, complete.clone())
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            server
+                .post("/v1/link/approve", Some(&token), request.clone())
+                .await
+                .0,
+            404
+        );
+    }
+    let (status, body) = server.post("/v1/link/status", Some(&token), request).await;
+    assert_eq!(status, 409);
+    assert_eq!(body["error"], "the new device cancelled linking");
+    let (_, devices) = server.get("/v1/devices", Some(&token)).await;
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 1);
+}
+
+#[sqlx::test]
+async fn cancellation_discloses_committed_link_without_undoing_it(pool: PgPool) {
+    let server = TestServer::start(pool.clone()).await;
+    let (_, token) = server.register("u5550006014.10").await;
+    let code = link_code(&server).await;
+    let request = json!({ "code": code });
+    assert_eq!(
+        server
+            .post("/v1/link/approve", Some(&token), request.clone())
+            .await
+            .0,
+        204
+    );
+    let (status, linked) = server
+        .post(
+            "/v1/link/complete",
+            None,
+            json!({ "code": code, "identity_key": key() }),
+        )
+        .await;
+    assert_eq!(status, 200, "{linked}");
+
+    // Cancellation can arrive after commit but before the new device sees that response.
+    let (status, body) = server.post("/v1/link/cancel", None, request.clone()).await;
+    assert_eq!((status, body), (200, json!("completed")));
+    let (_, devices) = server.get("/v1/devices", Some(&token)).await;
+    assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        server.get("/v1/devices", linked["token"].as_str()).await.0,
+        200
+    );
+
+    // A missing outcome record cannot establish that a registration never happened.
+    sqlx::query("DELETE FROM link_requests")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = server.post("/v1/link/cancel", None, request).await;
+    assert_eq!((status, body), (200, json!("unknown")));
+}
+
+#[sqlx::test]
+async fn concurrent_cancel_and_complete_agree_on_the_outcome(pool: PgPool) {
+    let server = TestServer::start(pool).await;
+    let (_, token) = server.register("u5550006015.10").await;
+    let code = link_code(&server).await;
+    let request = json!({ "code": code });
+    assert_eq!(
+        server
+            .post("/v1/link/approve", Some(&token), request.clone())
+            .await
+            .0,
+        204
+    );
+    let ((cancel_status, outcome), (complete_status, _)) = tokio::join!(
+        server.post("/v1/link/cancel", None, request),
+        server.post(
+            "/v1/link/complete",
+            None,
+            json!({ "code": code, "identity_key": key() })
+        ),
+    );
+    assert_eq!(cancel_status, 200);
+    let count = match outcome.as_str() {
+        Some("cancelled") => {
+            assert_eq!(complete_status, 404);
+            1
+        }
+        Some("completed") => {
+            assert_eq!(complete_status, 200);
+            2
+        }
+        _ => panic!("unexpected outcome: {outcome}"),
+    };
+    let (_, devices) = server.get("/v1/devices", Some(&token)).await;
+    assert_eq!(devices["devices"].as_array().unwrap().len(), count);
+}
+
+#[sqlx::test]
 async fn listing_and_removing_devices(pool: PgPool) {
     let server = TestServer::start(pool).await;
     let (first, token) = server.register("u5550006011.10").await;

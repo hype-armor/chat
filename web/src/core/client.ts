@@ -213,7 +213,7 @@ export class CoreClient {
   }
 
   async cancelLink() {
-    expect(await this.call({ type: 'cancelLink' }), 'ok')
+    return expect(await this.call({ type: 'cancelLink' }), 'linkCancelled').outcome
   }
 
   /** Signed-in device: approves a scanned or typed code and adds the device. */

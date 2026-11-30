@@ -91,8 +91,9 @@ reeled off quickly.
 |---------------|------|-----------------|
 | `POST /v1/link/start` | — | → `{code}`: 16 random bytes, base64url, valid 10 minutes. The new device shows it as a QR code |
 | `POST /v1/link/approve` | ✓ | `{code}` → `204`; the new device will join this account. `404` unknown or expired, `409` already used |
-| `POST /v1/link/status` | ✓ | `{code}` → `{device_id}`, `null` until the new device has completed the link. Only the approving account sees it |
+| `POST /v1/link/status` | ✓ | `{code}` → `{device_id}`, `null` until the new device has completed the link. Only the approving account sees it. `409` if the new device cancelled |
 | `POST /v1/link/complete` | — | `{code, identity_key}` → `{account_id, device_id, token, username}`, like `register`. `409` until approved; `404` unknown, expired or used. The new device polls this |
+| `POST /v1/link/cancel` | — | `{code}` → JSON string: `"cancelled"` (no device was created and the code cannot complete), `"completed"` (the device was already created), or `"unknown"` (no record, e.g. after expiry cleanup). This endpoint does not remove devices or return credentials. |
 | `GET /v1/devices` | ✓ | → `{devices: [{device_id, added_on, last_seen_on, current}]}`: this account's devices (days only), oldest first |
 | `POST /v1/devices/remove` | ✓ | `{device_id}` → `204`. Another device of this account: deletes it with its token, queue, key packages and memberships, and closes its WebSocket. `400` for the calling device itself |
 | `POST /v1/devices/of` | ✓ | `{account_ids}` (1–200) → `{devices: {account_id: [device_id]}}`: current devices of the given accounts; absent accounts were deleted. Account ids are learned only from groups or a username lookup, which returns devices too. Clients use it to keep every member's devices in their groups (ADR-0022) |

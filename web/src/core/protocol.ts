@@ -99,6 +99,7 @@ export type InviteOffer = { link: string; expiresInDays: number; qrSize: number;
 
 /** A link code to show on a new device: text for typing, QR modules for scanning. */
 export type LinkOffer = { code: string; qrSize: number; qrModules: number[] }
+export type LinkCancelOutcome = 'cancelled' | 'completed' | 'checking'
 
 export type Verification = 'unverified' | 'verified' | 'changed'
 
@@ -383,6 +384,7 @@ export type CoreResponseBody =
   | { type: 'members'; members: MemberInfo[] }
   | { type: 'pushKey'; key: string }
   | { type: 'link'; offer: LinkOffer }
+  | { type: 'linkCancelled'; outcome: LinkCancelOutcome }
   | { type: 'invite'; offer: InviteOffer }
   | { type: 'recoveryKey'; key: string }
   | { type: 'storageUsage'; usage: StorageUsage }

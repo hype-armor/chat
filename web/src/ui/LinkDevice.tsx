@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { CoreClient } from '../core/client'
-import type { LinkOffer } from '../core/protocol'
+import type { LinkCancelOutcome, LinkOffer } from '../core/protocol'
 
 /** Link codes expire on the server after 10 minutes (ADR-0019). */
 const OFFER_MS = 10 * 60_000
@@ -26,21 +26,49 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
   const [expired, setExpired] = useState(false)
   const [error, setError] = useState<string>()
   const [attempt, setAttempt] = useState(0)
+  const [outcome, setOutcome] = useState<LinkCancelOutcome>()
+  const [checking, setChecking] = useState(false)
+  const [retryCode, setRetryCode] = useState(false)
 
   useEffect(() => {
     let live = true
-    setExpired(false)
-    core
-      .startLink()
-      .then((o) => live && setOffer(o))
-      .catch((e) => live && setError(e instanceof Error ? e.message : String(e)))
-    const timer = setTimeout(() => live && setExpired(true), OFFER_MS)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // StrictMode replays this effect. Do not start a link for its discarded pass.
+    void Promise.resolve().then(async () => {
+      if (!live) return
+      try {
+        const nextOffer = await core.startLink()
+        if (!live) return
+        setOffer(nextOffer)
+        timer = setTimeout(() => setExpired(true), OFFER_MS)
+      } catch (e) {
+        if (live) setError(e instanceof Error ? e.message : String(e))
+      }
+    })
     return () => {
       live = false
       clearTimeout(timer)
-      void core.cancelLink()
     }
   }, [core, attempt])
+
+  const cancel = async (retry: boolean) => {
+    setChecking(true)
+    setOutcome('checking')
+    setRetryCode(retry)
+    setError(undefined)
+    const result = await core.cancelLink().catch(() => 'checking' as const)
+    setChecking(false)
+    if (result !== 'cancelled') {
+      setOutcome(result)
+    } else if (retry) {
+      setOffer(undefined)
+      setExpired(false)
+      setOutcome(undefined)
+      setAttempt((n) => n + 1)
+    } else {
+      onCancel()
+    }
+  }
 
   return (
     <section className="link-device" aria-label="Link this device">
@@ -49,7 +77,7 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
         On a device where you're already signed in, open <strong>Linked devices</strong>, choose{' '}
         <strong>Link a new device</strong> and scan this code.
       </p>
-      {offer && !expired && (
+      {offer && !expired && !outcome && (
         <>
           <QrCode size={offer.qrSize} modules={offer.qrModules} label="Link code" />
           <p className="muted small">
@@ -64,22 +92,39 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
           </p>
         </>
       )}
-      {expired && (
+      {expired && !outcome && (
         <p>
           This code expired.{' '}
-          <button type="button" className="link" onClick={() => setAttempt((n) => n + 1)}>
+          <button type="button" className="link" onClick={() => void cancel(true)}>
             Show a new code
           </button>
         </p>
       )}
-      {error && (
+      {error && !outcome && (
         <p role="alert" className="error">
           {error}
         </p>
       )}
-      <button type="button" className="link" onClick={onCancel}>
-        Sign up with a new account instead
-      </button>
+      {outcome === 'checking' && (
+        <>
+          <p role="status">
+            {checking ? 'Checking whether the device link completed…' :
+              'Still checking. A device may have been added. Check Linked devices on the approving device or try again.'}
+          </p>
+          {!checking && <button type="button" onClick={() => void cancel(retryCode)}>Check again</button>}
+        </>
+      )}
+      {outcome === 'completed' && (
+        <p role="status">
+          The device link completed before it could be cancelled. If sign-in does not finish here, check Linked devices on
+          the approving device.
+        </p>
+      )}
+      {!outcome && (
+        <button type="button" className="link" onClick={() => void cancel(false)}>
+          Sign up with a new account instead
+        </button>
+      )}
     </section>
   )
 }

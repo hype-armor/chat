@@ -16,10 +16,10 @@ async function get<T>(path: string, token?: string): Promise<T> {
   return json as T
 }
 
-async function post<T>(path: string, body: unknown, token?: string): Promise<T> {
+async function post<T>(path: string, body: unknown, token?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (token) headers.authorization = `Bearer ${token}`
-  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) })
+  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal })
   const text = await res.text()
   const json = text ? JSON.parse(text) : undefined
   if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
@@ -145,7 +145,9 @@ export const api = {
   linkApprove: (token: string, code: string) => post<void>('/v1/link/approve', { code }, token),
   linkStatus: (token: string, code: string) => post<{ device_id: string | null }>('/v1/link/status', { code }, token),
   linkComplete: (code: string, identityKey: string) =>
-    post<Registered>('/v1/link/complete', { code, identity_key: identityKey }),
+    post<Registered>('/v1/link/complete', { code, identity_key: identityKey }, undefined, AbortSignal.timeout?.(15_000)),
+  linkCancel: (code: string) =>
+    post<'cancelled' | 'completed' | 'unknown'>('/v1/link/cancel', { code }, undefined, AbortSignal.timeout?.(10_000)),
   currentAccount: (token: string) => get<{ account_id: string; username: string }>('/v1/account', token),
   renameAccount: (token: string, username: string, requestId: string) =>
     post<{ account_id: string; username: string }>('/v1/account/username', { username, request_id: requestId }, token),

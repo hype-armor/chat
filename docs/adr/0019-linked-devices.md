@@ -45,6 +45,13 @@ Option 2.
 4. The new device polls with the code. Once the code is approved, the
    server creates the device under that account and returns its token, as
    phone verification does. A code can be used once.
+5. Cancelling and completing the same code take the same database row lock.
+   If cancellation wins, the code cannot complete, even after approval.
+   If completion wins, the new device finishes signing in if it received
+   its token. Cancellation never removes a registered device. If the
+   browser did not receive the token, it directs the user to Linked devices
+   on the approving device. Missing outcome records and lost replies are
+   not proof of cancellation when a completion request may have committed.
 
 **Membership.** Every device keeps its account's devices (`GET
 /v1/devices`) in each of the account's conversations:

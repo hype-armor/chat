@@ -159,8 +159,7 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'startLink':
       return { type: 'link', offer: await engine.startLink() }
     case 'cancelLink':
-      engine.cancelLink()
-      return { type: 'ok' }
+      return { type: 'linkCancelled', outcome: await engine.cancelLink() }
     case 'approveLink':
       await engine.approveLink(request.text)
       return { type: 'ok' }

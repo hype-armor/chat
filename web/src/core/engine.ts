@@ -109,6 +109,7 @@ import type {
   DeviceInfo,
   StorageUsage,
   InviteOffer,
+  LinkCancelOutcome,
   LinkOffer,
   LocationInfo,
   LocalityInfo,
@@ -155,9 +156,19 @@ const TOPIC_RECOVERY_WAIT_MS = 15_000
 const TOPIC_RECOVERY_MAX_SKEW_MS = 60_000
 const MAX_DISPLAY_NAME_LENGTH = 64
 /** Envelopes held for conversations not yet joined (see `onDeliver`). */
+interface LinkAttempt {
+  code?: string
+  cancelRequested?: boolean
+  cancellation?: Promise<LinkCancelOutcome>
+  /** An in-flight or unconfirmed completion could have reached the relay. */
+  mayHaveCommitted?: boolean
+  committed?: boolean
+  signedIn?: boolean
+}
+
 const MAX_EARLY = 200
-/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_POLL_MS = 2_000
+/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_TTL_MS = 10 * 60_000
 /** How long the approving device waits for the new one to register. */
 const LINK_APPROVAL_WAIT_MS = 2 * 60_000
@@ -493,8 +504,7 @@ export class Engine {
   private syncTimer?: ReturnType<typeof setTimeout>
   /** Sync runs, one after another (a caller may need the next one to finish). */
   private syncChain: Promise<void> = Promise.resolve()
-  /** The link code this (signed-out) device is waiting on. */
-  private linkCode?: string
+  private linkAttempt?: LinkAttempt
   private notice?: string
   /** Receipts to send, per conversation, batched (see `queueReceipt`). */
   private receipts = new Map<string, { delivered: string[]; read: string[] }>()
@@ -871,6 +881,7 @@ export class Engine {
 
   /** Creates the account with this device as its first (ADR-0021). */
   async signUp(username: string, displayName: string, invite?: string) {
+    this.assertCanOnboard()
     const name = validDisplayName(displayName)
     this.pending ??= new PendingClient()
     const reg = await api.register(username.trim(), invite?.trim() || undefined, toBase64(this.pending.publicKey()))
@@ -1002,7 +1013,7 @@ export class Engine {
    * this device back (ADR-0022).
    */
   async restore(username: string, recoveryText: string) {
-    if (this.account) throw new Error('Already signed in')
+    this.assertCanOnboard()
     const recovery = parseRecoveryKey(recoveryText)
     if (!recovery) throw new Error('A recovery key is 26 letters and digits, like ABCD-EFGH-…')
     const keys = await deriveBackupKeys(recovery)
@@ -1044,42 +1055,108 @@ export class Engine {
 
   // ---- linked devices (ADR-0019) ---------------------------------------------
 
-  /**
-   * On a new device: gets a link code to show, then waits in the background
-   * until a signed-in device approves it and registers this device.
-   */
-  async startLink(): Promise<LinkOffer> {
+  private assertCanOnboard() {
     if (this.account) throw new Error('Already signed in')
-    const { code } = await api.linkStart()
-    this.pending ??= new PendingClient()
-    this.linkCode = code
-    void this.awaitLink(code, Date.now() + LINK_TTL_MS)
-    const qr = encodeQr(linkText(code))
-    const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
-    qr.free()
-    return offer
+    if (this.linkAttempt) throw new Error('Check or cancel the current device link first')
   }
 
-  cancelLink() {
-    this.linkCode = undefined
+  /** Gets a code, then polls in the background until the link completes. */
+  async startLink(): Promise<LinkOffer> {
+    this.assertCanOnboard()
+    const attempt: LinkAttempt = {}
+    this.linkAttempt = attempt
+    try {
+      const { code } = await api.linkStart()
+      if (this.linkAttempt !== attempt) throw new Error('Device link cancelled')
+      this.pending ??= new PendingClient()
+      const qr = encodeQr(linkText(code))
+      const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
+      qr.free()
+      attempt.code = code
+      void this.awaitLink(attempt, code, Date.now() + LINK_TTL_MS)
+      return offer
+    } catch (e) {
+      if (this.linkAttempt === attempt) this.linkAttempt = undefined
+      throw e
+    }
   }
 
-  private async awaitLink(code: string, until: number) {
-    while (this.linkCode === code && Date.now() < until) {
+  async cancelLink(): Promise<LinkCancelOutcome> {
+    const attempt = this.linkAttempt
+    if (!attempt?.code) {
+      // Code creation can still be in flight, but it cannot start polling.
+      this.linkAttempt = undefined
+      return 'cancelled'
+    }
+    attempt.cancelRequested = true
+    if (attempt.committed) {
+      this.publishLinkRace(attempt)
+      return 'completed'
+    }
+    if (attempt.cancellation) return attempt.cancellation
+    const cancellation = this.cancelLinkAtRelay(attempt, attempt.code)
+    attempt.cancellation = cancellation
+    try {
+      return await cancellation
+    } finally {
+      attempt.cancellation = undefined
+    }
+  }
+
+  private async cancelLinkAtRelay(attempt: LinkAttempt, code: string): Promise<LinkCancelOutcome> {
+    const outcome = await api.linkCancel(code).catch(() => undefined)
+    if (outcome === 'completed' || attempt.committed) {
+      attempt.committed = true
+      return 'completed'
+    }
+    if (outcome === 'cancelled' || (outcome === 'unknown' && !attempt.mayHaveCommitted)) {
+      // The relay fenced the code or no longer has it. In the latter case,
+      // only return cancelled if this worker has no unconfirmed completion.
+      if (this.linkAttempt === attempt) this.linkAttempt = undefined
+      return 'cancelled'
+    }
+    return 'checking'
+  }
+
+  private publishLinkRace(attempt: LinkAttempt) {
+    const id = 'link-completed-during-cancel'
+    if (this.linkAttempt !== attempt || !attempt.cancelRequested || !attempt.signedIn || this.state.alerts.some((a) => a.id === id)) return
+    this.state.alerts.push({ id, text: 'This device finished linking before cancellation. To undo it, remove it from Linked devices on another signed-in device.' })
+    this.emitView()
+  }
+
+  private async awaitLink(attempt: LinkAttempt, code: string, until: number) {
+    const canPoll = () => this.linkAttempt === attempt && !attempt.cancelRequested && Date.now() < until
+    while (canPoll()) {
       await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS))
-      if (this.linkCode !== code || !this.pending) return
+      if (!canPoll() || !this.pending) return
+      const identity = toBase64(this.pending.publicKey())
+      const previouslyUncertain = attempt.mayHaveCommitted
+      attempt.mayHaveCommitted = true
+      let reg: Registered
       try {
-        const reg = await api.linkComplete(code, toBase64(this.pending.publicKey()))
-        this.linkCode = undefined
-        // No name until the first DeviceSync from another device brings it;
-        // until then this device introduces itself to no one.
-        await this.register(reg, '')
-        return
+        reg = await api.linkComplete(code, identity)
       } catch (e) {
-        if (e instanceof ApiError && e.status === 409) continue // not approved yet
-        if (e instanceof ApiError && e.status === 404) return // expired
-        console.warn('link polling failed', e)
+        // This request did not commit. An earlier lost reply can still have committed.
+        if (e instanceof ApiError && (e.status === 409 || e.status === 404)) {
+          attempt.mayHaveCommitted = previouslyUncertain
+          if (e.status === 404) return
+        }
+        continue
       }
+      if (this.linkAttempt !== attempt) return
+      attempt.committed = true
+      try {
+        // The registration committed. Keep the original identity even if Cancel was pressed.
+        // No name until the first DeviceSync from another device brings it.
+        await this.register(reg, '')
+        attempt.signedIn = true
+        this.publishLinkRace(attempt)
+      } catch {
+        this.notice = 'This device was linked, but sign-in could not finish. Check Linked devices on the approving device.'
+        if (!this.account) this.emitView()
+      }
+      return
     }
   }
 
@@ -1383,6 +1460,7 @@ export class Engine {
       this.headerLocalities.clear()
       this.account = undefined
       this.core = undefined
+      this.linkAttempt = undefined
       this.state = emptyState()
       this.draftChanges.clear()
       this.notice = notice

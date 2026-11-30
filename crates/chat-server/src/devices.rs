@@ -68,7 +68,8 @@ pub async fn approve(
 ) -> Result<StatusCode, ApiError> {
     let db = db(&state)?;
     let row: Option<(Option<Uuid>,)> = sqlx::query_as(
-        "SELECT account_id FROM link_requests WHERE code_hash = $1 AND expires_at > now()",
+        "SELECT account_id FROM link_requests
+         WHERE code_hash = $1 AND expires_at > now() AND NOT cancelled",
     )
     .bind(link_hash(&req.code)?)
     .fetch_optional(db)
@@ -80,7 +81,7 @@ pub async fn approve(
             let updated = sqlx::query(
                 "UPDATE link_requests
                  SET account_id = (SELECT account_id FROM devices WHERE device_id = $2)
-                 WHERE code_hash = $1 AND account_id IS NULL",
+                 WHERE code_hash = $1 AND account_id IS NULL AND expires_at > now() AND NOT cancelled",
             )
             .bind(link_hash(&req.code)?)
             .bind(device)
@@ -106,8 +107,8 @@ pub async fn status(
     AuthDevice(device): AuthDevice,
     ApiJson(req): ApiJson<Code>,
 ) -> Result<Json<LinkStatus>, ApiError> {
-    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
-        "SELECT l.device_id FROM link_requests l
+    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT l.device_id, l.cancelled FROM link_requests l
          JOIN devices d ON d.account_id = l.account_id
          WHERE l.code_hash = $1 AND d.device_id = $2",
     )
@@ -115,7 +116,10 @@ pub async fn status(
     .bind(device)
     .fetch_optional(db(&state)?)
     .await?;
-    let (device_id,) = row.ok_or(ApiError::NotFound("unknown link code"))?;
+    let (device_id, cancelled) = row.ok_or(ApiError::NotFound("unknown link code"))?;
+    if cancelled {
+        return Err(ApiError::Conflict("the new device cancelled linking"));
+    }
     Ok(Json(LinkStatus { device_id }))
 }
 
@@ -138,7 +142,7 @@ pub async fn complete(
     let row: Option<(Option<Uuid>, Option<Uuid>, Option<String>)> = sqlx::query_as(
         "SELECT l.account_id, l.device_id, a.username FROM link_requests l
          LEFT JOIN accounts a USING (account_id)
-         WHERE l.code_hash = $1 AND l.expires_at > now() FOR UPDATE OF l",
+         WHERE l.code_hash = $1 AND l.expires_at > now() AND NOT l.cancelled FOR UPDATE OF l",
     )
     .bind(&hash)
     .fetch_optional(&mut *tx)
@@ -160,6 +164,46 @@ pub async fn complete(
     tx.commit().await?;
     state.hub.devices_changed(&watchers);
     Ok(Json(registered))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancelOutcome {
+    Cancelled,
+    Completed,
+    Unknown,
+}
+
+/// Cancel an unused code or report that completion already committed. The
+/// code is a bearer secret; this endpoint returns no device details or token.
+pub async fn cancel(
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<Code>,
+) -> Result<Json<CancelOutcome>, ApiError> {
+    let hash = link_hash(&req.code)?;
+    let mut tx = db(&state)?.begin().await?;
+    // Serialize on the same row as complete(). Do not filter out expired
+    // rows: they can still tell us the outcome until cleanup removes them.
+    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT device_id, cancelled FROM link_requests WHERE code_hash = $1 FOR UPDATE",
+    )
+    .bind(&hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let outcome = match row {
+        None => CancelOutcome::Unknown,
+        Some((Some(_), _)) => CancelOutcome::Completed,
+        Some((None, true)) => CancelOutcome::Cancelled,
+        Some((None, false)) => {
+            sqlx::query("UPDATE link_requests SET cancelled = true WHERE code_hash = $1")
+                .bind(&hash)
+                .execute(&mut *tx)
+                .await?;
+            CancelOutcome::Cancelled
+        }
+    };
+    tx.commit().await?;
+    Ok(Json(outcome))
 }
 
 #[derive(Serialize)]
