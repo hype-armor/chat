@@ -29,7 +29,11 @@ export function suggestUsername(name: string): string {
 }
 
 /** Sign-up with a username and an invite (FR-ID-1, ADR-0021). */
-export function Onboarding({ core, notice }: { core: CoreClient; notice?: string }) {
+export function Onboarding({ core, notice, linkSetupError }: {
+  core: CoreClient
+  notice?: string
+  linkSetupError?: 'retryable' | 'incomplete'
+}) {
   const [name, setName] = useState('')
   const [username, setUsername] = useState('')
   const [invite, setInvite] = useState(inviteFromLink)
@@ -76,8 +80,8 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
         <h1>Chat</h1>
         <p className="muted">End-to-end encrypted. The server never sees your messages.</p>
       </header>
-      {linking ? (
-        <LinkThisDevice core={core} onCancel={() => {
+      {linking || linkSetupError ? (
+        <LinkThisDevice core={core} setupError={linkSetupError} onExit={() => setLinking(false)} onCancel={() => {
           setLinkCancelled(true)
           setLinking(false)
         }} />

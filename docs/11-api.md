@@ -90,7 +90,7 @@ reeled off quickly.
 | Method & path | Auth | Body → Response |
 |---------------|------|-----------------|
 | `POST /v1/link/start` | — | → `{code}`: 16 random bytes, base64url, valid 10 minutes. The new device shows it as a QR code |
-| `POST /v1/link/approve` | ✓ | `{code}` → `204`; the new device will join this account. `404` unknown or expired, `409` already used |
+| `POST /v1/link/approve` | ✓ | `{code}` → `204`; the new device will join this account. `404` unknown or expired, `409` already used or cancelled |
 | `POST /v1/link/status` | ✓ | `{code}` → `{device_id}`, `null` until the new device has completed the link. Only the approving account sees it. `409` if the new device cancelled |
 | `POST /v1/link/complete` | — | `{code, identity_key}` → `{account_id, device_id, token, username}`, like `register`. `409` until approved; `404` unknown, expired or used. The new device polls this |
 | `POST /v1/link/cancel` | — | `{code}` → JSON string: `"cancelled"` (no device was created and the code cannot complete), `"completed"` (the device was already created), or `"unknown"` (no record, e.g. after expiry cleanup). This endpoint does not remove devices or return credentials. |

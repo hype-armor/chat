@@ -160,8 +160,9 @@ interface LinkAttempt {
   code?: string
   cancelRequested?: boolean
   cancellation?: Promise<LinkCancelOutcome>
-  /** An in-flight or unconfirmed completion could have reached the relay. */
-  mayHaveCommitted?: boolean
+  flight?: Promise<unknown>
+  setupError?: 'retryable' | 'incomplete'
+  packages?: string[]
   committed?: boolean
   signedIn?: boolean
 }
@@ -606,7 +607,10 @@ export class Engine {
 
   view(): AppView {
     if (!this.store) return { phase: 'loading' }
-    if (!this.account) return { phase: 'signed-out', notice: this.notice }
+    const attempt = this.linkAttempt
+    if (!this.account || (attempt?.committed && !attempt.signedIn)) {
+      return { phase: 'signed-out', notice: this.notice, ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}) }
+    }
     const conversations = Object.values(this.state.conversations)
       .filter((c) => !c.self && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
@@ -899,7 +903,7 @@ export class Engine {
   }
 
   /** `prepare` runs after the new identity exists and before connecting. */
-  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>) {
+  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>, link?: LinkAttempt) {
     await this.exclusive(async () => {
       this.draftEpoch++
       this.pendingTopicViews.clear()
@@ -927,14 +931,20 @@ export class Engine {
         token: reg.token,
       }
       this.state = emptyState()
-      const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
-      await this.persist()
-      await this.store.putJson('account', this.account)
-      await api.uploadKeyPackages(reg.token, packages.map(toBase64))
-      await prepare?.()
+      if (link) {
+        await this.persistLinkedIdentity(link)
+      } else {
+        const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
+        await this.persist()
+        await this.store.putJson('account', this.account)
+        await api.uploadKeyPackages(reg.token, packages.map(toBase64))
+        await prepare?.()
+      }
     })
-    this.connect()
-    this.emitView()
+    if (!link) {
+      this.connect()
+      this.emitView()
+    }
   }
 
   // ---- backup and restore (ADR-0022) -----------------------------------------
@@ -1109,9 +1119,7 @@ export class Engine {
       attempt.committed = true
       return 'completed'
     }
-    if (outcome === 'cancelled' || (outcome === 'unknown' && !attempt.mayHaveCommitted)) {
-      // The relay fenced the code or no longer has it. In the latter case,
-      // only return cancelled if this worker has no unconfirmed completion.
+    if (outcome === 'cancelled') {
       if (this.linkAttempt === attempt) this.linkAttempt = undefined
       return 'cancelled'
     }
@@ -1125,39 +1133,96 @@ export class Engine {
     this.emitView()
   }
 
+  /** Leave onboarding without claiming cancellation or discarding a usable local session. */
+  async leaveLink(): Promise<boolean> {
+    const attempt = this.linkAttempt
+    if (!attempt || (!attempt.cancelRequested && !attempt.setupError)) return false
+    await attempt.flight
+    if (this.linkAttempt !== attempt || attempt.signedIn) return false
+    if (attempt.flight || attempt.cancellation) throw new Error('The device link is still being checked')
+    // The identity was never stored or its atomic storage transaction failed.
+    // Do not reuse it for a different account, or revoke the relay device.
+    this.pending = undefined
+    this.core = undefined
+    this.account = undefined
+    this.state = emptyState()
+    this.linkAttempt = undefined
+    this.notice = attempt.committed
+      ? 'The server linked a device. Leaving did not cancel the link. Check Linked devices on the approving device.'
+      : 'The link outcome is unknown. Leaving did not cancel the link. Check Linked devices on the approving device.'
+    this.emitView()
+    return true
+  }
+
+  async retryLinkSetup() {
+    const attempt = this.linkAttempt
+    if (attempt?.setupError !== 'retryable' || attempt.flight) throw new Error('Device sign-in cannot retry now')
+    await this.trackLinkFlight(attempt, this.finishLinkSetup(attempt, () =>
+      this.exclusive(() => this.persistLinkedIdentity(attempt))))
+  }
+
+  private async trackLinkFlight<T>(attempt: LinkAttempt, flight: Promise<T>): Promise<T> {
+    attempt.flight = flight
+    try {
+      return await flight
+    } finally {
+      attempt.flight = undefined
+    }
+  }
+
   private async awaitLink(attempt: LinkAttempt, code: string, until: number) {
     const canPoll = () => this.linkAttempt === attempt && !attempt.cancelRequested && Date.now() < until
     while (canPoll()) {
       await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS))
       if (!canPoll() || !this.pending) return
       const identity = toBase64(this.pending.publicKey())
-      const previouslyUncertain = attempt.mayHaveCommitted
-      attempt.mayHaveCommitted = true
-      let reg: Registered
-      try {
-        reg = await api.linkComplete(code, identity)
-      } catch (e) {
-        // This request did not commit. An earlier lost reply can still have committed.
-        if (e instanceof ApiError && (e.status === 409 || e.status === 404)) {
-          attempt.mayHaveCommitted = previouslyUncertain
-          if (e.status === 404) return
-        }
-        continue
-      }
-      if (this.linkAttempt !== attempt) return
-      attempt.committed = true
-      try {
-        // The registration committed. Keep the original identity even if Cancel was pressed.
-        // No name until the first DeviceSync from another device brings it.
-        await this.register(reg, '')
-        attempt.signedIn = true
-        this.publishLinkRace(attempt)
-      } catch {
-        this.notice = 'This device was linked, but sign-in could not finish. Check Linked devices on the approving device.'
-        if (!this.account) this.emitView()
-      }
+      if (!await this.trackLinkFlight(attempt, this.pollLinkCompletion(attempt, code, identity))) return
+    }
+  }
+
+  private async pollLinkCompletion(attempt: LinkAttempt, code: string, identity: string): Promise<boolean> {
+    let reg: Registered
+    try {
+      reg = await api.linkComplete(code, identity)
+    } catch (e) {
+      // Unknown, expired or used. A used code can mean an earlier reply was lost.
+      return !(e instanceof ApiError && e.status === 404)
+    }
+    if (this.linkAttempt !== attempt) return false
+    attempt.committed = true
+    // No name until the first DeviceSync from another device brings it.
+    await this.finishLinkSetup(attempt, () => this.register(reg, '', undefined, attempt))
+    return false
+  }
+
+  /** Store credentials, core and app state together before offering any public keys. */
+  private async persistLinkedIdentity(attempt: LinkAttempt) {
+    attempt.packages ??= (this.core!.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]).map(toBase64)
+    await this.persist(true)
+  }
+
+  private async finishLinkSetup(attempt: LinkAttempt, setup: () => Promise<void>) {
+    try {
+      await setup()
+    } catch {
+      attempt.setupError = this.account && this.core ? 'retryable' : 'incomplete'
+      this.emitView()
       return
     }
+    // The session is durable. A failed upload must not erase it or leave onboarding waiting.
+    if (attempt.packages) {
+      try {
+        await api.uploadKeyPackages(this.account!.token, attempt.packages, 10_000)
+      } catch {
+        this.state.alerts.push({ id: 'link-key-packages', text: 'This device is linked. Key setup was interrupted and will retry when connected.' })
+      }
+    }
+    attempt.packages = undefined
+    attempt.setupError = undefined
+    attempt.signedIn = true
+    this.publishLinkRace(attempt)
+    this.connect()
+    this.emitView()
   }
 
   /**
@@ -6528,7 +6593,7 @@ export class Engine {
     if (changed) await this.store.putJson(`messages:${conversationId}`, list).catch(() => undefined)
   }
 
-  private async persist() {
+  private async persist(withAccount = false) {
     if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
     this.backupDirty = true
     this.state.seen = this.recent.toJSON()
@@ -6539,7 +6604,9 @@ export class Engine {
     // Capture both values before encryption yields.
     const core = this.core!.snapshot()
     const app = new TextEncoder().encode(JSON.stringify(this.state))
-    await this.store.putBatch([['core', core], ['app', app]])
+    const entries: [string, Uint8Array][] = [['core', core], ['app', app]]
+    if (withAccount) entries.push(['account', new TextEncoder().encode(JSON.stringify(this.account!))])
+    await this.store.putBatch(entries)
     this.pendingTopicViews.clear()
     this.acceptingMeDeletionSync.clear()
     for (const [conversationId, draft] of this.draftChanges) this.emit({ type: 'draft', conversationId, draft })

@@ -3,12 +3,16 @@ mod support;
 
 use std::time::Duration;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use chat_proto::{
     PROTOCOL_VERSION,
     v1::{ContentType, Envelope, SendEnvelope, client_frame, server_frame},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use support::TestServer;
 use uuid::Uuid;
@@ -21,6 +25,32 @@ async fn link_code(server: &TestServer) -> String {
     let (status, body) = server.post("/v1/link/start", None, json!({})).await;
     assert_eq!(status, 200, "{body}");
     body["code"].as_str().unwrap().to_owned()
+}
+
+async fn wait_for_blocked_query(pool: &PgPool, query: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                 AND strpos(query, $1) > 0)",
+            )
+            .bind(query)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("query did not wait on a lock: {query}"));
+}
+
+fn code_hash(code: &str) -> Vec<u8> {
+    Sha256::digest(URL_SAFE_NO_PAD.decode(code).unwrap()).to_vec()
 }
 
 /// Links a new device to the account of `token`; returns (device, token).
@@ -148,7 +178,7 @@ async fn cancellation_fences_an_approved_link(pool: PgPool) {
                 .post("/v1/link/approve", Some(&token), request.clone())
                 .await
                 .0,
-            404
+            409
         );
     }
     let (status, body) = server.post("/v1/link/status", Some(&token), request).await;
@@ -171,18 +201,32 @@ async fn cancellation_discloses_committed_link_without_undoing_it(pool: PgPool) 
             .0,
         204
     );
-    let (status, linked) = server
-        .post(
-            "/v1/link/complete",
-            None,
-            json!({ "code": code, "identity_key": key() }),
-        )
-        .await;
+    // Pause completion at the account lock, after it has locked the link row.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM accounts FOR UPDATE")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let complete = server.post(
+        "/v1/link/complete",
+        None,
+        json!({ "code": code, "identity_key": key() }),
+    );
+    let cancel = async {
+        wait_for_blocked_query(&pool, "SELECT username FROM accounts WHERE account_id").await;
+        let release = async {
+            wait_for_blocked_query(&pool, "SELECT device_id FROM link_requests").await;
+            held.commit().await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(
+            server.post("/v1/link/cancel", None, request.clone()),
+            release
+        );
+        reply
+    };
+    let ((status, linked), cancel_reply) = tokio::join!(complete, cancel);
     assert_eq!(status, 200, "{linked}");
-
-    // Cancellation can arrive after commit but before the new device sees that response.
-    let (status, body) = server.post("/v1/link/cancel", None, request.clone()).await;
-    assert_eq!((status, body), (200, json!("completed")));
+    assert_eq!(cancel_reply, (200, json!("completed")));
     let (_, devices) = server.get("/v1/devices", Some(&token)).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -200,8 +244,8 @@ async fn cancellation_discloses_committed_link_without_undoing_it(pool: PgPool) 
 }
 
 #[sqlx::test]
-async fn concurrent_cancel_and_complete_agree_on_the_outcome(pool: PgPool) {
-    let server = TestServer::start(pool).await;
+async fn cancel_fences_legacy_completion_already_waiting_on_the_row(pool: PgPool) {
+    let server = TestServer::start(pool.clone()).await;
     let (_, token) = server.register("u5550006015.10").await;
     let code = link_code(&server).await;
     let request = json!({ "code": code });
@@ -212,28 +256,79 @@ async fn concurrent_cancel_and_complete_agree_on_the_outcome(pool: PgPool) {
             .0,
         204
     );
-    let ((cancel_status, outcome), (complete_status, _)) = tokio::join!(
-        server.post("/v1/link/cancel", None, request),
-        server.post(
-            "/v1/link/complete",
-            None,
-            json!({ "code": code, "identity_key": key() })
-        ),
-    );
-    assert_eq!(cancel_status, 200);
-    let count = match outcome.as_str() {
-        Some("cancelled") => {
-            assert_eq!(complete_status, 404);
-            1
-        }
-        Some("completed") => {
-            assert_eq!(complete_status, 200);
-            2
-        }
-        _ => panic!("unexpected outcome: {outcome}"),
+    let hash = code_hash(&code);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM link_requests WHERE code_hash = $1 FOR UPDATE")
+        .bind(&hash)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+
+    let legacy_and_approval = async {
+        wait_for_blocked_query(&pool, "SELECT device_id FROM link_requests").await;
+        let legacy = async {
+            let mut tx = pool.begin().await.unwrap();
+            // The old binary has no additional predicate or knowledge of cancellation.
+            let row = sqlx::query(
+                "/* legacy completion */ SELECT l.account_id, l.device_id, a.username FROM link_requests l
+                 LEFT JOIN accounts a USING (account_id)
+                 WHERE l.code_hash = $1 AND l.expires_at > now() FOR UPDATE OF l",
+            )
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
+            assert!(row.is_none(), "the old relay must not see a live code");
+            tx.rollback().await.unwrap();
+        };
+        let release = async {
+            wait_for_blocked_query(&pool, "/* legacy completion */").await;
+            wait_for_blocked_query(&pool, "SELECT account_id FROM link_requests").await;
+            held.commit().await.unwrap();
+        };
+        let ((), approval, ()) = tokio::join!(
+            legacy,
+            server.post("/v1/link/approve", Some(&token), request.clone()),
+            release
+        );
+        approval
     };
-    let (_, devices) = server.get("/v1/devices", Some(&token)).await;
-    assert_eq!(devices["devices"].as_array().unwrap().len(), count);
+    let (cancel, (status, approval)) = tokio::join!(
+        server.post("/v1/link/cancel", None, request.clone()),
+        legacy_and_approval
+    );
+    assert_eq!(cancel, (200, json!("cancelled")));
+    assert_eq!(status, 409);
+    assert_eq!(approval["error"], "this code was cancelled");
+}
+
+#[sqlx::test]
+async fn approval_rechecks_expiry_after_waiting_for_the_link_lock(pool: PgPool) {
+    let server = TestServer::start(pool.clone()).await;
+    let (_, token) = server.register("u5550006016.10").await;
+    let code = link_code(&server).await;
+    let hash = code_hash(&code);
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM link_requests WHERE code_hash = $1 FOR UPDATE")
+        .bind(&hash)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let expire = async {
+        wait_for_blocked_query(&pool, "SELECT account_id FROM link_requests").await;
+        sqlx::query("UPDATE link_requests SET expires_at = '-infinity' WHERE code_hash = $1")
+            .bind(&hash)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        held.commit().await.unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        server.post("/v1/link/approve", Some(&token), json!({ "code": code })),
+        expire
+    );
+    assert_eq!(status, 404);
+    assert_eq!(body["error"], "unknown or expired link code");
 }
 
 #[sqlx::test]

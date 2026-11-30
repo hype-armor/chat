@@ -79,7 +79,7 @@ function Running() {
           </p>
         )}
         {view.phase === 'loading' && !failed && <p className="muted center">Loading…</p>}
-        {view.phase === 'signed-out' && <Onboarding core={core} notice={view.notice} />}
+        {view.phase === 'signed-out' && <Onboarding core={core} notice={view.notice} linkSetupError={view.linkSetupError} />}
         {canUseDiagnostics && (view.phase !== 'ready' || failed) && (
           <p className="center">
             <button type="button" className="link small" onClick={() => setShowDiagnostics(true)}>

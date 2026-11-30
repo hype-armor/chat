@@ -68,6 +68,41 @@ for (const { message, field, status } of [
   })
 }
 
+for (const outcome of ['completed', 'unknown'] as const) {
+  test(`leaves a device link with a lost reply and a ${outcome} relay outcome`, async ({ page }) => {
+    const received = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const context = page.context()
+    await context.route('**/v1/link/start', (route) =>
+      route.fulfill({ json: { code: 'AAAAAAAAAAAAAAAAAAAAAA' } }),
+    )
+    await context.route('**/v1/link/complete', async (route) => {
+      received.resolve()
+      await release.promise
+      await route.abort('failed')
+    })
+    await context.route('**/v1/link/cancel', (route) => route.fulfill({ json: outcome }))
+    try {
+      await page.goto('/')
+      const signup = page.getByRole('form', { name: 'Sign up' })
+      await page.getByRole('button', { name: /Link this one/ }).click()
+      await expect(page.getByTestId('link-code')).toBeVisible()
+      await received.promise
+      await page.getByRole('button', { name: 'Sign up with a new account instead' }).click()
+      await expect(page.getByText('Leaving will not cancel the link.', { exact: false })).toBeVisible()
+      await page.getByRole('button', { name: 'Leave linking and return to sign-up' }).click()
+      await expect(page.getByRole('button', { name: 'Waiting for this browser…' })).toBeDisabled()
+      await expect(signup).toHaveCount(0)
+      release.resolve()
+      await expect(signup).toBeVisible()
+      await expect(page.getByText('Leaving did not cancel the link.', { exact: false })).toBeVisible()
+      await expect(page.getByText('Device link cancelled.', { exact: true })).toHaveCount(0)
+    } finally {
+      release.resolve()
+    }
+  })
+}
+
 test('keeps unknown failures at form level and clears them when changing flows', async ({ page }) => {
   await page.context().route('**/v1/register', (route) =>
     route.fulfill({ status: 503, json: { error: 'service temporarily unavailable' } }),

@@ -27,6 +27,25 @@ fn link_hash(code: &str) -> Result<Vec<u8>, ApiError> {
     Ok(Sha256::digest(bytes).to_vec())
 }
 
+/// Old relays match only the original 32-byte hash. Moving the locked row
+/// outside that namespace fences even old completions already waiting on it.
+fn cancelled_hash(hash: &[u8]) -> Vec<u8> {
+    [&[0][..], hash].concat()
+}
+
+async fn was_cancelled(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hash: &[u8],
+) -> Result<bool, ApiError> {
+    // A fresh statement sees the marker if the live row moved while we waited.
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM link_requests WHERE code_hash = $1)")
+            .bind(cancelled_hash(hash))
+            .fetch_one(&mut **tx)
+            .await?,
+    )
+}
+
 #[derive(Serialize)]
 pub struct LinkCode {
     /// 16 random bytes, base64url: shown by the new device as a QR code.
@@ -66,33 +85,48 @@ pub async fn approve(
     AuthDevice(device): AuthDevice,
     ApiJson(req): ApiJson<Code>,
 ) -> Result<StatusCode, ApiError> {
-    let db = db(&state)?;
-    let row: Option<(Option<Uuid>,)> = sqlx::query_as(
-        "SELECT account_id FROM link_requests
-         WHERE code_hash = $1 AND expires_at > now() AND NOT cancelled",
-    )
-    .bind(link_hash(&req.code)?)
-    .fetch_optional(db)
-    .await?;
-    match row {
-        None => Err(ApiError::NotFound("unknown or expired link code")),
-        Some((Some(_),)) => Err(ApiError::Conflict("this code was already used")),
-        Some((None,)) => {
-            let updated = sqlx::query(
-                "UPDATE link_requests
-                 SET account_id = (SELECT account_id FROM devices WHERE device_id = $2)
-                 WHERE code_hash = $1 AND account_id IS NULL AND expires_at > now() AND NOT cancelled",
-            )
-            .bind(link_hash(&req.code)?)
-            .bind(device)
-            .execute(db)
+    let hash = link_hash(&req.code)?;
+    let mut tx = db(&state)?.begin().await?;
+    let row: Option<(Option<Uuid>,)> =
+        sqlx::query_as("SELECT account_id FROM link_requests WHERE code_hash = $1 FOR UPDATE")
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
             .await?;
-            if updated.rows_affected() == 0 {
-                return Err(ApiError::Conflict("this code was already used"));
-            }
-            Ok(StatusCode::NO_CONTENT)
-        }
+    let Some((account_id,)) = row else {
+        return Err(if was_cancelled(&mut tx, &hash).await? {
+            ApiError::Conflict("this code was cancelled")
+        } else {
+            ApiError::NotFound("unknown or expired link code")
+        });
+    };
+    // Check wall time after acquiring the lock, not at transaction start.
+    let active: bool = sqlx::query_scalar(
+        "SELECT expires_at > clock_timestamp() FROM link_requests WHERE code_hash = $1",
+    )
+    .bind(&hash)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !active {
+        return Err(ApiError::NotFound("unknown or expired link code"));
     }
+    if account_id.is_some() {
+        return Err(ApiError::Conflict("this code was already used"));
+    }
+    let updated = sqlx::query(
+        "UPDATE link_requests l SET account_id = d.account_id FROM devices d
+         WHERE l.code_hash = $1 AND d.device_id = $2 AND l.expires_at > clock_timestamp()",
+    )
+    .bind(&hash)
+    .bind(device)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::NotFound(
+            "link code expired or approving device was removed",
+        ));
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Serialize)]
@@ -107,12 +141,14 @@ pub async fn status(
     AuthDevice(device): AuthDevice,
     ApiJson(req): ApiJson<Code>,
 ) -> Result<Json<LinkStatus>, ApiError> {
+    let hash = link_hash(&req.code)?;
     let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT l.device_id, l.cancelled FROM link_requests l
+        "SELECT l.device_id, l.code_hash = $2 FROM link_requests l
          JOIN devices d ON d.account_id = l.account_id
-         WHERE l.code_hash = $1 AND d.device_id = $2",
+         WHERE l.code_hash IN ($1, $2) AND d.device_id = $3",
     )
-    .bind(link_hash(&req.code)?)
+    .bind(&hash)
+    .bind(cancelled_hash(&hash))
     .bind(device)
     .fetch_optional(db(&state)?)
     .await?;
@@ -142,7 +178,7 @@ pub async fn complete(
     let row: Option<(Option<Uuid>, Option<Uuid>, Option<String>)> = sqlx::query_as(
         "SELECT l.account_id, l.device_id, a.username FROM link_requests l
          LEFT JOIN accounts a USING (account_id)
-         WHERE l.code_hash = $1 AND l.expires_at > now() AND NOT l.cancelled FOR UPDATE OF l",
+         WHERE l.code_hash = $1 AND l.expires_at > now() FOR UPDATE OF l",
     )
     .bind(&hash)
     .fetch_optional(&mut *tx)
@@ -184,19 +220,19 @@ pub async fn cancel(
     let mut tx = db(&state)?.begin().await?;
     // Serialize on the same row as complete(). Do not filter out expired
     // rows: they can still tell us the outcome until cleanup removes them.
-    let row: Option<(Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT device_id, cancelled FROM link_requests WHERE code_hash = $1 FOR UPDATE",
-    )
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row: Option<(Option<Uuid>,)> =
+        sqlx::query_as("SELECT device_id FROM link_requests WHERE code_hash = $1 FOR UPDATE")
+            .bind(&hash)
+            .fetch_optional(&mut *tx)
+            .await?;
     let outcome = match row {
+        None if was_cancelled(&mut tx, &hash).await? => CancelOutcome::Cancelled,
         None => CancelOutcome::Unknown,
-        Some((Some(_), _)) => CancelOutcome::Completed,
-        Some((None, true)) => CancelOutcome::Cancelled,
-        Some((None, false)) => {
-            sqlx::query("UPDATE link_requests SET cancelled = true WHERE code_hash = $1")
+        Some((Some(_),)) => CancelOutcome::Completed,
+        Some((None,)) => {
+            sqlx::query("UPDATE link_requests SET code_hash = $2 WHERE code_hash = $1")
                 .bind(&hash)
+                .bind(cancelled_hash(&hash))
                 .execute(&mut *tx)
                 .await?;
             CancelOutcome::Cancelled

@@ -53,6 +53,7 @@ export type AppView =
       phase: 'signed-out'
       /** Why the last session ended, e.g. this device was removed. */
       notice?: string
+      linkSetupError?: 'retryable' | 'incomplete'
     }
   | {
       phase: 'ready'
@@ -325,6 +326,8 @@ export type CoreRequest =
   | { type: 'openAttachment'; conversationId: string; messageId: string }
   | { type: 'startLink' }
   | { type: 'cancelLink' }
+  | { type: 'leaveLink' }
+  | { type: 'retryLinkSetup' }
   | { type: 'approveLink'; text: string }
   | { type: 'storageUsage' }
   | { type: 'devices' }
@@ -385,6 +388,7 @@ export type CoreResponseBody =
   | { type: 'pushKey'; key: string }
   | { type: 'link'; offer: LinkOffer }
   | { type: 'linkCancelled'; outcome: LinkCancelOutcome }
+  | { type: 'linkLeft'; left: boolean }
   | { type: 'invite'; offer: InviteOffer }
   | { type: 'recoveryKey'; key: string }
   | { type: 'storageUsage'; usage: StorageUsage }

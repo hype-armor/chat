@@ -21,7 +21,12 @@ export function QrCode({ size, modules, label }: { size: number; modules: number
 }
 
 /** New device: shows a link code until a signed-in device approves it. */
-export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel: () => void }) {
+export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
+  core: CoreClient
+  onCancel: () => void
+  onExit: () => void
+  setupError?: 'retryable' | 'incomplete'
+}) {
   const [offer, setOffer] = useState<LinkOffer>()
   const [expired, setExpired] = useState(false)
   const [error, setError] = useState<string>()
@@ -29,8 +34,11 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
   const [outcome, setOutcome] = useState<LinkCancelOutcome>()
   const [checking, setChecking] = useState(false)
   const [retryCode, setRetryCode] = useState(false)
+  const [action, setAction] = useState<'leave' | 'retry'>()
+  const [recovering] = useState(!!setupError)
 
   useEffect(() => {
+    if (recovering) return
     let live = true
     let timer: ReturnType<typeof setTimeout> | undefined
     // StrictMode replays this effect. Do not start a link for its discarded pass.
@@ -49,7 +57,7 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
       live = false
       clearTimeout(timer)
     }
-  }, [core, attempt])
+  }, [core, attempt, recovering])
 
   const cancel = async (retry: boolean) => {
     setChecking(true)
@@ -70,14 +78,42 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
     }
   }
 
+  const leave = async () => {
+    setAction('leave')
+    setError(undefined)
+    try {
+      if (await core.leaveLink()) onExit()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setAction(undefined)
+    }
+  }
+
+  const retrySetup = async () => {
+    setAction('retry')
+    setError(undefined)
+    try {
+      await core.retryLinkSetup()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setAction(undefined)
+    }
+  }
+
+  const showOffer = !outcome && !setupError
+  const canLeave = !!setupError || (!!outcome && !checking)
   return (
     <section className="link-device" aria-label="Link this device">
       <h2>Link this device</h2>
-      <p>
-        On a device where you're already signed in, open <strong>Linked devices</strong>, choose{' '}
-        <strong>Link a new device</strong> and scan this code.
-      </p>
-      {offer && !expired && !outcome && (
+      {showOffer && (
+        <p>
+          On a device where you're already signed in, open <strong>Linked devices</strong>, choose{' '}
+          <strong>Link a new device</strong> and scan this code.
+        </p>
+      )}
+      {offer && !expired && showOffer && (
         <>
           <QrCode size={offer.qrSize} modules={offer.qrModules} label="Link code" />
           <p className="muted small">
@@ -92,7 +128,7 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
           </p>
         </>
       )}
-      {expired && !outcome && (
+      {expired && showOffer && (
         <p>
           This code expired.{' '}
           <button type="button" className="link" onClick={() => void cancel(true)}>
@@ -100,27 +136,45 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
           </button>
         </p>
       )}
-      {error && !outcome && (
+      {error && (
         <p role="alert" className="error">
           {error}
         </p>
       )}
-      {outcome === 'checking' && (
+      {!setupError && outcome === 'checking' && (
         <>
           <p role="status">
             {checking ? 'Checking whether the device link completed…' :
               'Still checking. A device may have been added. Check Linked devices on the approving device or try again.'}
           </p>
-          {!checking && <button type="button" onClick={() => void cancel(retryCode)}>Check again</button>}
+          {!checking && <button type="button" disabled={!!action} onClick={() => void cancel(retryCode)}>Check again</button>}
         </>
       )}
-      {outcome === 'completed' && (
+      {!setupError && outcome === 'completed' && (
         <p role="status">
           The device link completed before it could be cancelled. If sign-in does not finish here, check Linked devices on
           the approving device.
         </p>
       )}
-      {!outcome && (
+      {setupError && (
+        <>
+          <p role="alert">The server linked a device, but this browser could not save the sign-in.</p>
+          {setupError === 'retryable' && (
+            <button type="button" disabled={!!action} onClick={() => void retrySetup()}>
+              {action === 'retry' ? 'Retrying sign-in…' : 'Retry sign-in'}
+            </button>
+          )}
+        </>
+      )}
+      {canLeave && (
+        <>
+          <p>Leaving will not cancel the link. Check Linked devices on the approving device before trying again.</p>
+          <button type="button" className="link" disabled={!!action} onClick={() => void leave()}>
+            {action === 'leave' ? 'Waiting for this browser…' : 'Leave linking and return to sign-up'}
+          </button>
+        </>
+      )}
+      {showOffer && (
         <button type="button" className="link" onClick={() => void cancel(false)}>
           Sign up with a new account instead
         </button>

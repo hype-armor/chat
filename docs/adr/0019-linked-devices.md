@@ -46,12 +46,18 @@ Option 2.
    server creates the device under that account and returns its token, as
    phone verification does. A code can be used once.
 5. Cancelling and completing the same code take the same database row lock.
-   If cancellation wins, the code cannot complete, even after approval.
+   If cancellation wins, it changes the row key from the 32-byte code hash
+   to that hash with a one-byte prefix. Even an older relay that already
+   started waiting for the row cannot complete it. The marker keeps the
+   original expiry and does not require a schema change.
    If completion wins, the new device finishes signing in if it received
-   its token. Cancellation never removes a registered device. If the
-   browser did not receive the token, it directs the user to Linked devices
-   on the approving device. Missing outcome records and lost replies are
-   not proof of cancellation when a completion request may have committed.
+   its token. Cancellation never removes a registered device. Without a
+   confirmed outcome or the local token, the user can explicitly leave once
+   the local completion request settles. Leaving does not cancel the link.
+   The app directs the user to Linked devices on the approving device.
+   The browser saves the linked identity and credentials in one transaction
+   before uploading key packages. It can retry a failed local save without
+   registering another device.
 
 **Membership.** Every device keeps its account's devices (`GET
 /v1/devices`) in each of the account's conversations:
