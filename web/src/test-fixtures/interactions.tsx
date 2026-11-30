@@ -3,7 +3,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Chat } from '../ui/Chat'
 import { canEncryptCalls, type CoreClient } from '../core/client'
-import type { AppView, ChatMessage, Draft, LocationInfo, StorageUsage } from '../core/protocol'
+import type { AppView, ChatMessage, Draft, GroupCallStatus, LocationInfo, StorageUsage } from '../core/protocol'
 import { TypingLeases, TYPING_TTL_MS } from '../core/typing'
 import '../styles.css'
 
@@ -53,6 +53,7 @@ let rejectMapInfo: ((error: Error) => void) | undefined
 let storageRequests = 0
 let pendingStorage: { resolve: (usage: StorageUsage) => void; reject: (error: Error) => void } | undefined
 const callActions: string[] = []
+const statusPolls: { resolve: (call: GroupCallStatus | undefined) => void; reject: (error: Error) => void }[] = []
 const liveActivity = { updates: 0, pauses: 0, stops: [] as string[] }
 const liveStarts: { conversationId: string; durationMs: number | null; location: LocationInfo }[] = []
 const locationSends: { conversationId: string; location: LocationInfo }[] = []
@@ -223,7 +224,9 @@ const core = {
     channel.title = name
     renderFixture()
   },
-  groupCallStatus: async () => undefined,
+  groupCallStatus: async () => params.get('statusPoll') === '1'
+    ? new Promise<GroupCallStatus | undefined>((resolve, reject) => { statusPolls.push({ resolve, reject }) })
+    : undefined,
   // Keep fixture calls at setup. These tests make no media or transport claim.
   iceServers: () => { callActions.push('answer'); return new Promise(() => {}) },
   callSignal: (_id: string, signal: { kind: string }) => {
@@ -286,6 +289,9 @@ const view: Extract<AppView, { phase: 'ready' }> = {
   alerts: [], readReceipts: true, typingIndicators: true, relayCalls: true, callStats: false,
   media: { photos: 'never', audio: 'never', video: 'never', files: 'never', quality: 'standard' }, liveSharing: [],
 }
+if (params.get('statusSecond') === '1') {
+  view.conversations.push({ id: 'second-status', title: 'Second status test', isGroup: true, amAdmin: true, status: 'active', memberCount: 2, request: false, unread: 0, lastAt: Date.now() })
+}
 Object.assign(window, {
   interactionFixture: {
     channelRequests,
@@ -302,6 +308,10 @@ Object.assign(window, {
     locationSends,
     liveActivity,
     callActions,
+    statusPollCount: () => statusPolls.length,
+    triggerStatusPoll: refresh,
+    resolveStatusPoll(index: number, call?: GroupCallStatus) { statusPolls[index].resolve(call) },
+    rejectStatusPoll(index: number) { statusPolls[index].reject(new Error('Fixture status request failed')) },
     subscriberCount: () => subscribers.size,
     storageRequests() { return storageRequests },
     storagePending() { return !!pendingStorage },
