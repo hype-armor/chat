@@ -246,8 +246,21 @@ describe('startChat account lifecycle', () => {
     })
     const pending = engine.startChat('peer.01')
     await started.promise
-    engine['state'].conversations[conversationId] = { id: conversationId, peers: [peerHex], lastAt: 0 }
+    const persist = deferred<void>()
+    const delivery = engine['exclusive'](async () => {
+      await persist.promise
+      engine['state'].conversations[conversationId] = { id: conversationId, peers: [peerHex], lastAt: 0 }
+    })
+    const queued = deferred<void>()
+    const exclusive = engine['exclusive'].bind(engine)
+    engine['exclusive'] = (fn) => {
+      queued.resolve()
+      return exclusive(fn)
+    }
     claim.resolve()
+    await queued.promise
+    persist.resolve()
+    await delivery
 
     await expect(pending).resolves.toBe(conversationId)
     expect(core.startConversation).not.toHaveBeenCalled()
@@ -279,5 +292,22 @@ describe('startChat account lifecycle', () => {
     await expect(pending).rejects.toThrow('Delivery failed')
     expect(claim).not.toHaveBeenCalled()
     expect(core.isActive).not.toHaveBeenCalled()
+  })
+
+  it('fences the engine instead of reusing an outgoing chat after its durable write fails', async () => {
+    const { engine, core, store, flush } = setup()
+    vi.spyOn(api, 'lookup').mockResolvedValue(lookupResult)
+    const claim = vi.spyOn(api, 'claim').mockResolvedValue(peerClaim)
+    store.putBatch.mockRejectedValueOnce(new Error('snapshot failed'))
+    const close = vi.fn()
+    engine['ws'] = { close } as unknown as WebSocket
+
+    await expect(engine.startChat('peer.01')).rejects.toThrow('snapshot failed')
+    await expect(engine.startChat('peer.01')).rejects.toThrow('Delivery failed')
+
+    expect(close).toHaveBeenCalledOnce()
+    expect(claim).toHaveBeenCalledOnce()
+    expect(core.startConversation).toHaveBeenCalledOnce()
+    expect(flush).not.toHaveBeenCalled()
   })
 })

@@ -2199,17 +2199,28 @@ export class Engine {
       const id = toHex(started.conversationId)
       this.state.usernames[peer] = username
       this.state.conversations[id] = { id, peers: [peer], lastAt: Date.now() }
-      await this.observeKeysIn(id)
-      check()
-      const welcomeId = randomId()
-      this.state.outbox.push({
-        messageId: toHex(welcomeId),
-        conversationId: id,
-        envelope: toBase64(started.welcome),
-        recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
-      })
-      this.queueProfile(id)
-      await this.persist()
+      try {
+        await this.observeKeysIn(id)
+        check()
+        const welcomeId = randomId()
+        this.state.outbox.push({
+          messageId: toHex(welcomeId),
+          conversationId: id,
+          envelope: toBase64(started.welcome),
+          recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
+        })
+        this.queueProfile(id)
+        await this.persist()
+      } catch (error) {
+        // The MLS group exists in memory. Do not reuse it or transport its
+        // Welcome unless the snapshot and outbox were durably saved together.
+        // Sign-out instead clears this state under the same mutation lock.
+        if (!this.endingSession) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the original failure. */ }
+        }
+        throw error
+      }
       return { id, created: true }
     })
     check()
