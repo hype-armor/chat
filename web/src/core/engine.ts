@@ -2702,13 +2702,23 @@ export class Engine {
 
   /** Removes all of an account's devices (admins only). Needs a connection. */
   async removeMember(conversationId: string, account: string) {
-    const { core } = this.ready()
+    const { account: sessionAccount, core } = this.ready()
+    const epoch = this.draftEpoch
     const conv = this.requireAdmin(conversationId)
     if (conv.channelParentId) throw new Error('Channel removal is not available yet')
     if (!conv.peers.includes(account)) throw new Error('Not a member of this group')
     this.requireCommitPossible()
     await this.exclusive(async () => {
       await this.flushOutbox(true)
+      // Recheck the session, authorization, and pending slot after the flush.
+      // A queued operation or delivery can change them before this lock runs.
+      if (this.endingSession || this.account !== sessionAccount || this.core !== core || this.draftEpoch !== epoch) {
+        throw new Error('The account session ended; try again')
+      }
+      const current = this.requireAdmin(conversationId)
+      if (current.channelParentId) throw new Error('Channel removal is not available yet')
+      if (!current.peers.includes(account)) throw new Error('Not a member of this group')
+      this.requireCommitPossible()
       // The removed member gets the commit too, so they learn they're out.
       const everyone = this.recipients(conversationId)
       const staged = core.removeMembers(fromHex(conversationId), [fromHex(account)], randomId())
