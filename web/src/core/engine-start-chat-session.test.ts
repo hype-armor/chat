@@ -181,6 +181,7 @@ describe('startChat account lifecycle', () => {
     expect(engine['state'].conversations[conversationId]?.peers).toEqual([peerHex])
     expect(engine['state'].outbox).toEqual([expect.objectContaining({ conversationId, recipients: [peerHex] })])
     expect(store.putBatch).toHaveBeenCalledTimes(1)
+    expect(engine.view()).toMatchObject({ conversations: [expect.objectContaining({ id: conversationId })] })
     expect(store.putBatch.mock.invocationCallOrder[0]).toBeLessThan(flush.mock.invocationCallOrder[0])
   })
 
@@ -298,16 +299,33 @@ describe('startChat account lifecycle', () => {
     const { engine, core, store, flush } = setup()
     vi.spyOn(api, 'lookup').mockResolvedValue(lookupResult)
     const claim = vi.spyOn(api, 'claim').mockResolvedValue(peerClaim)
-    store.putBatch.mockRejectedValueOnce(new Error('snapshot failed'))
+    const writing = deferred<void>()
+    const persist = deferred<void>()
+    store.putBatch.mockImplementationOnce(async () => {
+      writing.resolve()
+      await persist.promise
+      throw new Error('snapshot failed')
+    })
     const close = vi.fn()
     engine['ws'] = { close } as unknown as WebSocket
+    engine['connection'] = 'online'
+    const transport = engine as unknown as { request: () => Promise<undefined> }
+    const request = vi.spyOn(transport, 'request').mockResolvedValue(undefined)
+    flush.mockRestore()
 
-    await expect(engine.startChat('peer.01')).rejects.toThrow('snapshot failed')
+    const pending = engine.startChat('peer.01')
+    await writing.promise
+    await engine['flushOutbox']()
+    expect(request).not.toHaveBeenCalled()
+    expect(engine.view()).toMatchObject({ conversations: [] })
+    persist.resolve()
+
+    await expect(pending).rejects.toThrow('snapshot failed')
     await expect(engine.startChat('peer.01')).rejects.toThrow('Delivery failed')
-
+    expect(engine.view()).toMatchObject({ conversations: [] })
     expect(close).toHaveBeenCalledOnce()
     expect(claim).toHaveBeenCalledOnce()
     expect(core.startConversation).toHaveBeenCalledOnce()
-    expect(flush).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
   })
 })

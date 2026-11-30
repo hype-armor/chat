@@ -526,6 +526,7 @@ export class Engine {
   private draftEpoch = 0
   private endingSession = false
   private startingDirectChats = new Map<string, { account: Account; core: CoreClient; epoch: number; promise: Promise<string> }>()
+  private acceptingDirectChats = new Set<string>()
   private usernameRefresh: Promise<void> = Promise.resolve()
   private usernameBackgroundSync?: Promise<void>
   private deletionInProgress = false
@@ -599,7 +600,7 @@ export class Engine {
     if (!this.store) return { phase: 'loading' }
     if (!this.account) return { phase: 'signed-out', notice: this.notice }
     const conversations = Object.values(this.state.conversations)
-      .filter((c) => !c.self && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
+      .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
       .sort((a, b) => b.lastAt - a.lastAt)
       .map((c) => ({
@@ -1386,6 +1387,7 @@ export class Engine {
       this.account = undefined
       this.core = undefined
       this.state = emptyState()
+      this.acceptingDirectChats.clear()
       this.draftChanges.clear()
       this.notice = notice
       await this.store.clear()
@@ -2197,6 +2199,7 @@ export class Engine {
       this.checkIdentities(identities.slice(0, devices.length), keyPackages.slice(0, devices.length))
       const started = core.startConversation(identities, keyPackages, randomId())
       const id = toHex(started.conversationId)
+      this.acceptingDirectChats.add(id)
       this.state.usernames[peer] = username
       this.state.conversations[id] = { id, peers: [peer], lastAt: Date.now() }
       try {
@@ -2221,6 +2224,7 @@ export class Engine {
         }
         throw error
       }
+      this.acceptingDirectChats.delete(id)
       return { id, created: true }
     })
     check()
@@ -5847,6 +5851,7 @@ export class Engine {
         const initialWelcomes = new Set(this.state.outbox.filter((item) => item.restrictedChannelSetup === 'welcome').map((item) => item.conversationId))
         const item = this.state.outbox.find((item) => {
           const { conversationId, groupTopic } = item
+          if (this.acceptingDirectChats.has(conversationId)) return false
           const conv = this.conv(conversationId)
           // A topic on a channel is invalid, not paused. Select it for cancellation.
           return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !awaitingChannelBinding(conv) &&
