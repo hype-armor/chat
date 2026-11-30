@@ -173,6 +173,7 @@ const LINK_POLL_MS = 2_000
 const LINK_TTL_MS = 10 * 60_000
 /** How long the approving device waits for the new one to register. */
 const LINK_APPROVAL_WAIT_MS = 2 * 60_000
+const LINK_KEY_SETUP_ALERT = 'link-key-packages'
 
 /** Ordered MLS membership bound to the conversation object before a directory query. */
 type SyncRoster = { conversation: Conversation; members: string[] }
@@ -569,7 +570,7 @@ export class Engine {
     this.starting = true
     // Back on the network: reconnect now rather than after the back-off.
     self.addEventListener('online', () => {
-      if (this.starting || this.ws || !this.account) return
+      if (this.starting || this.ws || !this.account || this.linkActivationPending()) return
       clearTimeout(this.reconnectTimer)
       this.reconnectMs = 1000
       this.syncUsername()
@@ -608,7 +609,7 @@ export class Engine {
   view(): AppView {
     if (!this.store) return { phase: 'loading' }
     const attempt = this.linkAttempt
-    if (!this.account || (attempt?.committed && !attempt.signedIn)) {
+    if (!this.account || this.linkActivationPending()) {
       return { phase: 'signed-out', notice: this.notice, ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}) }
     }
     const conversations = Object.values(this.state.conversations)
@@ -1065,6 +1066,11 @@ export class Engine {
 
   // ---- linked devices (ADR-0019) ---------------------------------------------
 
+  /** Account and core exist in memory before linked sign-in is safe to activate. */
+  private linkActivationPending(): boolean {
+    return this.linkAttempt?.committed === true && !this.linkAttempt.signedIn
+  }
+
   private assertCanOnboard() {
     if (this.account) throw new Error('Already signed in')
     if (this.linkAttempt) throw new Error('Check or cancel the current device link first')
@@ -1214,7 +1220,7 @@ export class Engine {
       try {
         await api.uploadKeyPackages(this.account!.token, attempt.packages, 10_000)
       } catch {
-        this.state.alerts.push({ id: 'link-key-packages', text: 'This device is linked. Key setup was interrupted and will retry when connected.' })
+        this.state.alerts.push({ id: LINK_KEY_SETUP_ALERT, text: 'This device is linked. Key setup was interrupted and will retry when connected.' })
       }
     }
     attempt.packages = undefined
@@ -1283,7 +1289,7 @@ export class Engine {
 
   /** Retry uncertain changes and refresh other devices' changes in the background. */
   private syncUsername(): void {
-    if (!this.account || this.usernameBackgroundSync) return
+    if (!this.account || this.usernameBackgroundSync || this.linkActivationPending()) return
     const account = this.account
     const epoch = this.draftEpoch
     const pending = account.pendingUsername
@@ -1897,7 +1903,7 @@ export class Engine {
    * lead to a chat, and expire after 30 days.
    */
   private async replenishKeyPackages(known?: number, currentSocket: () => boolean = () => true) {
-    if (this.replenishing || !this.account || this.endingSession || !currentSocket()) return
+    if (this.replenishing || !this.account || this.endingSession || this.linkActivationPending() || !currentSocket()) return
     const session = this.draftSession()
     const current = () => currentSocket() && !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
@@ -1905,16 +1911,31 @@ export class Engine {
     try {
       const token = this.account.token
       const available = known ?? (await api.keyCount(token)).available
+      if (!current() || !Number.isSafeInteger(available) || available < 0) return
       const count = keyPackagesToUpload(available)
-      if (count === 0 || !current()) return
-      const packages = await this.exclusive(async () => {
-        if (!current()) return []
-        const fresh = this.core!.keyPackages(count) as Uint8Array[]
-        // Their private keys must be stored before anyone can use them.
-        await this.persist()
-        return fresh
+      if (count > 0) {
+        const packages = await this.exclusive(async () => {
+          if (!current()) return []
+          const fresh = this.core!.keyPackages(count) as Uint8Array[]
+          // Their private keys must be stored before anyone can use them.
+          await this.persist()
+          return fresh
+        })
+        if (!current() || packages.length === 0) return
+        await api.uploadKeyPackages(token, packages.map(toBase64))
+      }
+      if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+      await this.exclusive(async () => {
+        if (!current()) return
+        const alerts = this.state.alerts.filter(({ id }) => id !== LINK_KEY_SETUP_ALERT)
+        if (alerts.length === this.state.alerts.length) return
+        this.state.alerts = alerts
+        try {
+          await this.persist()
+        } finally {
+          if (current()) this.emitView()
+        }
       })
-      if (current() && packages.length > 0) await api.uploadKeyPackages(token, packages.map(toBase64))
     } catch (e) {
       console.warn('key package top-up failed', e)
     } finally {
@@ -5201,7 +5222,7 @@ export class Engine {
   // ---- WebSocket -------------------------------------------------------------
 
   private connect() {
-    if (!this.account || this.ws || this.endingSession || this.deliveryFenced) return
+    if (!this.account || this.ws || this.endingSession || this.deliveryFenced || this.linkActivationPending()) return
     const session = this.draftSession()
     const url = new URL('/v1/ws', self.location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'

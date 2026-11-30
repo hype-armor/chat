@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, api, type Registered } from './api'
 import { Engine } from './engine'
+import { KEY_PACKAGE_LOW } from './keys'
+import { SecureStore } from './storage'
 
 vi.mock('./pkg/chat_core.js', () => ({
+  default: async () => {},
   PendingClient: class {
     publicKey() { return new Uint8Array([1]) }
     intoClient() {
@@ -25,20 +28,32 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
-function worker(mockRegister = true) {
+function worker(mockRegister = true, mockConnection = true) {
   const emit = vi.fn()
   const engine = new Engine(emit)
   const register = vi.fn(async () => {})
   if (mockRegister) engine['register'] = register
   const connect = vi.fn()
-  engine['connect'] = connect
+  if (mockConnection) engine['connect'] = connect
   const putBatch = vi.fn<Engine['store']['putBatch']>().mockResolvedValue(undefined)
-  engine['store'] = { putBatch } as unknown as Engine['store']
+  engine['store'] = {
+    putBatch, putJson: vi.fn(async () => {}), getJson: async () => undefined, getBytes: async () => undefined,
+  } as unknown as Engine['store']
   const complete = deferred<Registered>()
   const cancel = deferred<'completed' | 'cancelled' | 'unknown'>()
   const poll = vi.spyOn(api, 'linkComplete').mockReturnValue(complete.promise)
   const cancelRequest = vi.spyOn(api, 'linkCancel').mockReturnValue(cancel.promise)
   return { engine, emit, register, complete, cancel, poll, cancelRequest, connect, putBatch }
+}
+
+async function linkedWithKeyWarning() {
+  const setup = worker(false)
+  const upload = vi.spyOn(api, 'uploadKeyPackages').mockRejectedValueOnce(new Error('upload failed')).mockResolvedValue(undefined)
+  await setup.engine.startLink()
+  await vi.advanceTimersByTimeAsync(2_000)
+  setup.complete.resolve(registration)
+  await vi.advanceTimersByTimeAsync(0)
+  return { ...setup, upload }
 }
 
 beforeEach(() => {
@@ -47,7 +62,9 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.clearAllTimers()
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -205,13 +222,54 @@ describe('device link cancellation', () => {
     expect(engine.view().phase).toBe('ready')
   })
 
-  it('keeps a durable linked session and publishes a warning if key upload fails', async () => {
-    const { engine, complete, connect, emit, putBatch } = worker(false)
-    vi.spyOn(api, 'uploadKeyPackages').mockRejectedValueOnce(new Error('upload failed'))
+  it('does not activate an unsaved link on network changes or block a later sign-up', async () => {
+    const { engine, complete, putBatch } = worker(false, false)
+    vi.spyOn(SecureStore, 'open').mockResolvedValue(engine['store'])
+    const refresh = vi.spyOn(api, 'currentAccount').mockResolvedValue({ account_id: registration.account_id, username: 'renamed.01' })
+    const upload = vi.spyOn(api, 'uploadKeyPackages').mockResolvedValue(undefined)
+    const browser = Object.assign(new EventTarget(), { location: { href: 'https://link-fixture.invalid/' } })
+    const sockets: object[] = []
+    vi.stubGlobal('self', browser)
+    vi.stubGlobal('WebSocket', class { constructor() { sockets.push(this) } })
+    const saved = deferred<void>()
+    putBatch.mockReturnValueOnce(saved.promise)
+    await engine.start()
     await engine.startLink()
     await vi.advanceTimersByTimeAsync(2_000)
     complete.resolve(registration)
     await vi.advanceTimersByTimeAsync(0)
+    expect(putBatch).toHaveBeenCalledOnce()
+    expect(engine['account']?.deviceId).toBe(registration.device_id)
+
+    async function expectInactiveAfterOnline() {
+      browser.dispatchEvent(new Event('online'))
+      // Direct callers must also respect the activation fence.
+      engine['connect']()
+      engine['syncUsername']()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(sockets).toHaveLength(0)
+      expect(engine['ws']).toBeUndefined()
+      expect(refresh).not.toHaveBeenCalled()
+      expect(upload).not.toHaveBeenCalled()
+    }
+    await expectInactiveAfterOnline()
+    saved.reject(new Error('storage unavailable'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(engine.view()).toMatchObject({ phase: 'signed-out', linkSetupError: 'retryable' })
+    await expectInactiveAfterOnline()
+
+    await expect(engine.leaveLink()).resolves.toBe(true)
+    const later = { ...registration, account_id: '30000000-0000-0000-0000-000000000003', token: 'later', username: 'later.01' }
+    vi.spyOn(api, 'register').mockResolvedValue(later)
+    await engine.signUp(later.username, 'Later')
+    expect(sockets).toHaveLength(1)
+    expect(engine['ws']).toBe(sockets[0])
+    expect(upload).toHaveBeenCalledExactlyOnceWith(later.token, ['Ag=='])
+    expect(engine.view()).toMatchObject({ phase: 'ready', me: { username: later.username }, connection: 'connecting' })
+  })
+
+  it('keeps a durable linked session and publishes a warning if key upload fails', async () => {
+    const { engine, connect, emit, putBatch } = await linkedWithKeyWarning()
     expect(putBatch).toHaveBeenCalledOnce()
     expect(connect).toHaveBeenCalledOnce()
     expect(emit).toHaveBeenCalledWith({ type: 'view', view: expect.objectContaining({
@@ -219,5 +277,44 @@ describe('device link cancellation', () => {
     }) })
     await expect(engine.cancelLink()).resolves.toBe('completed')
     await expect(engine.leaveLink()).resolves.toBe(false)
+  })
+
+  it.each(['confirmed count', 'successful upload'] as const)('clears and saves the key warning after a %s', async (confirmation) => {
+    const { engine, emit, upload, putBatch } = await linkedWithKeyWarning()
+    engine['state'].alerts.push({ id: 'unrelated', text: 'Unrelated alert' })
+    const count = vi.spyOn(api, 'keyCount').mockResolvedValue({ available: KEY_PACKAGE_LOW })
+    upload.mockClear()
+    emit.mockClear()
+    await engine['replenishKeyPackages'](confirmation === 'confirmed count' ? undefined : 0)
+    if (confirmation === 'confirmed count') {
+      expect(count).toHaveBeenCalledWith(registration.token)
+      expect(upload).not.toHaveBeenCalled()
+    } else {
+      expect(upload).toHaveBeenCalledExactlyOnceWith(registration.token, ['Ag=='])
+    }
+    const alerts = [{ id: 'unrelated', text: 'Unrelated alert' }]
+    expect(engine['state'].alerts).toEqual(alerts)
+    const stored = putBatch.mock.lastCall?.[0].find(([name]) => name === 'app')?.[1]
+    expect(JSON.parse(new TextDecoder().decode(stored)).alerts).toEqual(alerts)
+    expect(emit).toHaveBeenCalledWith({ type: 'view', view: expect.objectContaining({ phase: 'ready', alerts }) })
+  })
+
+  it('keeps the key warning after a failed retry or a reply from a stale socket', async () => {
+    const { engine, upload } = await linkedWithKeyWarning()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    upload.mockRejectedValueOnce(new Error('retry failed'))
+    await engine['replenishKeyPackages'](0)
+    expect(engine['state'].alerts).toContainEqual(expect.objectContaining({ id: 'link-key-packages' }))
+
+    const reply = deferred<void>()
+    const started = deferred<void>()
+    upload.mockImplementationOnce(() => { started.resolve(); return reply.promise })
+    let current = true
+    const replenishing = engine['replenishKeyPackages'](0, () => current)
+    await started.promise
+    current = false
+    reply.resolve()
+    await replenishing
+    expect(engine['state'].alerts).toContainEqual(expect.objectContaining({ id: 'link-key-packages' }))
   })
 })
