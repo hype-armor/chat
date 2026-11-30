@@ -1204,7 +1204,7 @@ export class Engine {
   /** Store credentials, core and app state together before offering any public keys. */
   private async persistLinkedIdentity(attempt: LinkAttempt) {
     attempt.packages ??= (this.core!.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]).map(toBase64)
-    await this.persist(true)
+    await this.persist({ withAccount: true })
   }
 
   private async finishLinkSetup(attempt: LinkAttempt, setup: () => Promise<void>) {
@@ -1905,8 +1905,9 @@ export class Engine {
   private async replenishKeyPackages(known?: number, currentSocket: () => boolean = () => true) {
     if (this.replenishing || !this.account || this.endingSession || this.linkActivationPending() || !currentSocket()) return
     const session = this.draftSession()
-    const current = () => currentSocket() && !this.endingSession &&
+    const sameSession = () => !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
+    const current = () => currentSocket() && sameSession()
     this.replenishing = true
     try {
       const token = this.account.token
@@ -1926,15 +1927,12 @@ export class Engine {
       }
       if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
       await this.exclusive(async () => {
-        if (!current()) return
-        const alerts = this.state.alerts.filter(({ id }) => id !== LINK_KEY_SETUP_ALERT)
-        if (alerts.length === this.state.alerts.length) return
-        this.state.alerts = alerts
-        try {
-          await this.persist()
-        } finally {
-          if (current()) this.emitView()
-        }
+        if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+        // Keep the warning visible and eligible for the next retry until the save commits.
+        await this.persist({ omitAlert: LINK_KEY_SETUP_ALERT })
+        if (!sameSession()) return
+        this.state.alerts = this.state.alerts.filter(({ id }) => id !== LINK_KEY_SETUP_ALERT)
+        this.emitView()
       })
     } catch (e) {
       console.warn('key package top-up failed', e)
@@ -6614,7 +6612,7 @@ export class Engine {
     if (changed) await this.store.putJson(`messages:${conversationId}`, list).catch(() => undefined)
   }
 
-  private async persist(withAccount = false) {
+  private async persist({ withAccount = false, omitAlert }: { withAccount?: boolean; omitAlert?: string } = {}) {
     if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
     this.backupDirty = true
     this.state.seen = this.recent.toJSON()
@@ -6624,7 +6622,10 @@ export class Engine {
     this.state.localityTimeFloor = Math.floor(this.localityClock.now())
     // Capture both values before encryption yields.
     const core = this.core!.snapshot()
-    const app = new TextEncoder().encode(JSON.stringify(this.state))
+    const appState = omitAlert === undefined ? this.state : {
+      ...this.state, alerts: this.state.alerts.filter(({ id }) => id !== omitAlert),
+    }
+    const app = new TextEncoder().encode(JSON.stringify(appState))
     const entries: [string, Uint8Array][] = [['core', core], ['app', app]]
     if (withAccount) entries.push(['account', new TextEncoder().encode(JSON.stringify(this.account!))])
     await this.store.putBatch(entries)

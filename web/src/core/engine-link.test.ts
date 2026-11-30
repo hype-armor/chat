@@ -299,6 +299,39 @@ describe('device link cancellation', () => {
     expect(emit).toHaveBeenCalledWith({ type: 'view', view: expect.objectContaining({ phase: 'ready', alerts }) })
   })
 
+  it('retries a failed save of the key warning removal without hiding it early', async () => {
+    const { engine, emit, upload, putBatch } = await linkedWithKeyWarning()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const warning = expect.objectContaining({ id: 'link-key-packages' })
+    let durableAlerts: unknown[] = []
+    putBatch.mockImplementation(async (entries) => {
+      const app = entries.find(([name]) => name === 'app')?.[1]
+      durableAlerts = JSON.parse(new TextDecoder().decode(app)).alerts
+    })
+    // Simulate a reloadable snapshot that already contains the warning.
+    await engine['persist']()
+    expect(durableAlerts).toContainEqual(warning)
+    const entered = deferred<void>()
+    const write = deferred<void>()
+    putBatch.mockImplementationOnce(() => { entered.resolve(); return write.promise })
+    emit.mockClear()
+    upload.mockClear()
+
+    const clearing = engine['replenishKeyPackages'](KEY_PACKAGE_LOW)
+    await entered.promise
+    expect(engine.view()).toMatchObject({ phase: 'ready', alerts: [warning] })
+    write.reject(new Error('storage unavailable'))
+    await clearing
+    expect(durableAlerts).toContainEqual(warning)
+    expect(engine.view()).toMatchObject({ phase: 'ready', alerts: [warning] })
+    expect(emit).not.toHaveBeenCalled()
+
+    await engine['replenishKeyPackages'](KEY_PACKAGE_LOW)
+    expect(upload).not.toHaveBeenCalled()
+    expect(durableAlerts).toEqual([])
+    expect(emit).toHaveBeenCalledWith({ type: 'view', view: expect.objectContaining({ phase: 'ready', alerts: [] }) })
+  })
+
   it('keeps the key warning after a failed retry or a reply from a stale socket', async () => {
     const { engine, upload } = await linkedWithKeyWarning()
     vi.spyOn(console, 'warn').mockImplementation(() => {})
