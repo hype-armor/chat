@@ -101,6 +101,25 @@ export function messageLayout(messages: readonly ChatMessage[], now: number) {
   }))
 }
 
+function AuthenticationRejected({ core, retrying }: { core: CoreClient; retrying: boolean }) {
+  const [error, setError] = useState<string>()
+  return <div className="notice warning">
+    <span>The server did not accept this device. Your local chats and keys remain here. Try again or check another device. Do not clear browser data.</span>{' '}
+    <button type="button" className="link small" aria-disabled={retrying} aria-busy={retrying} onClick={() => {
+      if (!retrying) {
+        setError(undefined)
+        void core.retryAuthentication().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
+      }
+    }}>Retry sign-in</button>
+    {error && <p role="alert">{error}</p>}
+    <details>
+      <summary>Other recovery options</summary>
+      <p>Use another browser profile to link with a signed-in device. Linking does not copy old history.</p>
+      <p>If you have a backup and recovery key, restore in another profile. Restore removes your other devices and uses the last backup, not newer local messages.</p>
+    </details>
+  </div>
+}
+
 export function Chat({
   core,
   view,
@@ -139,9 +158,9 @@ export function Chat({
   useEffect(() => {
     void refreshSubscription(core)
   }, [core])
-  const [calls] = useState(() => new CallController(core, { deferActivation: true }))
-  const [groupCalls] = useState(() => new GroupCallController(core, { deferActivation: true }))
-  useEffect(() => {
+  const [calls] = useState(() => new CallController(core, { deferActivation: true, authBlocked: view.connection === 'auth-rejected' || view.connection === 'auth-retrying' }))
+  const [groupCalls] = useState(() => new GroupCallController(core, { deferActivation: true, authBlocked: view.connection === 'auth-rejected' || view.connection === 'auth-retrying' }))
+  useLayoutEffect(() => {
     groupCalls.otherBusy = () => calls.busy
     calls.otherBusy = () => groupCalls.busy
     calls.activate()
@@ -200,8 +219,9 @@ export function Chat({
             role="status"
             aria-label="Connection status"
           >
-            {view.connection === 'online' ? 'Connected' : view.connection === 'connecting' ? 'Connecting…' : 'Offline'}
+            {view.connection === 'online' ? 'Connected' : view.connection === 'connecting' ? 'Connecting…' : view.connection === 'auth-retrying' ? 'Retrying sign-in…' : view.connection === 'auth-rejected' ? 'Sign-in rejected' : 'Offline'}
           </div>
+          {(view.connection === 'auth-rejected' || view.connection === 'auth-retrying') && <AuthenticationRejected core={core} retrying={view.connection === 'auth-retrying'} />}
           {view.alerts.map((a) => (
             <div key={a.id} className="alert" role="alert">
               <p>{a.text}</p>
@@ -1819,7 +1839,7 @@ function Conversation({
               </span>
               {isGroup && <span className="muted small">{memberCount} people</span>}
               <span className="conversation-connection muted" role="status" aria-label="Conversation connection" hidden={connection === 'online'}>
-                {connection === 'connecting' ? 'Connecting…' : connection === 'offline' ? 'Offline' : ''}
+                {connection === 'connecting' ? 'Connecting…' : connection === 'offline' ? 'Offline' : connection === 'auth-rejected' ? 'Sign-in rejected' : connection === 'auth-retrying' ? 'Retrying sign-in…' : ''}
               </span>
               <VerificationBadge status={verification} />
             </span>
@@ -1849,6 +1869,7 @@ function Conversation({
           <Menu key={id} triggerLabel="Conversation menu" triggerDescriptionId={recipientDescriptionId} triggerContent="⋮" items={menuItems} />
         </div>
       </header>
+      {(connection === 'auth-rejected' || connection === 'auth-retrying') && <AuthenticationRejected core={core} retrying={connection === 'auth-retrying'} />}
       {isGroup && active && !request && <OngoingCall core={core} groupCalls={groupCalls} id={id} title={title} />}
       {verification === 'changed' && panel !== 'verify' && (
         <p className="notice warning" role="note">

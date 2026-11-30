@@ -42,9 +42,12 @@ test('linking a second device by code, then removing it (ADR-0019)', async ({ br
   await expect(messages(bob).filter({ hasText: 'From the laptop' })).toHaveClass(/theirs/)
   await expect(messages(alice).filter({ hasText: 'From the laptop' })).toHaveClass(/mine/)
 
-  // Removing the laptop signs it out; Alice and Bob carry on.
+  // Removal stops the laptop's network access. The generic rejection cannot
+  // establish why its token vanished, so its local history stays available.
   await alice.getByRole('button', { name: 'Remove device 2' }).click()
-  await expect(laptop.getByText(/This device is no longer signed in/)).toBeVisible({ timeout: 15_000 })
+  await expect(laptop.getByRole('status', { name: 'Connection status' })).toHaveText('Sign-in rejected', { timeout: 15_000 })
+  await openChat(laptop, /Bob/)
+  await expect(messages(laptop).filter({ hasText: 'Hello both' })).toBeVisible()
   await expect(alice.getByRole('list', { name: 'Devices' }).getByRole('listitem')).toHaveCount(1)
   await bob.getByRole('textbox', { name: 'Message', exact: true }).fill('Just you now')
   await bob.getByRole('button', { name: 'Send' }).click()

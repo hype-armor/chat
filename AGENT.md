@@ -50,6 +50,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   from history, UI, search, downloads, and backup. Rebuilt sidebar previews must
   preserve missed-call notices, exclude other notices/reaction controls, and honor
   deletion tombstones.
+- A generic credential rejection does not prove device removal or account deletion. Stop the
+  rejected transport, preserve local data, and offer retry. Clear only after confirmed explicit
+  deletion; keep cross-tab compare-and-clear (#206) and snapshot fencing (#220) separate.
 - Profile refresh must retain current-socket and account-lifecycle fences after async waits.
   Coalescing must never replace an in-flight send or bypass reaction/deletion acceptance gates.
 - Storage writes must reserve ciphertext bytes in the shared quota ledger before object-store I/O

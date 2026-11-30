@@ -28,7 +28,7 @@ import init, {
   safetyNumber,
   sealedLength,
 } from './pkg/chat_core.js'
-import { ApiError, type Registered, api, fromBase64, toBase64 } from './api'
+import { ApiError, CredentialRejectedError, type Registered, acceptCredential, api, credentialGeneration, fromBase64, rejectCredential, toBase64 } from './api'
 import { isAvatar, prepareAvatar } from './avatar'
 import {
   type CommitOutcome,
@@ -478,6 +478,10 @@ export class Engine {
   private waiters = new Map<number, (frame: ServerFrameView | undefined) => void>()
   private reconnectMs = 1000
   private reconnectTimer?: ReturnType<typeof setTimeout>
+  /** A refused credential needs an explicit retry, not an automatic reconnect loop. */
+  private authRejected = false
+  /** Network responses are fenced separately from the local MLS lifecycle. */
+  private transportEpoch = 0
   private flushing = false
   /** The outbox entry currently being sent; it cannot safely be replaced. */
   private sendingOutboxId?: string
@@ -558,7 +562,7 @@ export class Engine {
     this.starting = true
     // Back on the network: reconnect now rather than after the back-off.
     self.addEventListener('online', () => {
-      if (this.starting || this.ws || !this.account) return
+      if (this.starting || this.ws || !this.account || this.authRejected) return
       clearTimeout(this.reconnectTimer)
       this.reconnectMs = 1000
       this.syncUsername()
@@ -904,6 +908,7 @@ export class Engine {
       this.pendingSyncs = []
       this.deletionClock = new TypingClock()
       this.endingSession = false
+      this.authRejected = false
       this.draftChanges.clear()
       this.core = this.pending!.intoClient(makeIdentity(reg.account_id, reg.device_id))
       this.pending = undefined
@@ -1144,11 +1149,12 @@ export class Engine {
     if (!this.account || this.usernameBackgroundSync) return
     const account = this.account
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
     const pending = account.pendingUsername
     const retry = pending ? this.renameUsername(pending.username).catch(async () => {
       // An uncertain retry can fail after another device changes the name.
       // Refresh the authoritative name without clearing the pending request.
-      if (!this.endingSession && this.account === account && this.draftEpoch === epoch) await this.refreshUsername()
+      if (!this.endingSession && this.account === account && this.draftEpoch === epoch && this.transportEpoch === transportEpoch) await this.refreshUsername()
     }) : this.refreshUsername()
     const run = retry.catch(() => undefined)
     this.usernameBackgroundSync = run
@@ -1161,8 +1167,10 @@ export class Engine {
   private refreshUsername(): Promise<void> {
     const { account } = this.ready()
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
+    const sameSession = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
     const run = this.usernameRefresh.then(async () => {
-      const current = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+      const current = () => sameSession() && this.transportEpoch === transportEpoch
       if (!current()) throw new Error('The account session ended')
       const result = await api.currentAccount(account.token)
       await this.exclusive(async () => {
@@ -1174,7 +1182,7 @@ export class Engine {
         if (account.username !== result.username) {
           const updated = { ...account, username: result.username }
           await this.store.putJson('account', updated)
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.username = result.username
           this.emitView()
         }
@@ -1188,9 +1196,11 @@ export class Engine {
   async renameUsername(input: string): Promise<void> {
     const { account } = this.ready()
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
     const username = input.trim().toLowerCase()
     if (!/^[a-z][a-z0-9_]{2,19}\.[0-9]{2,4}$/.test(username)) throw new Error('Enter a username like name.42')
-    const current = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+    const sameSession = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+    const current = () => sameSession() && this.transportEpoch === transportEpoch
     const run = this.usernameRefresh.then(async () => {
       if (!current()) throw new Error('The account session ended')
       let pending = account.pendingUsername
@@ -1200,9 +1210,17 @@ export class Engine {
         await this.exclusive(async () => {
           if (!current()) throw new Error('The account session ended')
           await this.store.putJson('account', { ...account, pendingUsername: pending })
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.pendingUsername = pending
         })
+      }
+      if (!current()) {
+        // A rejection can race the durable write. Keep the intent in memory,
+        // then retry after recovery, even if recovery beat the write.
+        const resume = () => { if (sameSession() && this.connection === 'online') this.syncUsername() }
+        if (this.usernameBackgroundSync) void this.usernameBackgroundSync.then(resume)
+        else queueMicrotask(resume)
+        throw new Error('Sign-in changed while the username change was saved. It will retry after reconnection.')
       }
       try {
         const result = await api.renameAccount(account.token, pending.username, pending.requestId)
@@ -1213,7 +1231,7 @@ export class Engine {
           if (!current()) throw new Error('The account session ended')
           const updated = { ...account, username: result.username, pendingUsername: undefined }
           await this.store.putJson('account', updated)
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.username = result.username
           delete account.pendingUsername
           this.emitView()
@@ -1226,7 +1244,7 @@ export class Engine {
           await this.exclusive(async () => {
             if (!current()) return
             await this.store.putJson('account', { ...account, pendingUsername: undefined })
-            if (current()) delete account.pendingUsername
+            if (sameSession()) delete account.pendingUsername
           })
         }
         if (error instanceof ApiError && error.status === 404) {
@@ -1340,7 +1358,7 @@ export class Engine {
     await this.signOut('Your account was deleted.')
   }
 
-  /** Called when the server no longer knows this device (it was removed). */
+  /** Clear local data after a confirmed account deletion. */
   private async signOut(notice: string) {
     // Invalidate queued RPCs and transport now, then clear after an in-flight write ends.
     this.endingSession = true
@@ -3829,7 +3847,7 @@ export class Engine {
   /** Shares a location once (FR-LOC-1); it travels only inside MLS. */
   /** The device's token, for requests the worker makes itself (map tiles). */
   token(): string | undefined {
-    return this.account?.token
+    return this.authRejected ? undefined : this.account?.token
   }
 
   async sendLocation(conversationId: string, location: LocationInfo) {
@@ -4093,7 +4111,11 @@ export class Engine {
     if (this.connection !== 'online') throw new Error("You're offline")
     const kind = CALL_KINDS.indexOf(signal.kind)
     if (kind < 0) throw new Error('Unknown call signal')
+    const session = this.deletionSession()
+    const transportEpoch = this.transportEpoch
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      if (this.connection !== 'online' || this.transportEpoch !== transportEpoch) throw new Error('The call connection ended')
       const { core } = this.ready()
       const messageId = randomId()
       const now = Date.now()
@@ -4130,7 +4152,11 @@ export class Engine {
     if (conv.status || conv.self || !this.isGroupConversation(conv)) throw new Error('Group calls work in groups')
     if (signal.kind !== 'offer') return
     if (this.connection !== 'online') throw new Error("You're offline")
+    const session = this.deletionSession()
+    const transportEpoch = this.transportEpoch
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      if (this.connection !== 'online' || this.transportEpoch !== transportEpoch) throw new Error('The call connection ended')
       const { core } = this.ready()
       const messageId = randomId()
       const now = Date.now()
@@ -4885,7 +4911,7 @@ export class Engine {
       if (message?.deleted && 'uploadId' in change) {
         const source = await this.uploadSource(conversationId, messageId, session)
         if (source?.file) {
-          source.file.uploadId = change.uploadId
+          Object.assign(source.file, change)
           const { text, sentAt, replyTo, replyToHash, file } = source
           await this.registerHiddenSend(conversationId, messageId)
           await this.store.putJson('hidden-send:' + conversationId + ':' + messageId, { text, sentAt, replyTo, replyToHash, file })
@@ -4931,6 +4957,10 @@ export class Engine {
   private async uploadAndSend(conversationId: string, messageId: string) {
     if (this.inflight.has(messageId)) return
     const session = this.deletionSession()
+    const token = this.ready().account.token
+    const generation = credentialGeneration(token)
+    const currentTransport = () => { if (credentialGeneration(token) !== generation) throw new CredentialRejectedError() }
+    let retryRejected = false
     this.inflight.add(messageId)
     try {
       await this.exclusive(async () => { this.assertDeletionSession(session); await this.reconcileHiddenSends(conversationId).catch(() => this.scheduleHiddenSendCleanup()) })
@@ -4943,20 +4973,31 @@ export class Engine {
         const body = await this.store.getFile(messageId)
         this.assertDeletionSession(session)
         if (!body || !(await this.uploadSource(conversationId, messageId, session))?.file) throw new Error('This file is no longer on this device')
-        const upload = { id: pending.file.uploadId, save: async (uploadId: string | undefined) => {
-          this.assertDeletionSession(session)
-          await this.updateFile(conversationId, messageId, { uploadId })
-          this.assertDeletionSession(session)
-        } }
-        blobId = uuidToHex(await transfers.upload(this.ready().account.token, body, upload, this.progress(conversationId, messageId)))
+        const upload = {
+          id: pending.file.uploadId,
+          save: async (uploadId: string) => {
+            this.assertDeletionSession(session)
+            await this.updateFile(conversationId, messageId, { uploadId })
+            this.assertDeletionSession(session)
+          },
+          complete: async (id: string) => {
+            this.assertDeletionSession(session)
+            await this.updateFile(conversationId, messageId, { blobId: uuidToHex(id), uploadId: undefined })
+            this.assertDeletionSession(session)
+          },
+        }
+        currentTransport()
+        blobId = uuidToHex(await transfers.upload(token, body, upload, this.progress(conversationId, messageId)))
       }
       await this.exclusive(async () => {
         this.assertDeletionSession(session)
+        currentTransport()
         this.checkCanSend(conversationId)
         await this.reconcileHiddenSends(conversationId).catch(() => this.scheduleHiddenSendCleanup())
         const message = await this.uploadSource(conversationId, messageId, session)
         this.assertDeletionSession(session)
         if (!message?.file || message.status !== 'sending') return
+        currentTransport()
         message.file.blobId = blobId
         const envelope = this.encode(session.core, conversationId, message)
         this.state.outbox.push({ messageId, conversationId, envelope: toBase64(envelope), recipients: this.recipients(conversationId) })
@@ -4974,6 +5015,23 @@ export class Engine {
       void this.flushOutbox()
     } catch (error) {
       try { this.assertDeletionSession(session) } catch { return }
+      if (error instanceof CredentialRejectedError) { retryRejected = true; return }
+      if (error instanceof transfers.UploadPendingError) {
+        await this.exclusive(async () => {
+          this.assertDeletionSession(session)
+          const message = (await this.stored(conversationId)).find((row) => row.id === messageId)
+          this.assertDeletionSession(session)
+          if (message && !message.deleted) {
+            // The message keeps its upload ID for an explicit retry. Retire
+            // the reservation first, so a later local delete can erase it.
+            this.state.transfers = this.state.transfers.filter((t) => t.messageId !== messageId)
+            await this.persist()
+            await this.setStatus(conversationId, messageId, 'failed', error.message)
+          }
+          // A hidden send keeps its reservation and capsule for reconnect.
+        })
+        return
+      }
       if (this.connection !== 'online' && !(error instanceof ApiError)) return
       await this.trackTransfer(conversationId, messageId, 'upload', false)
       await this.exclusive(async () => {
@@ -4985,6 +5043,11 @@ export class Engine {
       })
     } finally {
       this.inflight.delete(messageId)
+      if (retryRejected && this.connection === 'online' && !this.endingSession &&
+          this.account?.accountId === session.accountId && this.draftEpoch === session.epoch && this.core === session.core &&
+          this.state.transfers.some((t) => t.kind === 'upload' && t.conversationId === conversationId && t.messageId === messageId)) {
+        void this.uploadAndSend(conversationId, messageId)
+      }
     }
   }
 
@@ -4992,7 +5055,11 @@ export class Engine {
     const running = this.downloads.get(messageId)
     if (running) return running
     const session = this.deletionSession()
+    const token = this.ready().account.token
+    const generation = credentialGeneration(token)
+    const currentTransport = () => { if (credentialGeneration(token) !== generation) throw new CredentialRejectedError() }
     const readable = () => this.assertReadable(conversationId, messageId, session)
+    let retryRejected = false, tracked = false
     const run = (async () => {
       await readable()
       const f = (await this.stored(conversationId)).find((m) => m.id === messageId)?.file
@@ -5000,10 +5067,25 @@ export class Engine {
       if (!f) throw new Error('No such file')
       const kept = await this.store.getFile(messageId)
       await readable()
-      if (kept) return kept
+      if (kept) {
+        // The previous attempt may have saved the complete file before it
+        // stopped. Finish only local cleanup, without another HTTP request.
+        if (this.state.transfers.some((t) => t.kind === 'download' && t.messageId === messageId && t.conversationId === conversationId)) {
+          const pieces = Math.max(1, Math.ceil(sealedLength(f.size) / transfers.PIECE_BYTES))
+          for (let n = 0; n < pieces; n++) await this.store.putFile(`${messageId}#${n}`, undefined)
+          await readable()
+          await this.updateFile(conversationId, messageId, { downloaded: true })
+          await readable()
+          await this.trackTransfer(conversationId, messageId, 'download', false)
+          this.emit({ type: 'messages', conversationId })
+        }
+        return kept
+      }
       if (!f.blobId) throw new Error('This file was not uploaded')
       const total = sealedLength(f.size)
       await this.trackTransfer(conversationId, messageId, 'download', true)
+      tracked = true
+      currentTransport()
       // Fence every chunk read/write, including cache writes after a delayed HTTP response.
       const guardedStore = new Proxy(this.store, { get: (store, key) => {
         if (key === 'getFile') return async (id: string) => { await readable(); const body = await store.getFile(id); await readable(); return body }
@@ -5014,23 +5096,30 @@ export class Engine {
         }
         return Reflect.get(store, key)
       } })
-      try {
-        const body = await transfers.download(this.ready().account.token, hexToUuid(f.blobId), total, guardedStore, messageId, this.progress(conversationId, messageId))
-        await readable()
-        await this.updateFile(conversationId, messageId, { downloaded: true })
-        await readable()
-        await this.trackTransfer(conversationId, messageId, 'download', false)
-        await readable()
-        this.emit({ type: 'messages', conversationId })
-        return body
-      } catch (error) {
-        this.assertDeletionSession(session)
-        if (error instanceof ApiError || this.connection === 'online') await this.trackTransfer(conversationId, messageId, 'download', false)
-        throw error
-      }
-    })()
+      const body = await transfers.download(token, hexToUuid(f.blobId), total, guardedStore, messageId, this.progress(conversationId, messageId))
+      await readable()
+      await this.updateFile(conversationId, messageId, { downloaded: true })
+      await readable()
+      await this.trackTransfer(conversationId, messageId, 'download', false)
+      await readable()
+      this.emit({ type: 'messages', conversationId })
+      return body
+    })().catch(async (error: unknown) => {
+      this.assertDeletionSession(session)
+      if (error instanceof CredentialRejectedError) retryRejected = true
+      else if (tracked && (error instanceof ApiError || this.connection === 'online')) await this.trackTransfer(conversationId, messageId, 'download', false)
+      throw error
+    })
     this.downloads.set(messageId, run)
-    void run.catch(() => undefined).finally(() => { if (this.downloads.get(messageId) === run) this.downloads.delete(messageId) })
+    void run.catch(() => undefined).finally(() => {
+      if (this.downloads.get(messageId) !== run) return
+      this.downloads.delete(messageId)
+      if (retryRejected && this.connection === 'online' && !this.endingSession &&
+          this.account?.accountId === session.accountId && this.draftEpoch === session.epoch && this.core === session.core &&
+          this.state.transfers.some((t) => t.kind === 'download' && t.conversationId === conversationId && t.messageId === messageId)) {
+        void this.fetchAttachment(conversationId, messageId).catch(() => undefined)
+      }
+    })
     return run
   }
 
@@ -5057,8 +5146,16 @@ export class Engine {
 
   // ---- WebSocket -------------------------------------------------------------
 
-  private connect() {
-    if (!this.account || this.ws || this.endingSession || this.deliveryFenced) return
+  /** Retry only the retained account. No local data is replaced or erased. */
+  retryAuthentication() {
+    if (!this.authRejected || this.ws || this.endingSession) return
+    if (this.deliveryFenced) throw new Error('Message processing stopped safely. Reload the app to retry with the saved local data.')
+    this.reconnectMs = 1000
+    this.connect(true)
+  }
+
+  private connect(retryRejected = false) {
+    if (!this.account || this.ws || this.endingSession || this.deliveryFenced || (this.authRejected && !retryRejected)) return
     const session = this.draftSession()
     const url = new URL('/v1/ws', self.location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -5068,11 +5165,15 @@ export class Engine {
     this.topicReady = undefined
     this.exactRosterSocket = undefined
     this.topicRecoveryPending.clear()
-    this.setConnection('connecting')
+    this.setConnection(this.authRejected ? 'auth-retrying' : 'connecting')
 
     const currentSocket = () => this.ws === ws && !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
     let authRequestId: number | undefined
+    // A socket that never answers must not leave a retry in "Connecting" forever.
+    const authTimeout = setTimeout(() => {
+      if (currentSocket() && (this.connection === 'connecting' || this.connection === 'auth-retrying')) ws.close()
+    }, REQUEST_TIMEOUT_MS)
     ws.onopen = () => {
       if (currentSocket()) {
         authRequestId = this.requestId()
@@ -5096,9 +5197,16 @@ export class Engine {
     }, MEMBER_CHECK_MS)
     ws.onmessage = (event) => {
       // Stale callbacks must not decode frames or touch a replacement session.
-      if (currentSocket()) this.onFrame(decodeServerFrame(new Uint8Array(event.data as ArrayBuffer)), currentSocket, authRequestId)
+      if (!currentSocket()) return
+      const frame = decodeServerFrame(new Uint8Array(event.data as ArrayBuffer))
+      // Only the reply to this socket's authentication request can authorize it.
+      if (frame.kind === 'auth' && (authRequestId === undefined || frame.requestId !== authRequestId ||
+          (this.connection !== 'connecting' && this.connection !== 'auth-retrying'))) return
+      if (frame.kind === 'auth') clearTimeout(authTimeout)
+      this.onFrame(frame, currentSocket, authRequestId)
     }
     ws.onclose = () => {
+      clearTimeout(authTimeout)
       if (!currentSocket()) return // replaced or signed out
       this.ws = undefined
       this.topicReady = undefined
@@ -5106,9 +5214,11 @@ export class Engine {
       this.topicRecoveryPending.clear()
       for (const resolve of this.waiters.values()) resolve(undefined)
       this.waiters.clear()
-      this.setConnection('offline')
-      this.reconnectTimer = setTimeout(() => this.connect(), this.reconnectMs)
-      this.reconnectMs = Math.min(this.reconnectMs * 2, MAX_RECONNECT_MS)
+      this.setConnection(this.authRejected ? 'auth-rejected' : 'offline')
+      if (!this.authRejected) {
+        this.reconnectTimer = setTimeout(() => this.connect(), this.reconnectMs)
+        this.reconnectMs = Math.min(this.reconnectMs * 2, MAX_RECONNECT_MS)
+      }
     }
   }
 
@@ -5116,6 +5226,8 @@ export class Engine {
     if (!currentSocket()) return
     switch (frame.kind) {
       case 'auth':
+        if (this.authRejected && this.account) acceptCredential(this.account.token)
+        this.authRejected = false
         this.topicReady = undefined
         this.exactRosterSocket = frame.exactRosterSends ? this.ws : undefined
         this.reconnectMs = 1000
@@ -5126,7 +5238,7 @@ export class Engine {
         // direct-contact device asks peers for one encrypted profile refresh.
         const initialized = this.exclusive(async () => {
           if (!currentSocket()) return
-          await this.resolvePendingCommit()
+          await this.resolvePendingCommit(currentSocket)
           if (!currentSocket()) return
           this.queueProfileRefreshes()
           if (this.options.restrictedChannels) {
@@ -5149,11 +5261,13 @@ export class Engine {
         }).catch((error) => console.warn('socket initialization failed', error))
         return
       case 'deliver':
+        if (this.connection !== 'online') return
         void this.onDeliver(frame, currentSocket).catch((error) => {
           console.warn('delivery failed', error)
         })
         return
       case 'devices_changed':
+        if (this.connection !== 'online') return
         // A member restored, linked or lost a device (ADR-0022).
         this.scheduleSync()
         return
@@ -5162,11 +5276,31 @@ export class Engine {
         if (waiter) {
           this.waiters.delete(frame.requestId)
           waiter(frame)
-        } else if (frame.kind === 'error' && frame.errorCode === 401 && this.connection !== 'online' &&
+        } else if (frame.kind === 'error' && this.connection !== 'online' &&
           authRequestId !== undefined && frame.requestId === authRequestId) {
-          // Only a refusal of this socket's authentication proves that its token was rejected.
-          // A timeout uses request ID 0 and must not erase the local account.
-          void this.signOut('This device is no longer signed in: it was removed, or the account was deleted.')
+          if (frame.errorCode === 401 && this.account) {
+            // The server rejected the token, but did not explain why. Stop
+            // transport and invalidate old work without clearing local data.
+            this.authRejected = true
+            rejectCredential(this.account.token)
+            this.transportEpoch++
+            this.usernameRefresh = Promise.resolve()
+            this.usernameBackgroundSync = undefined
+            clearTimeout(this.reconnectTimer)
+            const socket = this.ws
+            this.ws = undefined
+            this.topicReady = undefined
+            this.exactRosterSocket = undefined
+            this.topicRecoveryPending.clear()
+            for (const resolve of this.waiters.values()) resolve(undefined)
+            this.waiters.clear()
+            this.setConnection('auth-rejected')
+            socket?.close()
+            return
+          }
+          // Transient errors also close this unauthenticated socket. They use
+          // normal backoff unless an earlier token rejection is still unresolved.
+          this.ws?.close()
         } else if (frame.kind === 'error') {
           console.warn(`server error ${frame.errorCode}: ${frame.errorMessage}`)
         }
@@ -5910,7 +6044,7 @@ export class Engine {
 
   private request(encode: (requestId: number) => Uint8Array): Promise<ServerFrameView | undefined> {
     const ws = this.ws
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(undefined)
+    if (!ws || ws.readyState !== WebSocket.OPEN || this.connection !== 'online') return Promise.resolve(undefined)
     const id = this.requestId()
     return new Promise((resolve) => {
       // A connection that stops answering is replaced; the request counts
@@ -6109,7 +6243,7 @@ export class Engine {
   }
 
   /** Settles a commit whose server answer was lost (see `PendingCommit`). */
-  private async resolvePendingCommit() {
+  private async resolvePendingCommit(currentSocket: () => boolean = () => true) {
     const p = this.state.pendingCommit
     if (!p) return
     let serverHash: string | undefined
@@ -6118,6 +6252,7 @@ export class Engine {
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) return // try again on the next reconnect
     }
+    if (!currentSocket()) return
     if (commitWasAccepted(p.commitHash, serverHash)) {
       await this.finishCommit(p)
     } else if (!p.repairReceipt) {

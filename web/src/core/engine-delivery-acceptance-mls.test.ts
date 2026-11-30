@@ -103,6 +103,7 @@ describe('delivery failure fence', () => {
     const close = vi.fn()
     const send = vi.fn()
     engine['ws'] = { send, close } as unknown as Engine['ws']
+    engine['connection'] = 'online'
     const conversationId = randomId()
     engine['state'].conversations[toHex(conversationId)] = { id: toHex(conversationId), peers: [], lastAt: 1 }
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})

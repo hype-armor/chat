@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreClient } from '../core/client'
+import type { CoreEvent } from '../core/protocol'
 import { canEncryptCalls } from '../core/client'
 import { GroupCallController } from './groupCall'
 
@@ -93,6 +94,20 @@ describe('group call capture lifecycle', () => {
     expect(controller.current()?.ended).toContain("can't encrypt call media")
     controller.dispose()
     expect(unsubscribe).toHaveBeenCalledTimes(2)
+  })
+
+  it('handles a group offer immediately after the online event', () => {
+    const { controller, core } = fixture()
+    const listener = core.subscribe.mock.calls[0][0] as (event: CoreEvent) => void
+    const view = (connection: 'auth-rejected' | 'online') => ({ type: 'view', view: { phase: 'ready', connection } }) as CoreEvent
+    const offer = { type: 'call', signal: { kind: 'offer', group: true, callId: 'call', conversationId: 'chat', title: 'Group', fromDevice: 'device' } } as CoreEvent
+    listener(view('auth-rejected'))
+    listener(offer)
+    expect(controller.current()).toBeUndefined()
+    listener(view('online'))
+    listener(offer)
+    expect(controller.current()?.phase).toBe('incoming')
+    controller.dispose()
   })
 
   it('stops capture immediately on deactivation and supports a later activation', async () => {

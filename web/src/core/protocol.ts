@@ -3,7 +3,7 @@
 
 import type { MapInfo } from './maps'
 
-export type ConnectionState = 'offline' | 'connecting' | 'online'
+export type ConnectionState = 'offline' | 'connecting' | 'online' | 'auth-rejected' | 'auth-retrying'
 
 export type LocalityPlace = { city: string; region: string; country: string }
 export type LocalityInfo = LocalityPlace & { updatedAt: number; expiresAt: number }
@@ -277,6 +277,7 @@ export type TextSent = {
 
 export type CoreRequest =
   | { type: 'view' }
+  | { type: 'retryAuthentication' }
   | { type: 'signUp'; username: string; displayName: string; invite?: string }
   | { type: 'createInvite' }
   | { type: 'startChat'; username: string }

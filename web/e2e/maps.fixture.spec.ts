@@ -19,7 +19,7 @@ async function requireWebGL(page: import('@playwright/test').Page) {
 
 declare global {
   interface Window {
-    mapFixture: { maps: Map[]; restore(): void }
+    mapFixture: { maps: Map[]; recover(): void; restore(): void }
     updateMapPoint(point: { latitude: number; longitude: number; accuracyM: number }): void
   }
 }
@@ -70,6 +70,20 @@ test('local fonts render labels; static, preview, and live maps show metre-based
     expect(await area(page, 2)).not.toEqual(first)
     expect(foreign).toEqual([])
     expect(fontRequests).toEqual([])
+  } finally {
+    await page.evaluate(() => window.mapFixture?.restore())
+  }
+})
+
+test('a map opened during rejected sign-in loads its basemap after recovery', async ({ page }) => {
+  await page.goto('/e2e/maps-fixture.html?auth-rejected')
+  try {
+    await requireWebGL(page)
+    await expect.poll(() => page.evaluate(() => !!window.mapFixture.maps[0]?.getSource('location-accuracy'))).toBe(true)
+    expect(await page.evaluate(() => !!window.mapFixture.maps[0]?.getSource('protomaps'))).toBe(false)
+    await page.evaluate(() => window.mapFixture.recover())
+    await expect.poll(() => page.evaluate(() => !!window.mapFixture.maps[1]?.getSource('protomaps'))).toBe(true)
+    await expect.poll(() => page.evaluate(() => !!window.mapFixture.maps[1]?.getSource('location-accuracy'))).toBe(true)
   } finally {
     await page.evaluate(() => window.mapFixture?.restore())
   }
