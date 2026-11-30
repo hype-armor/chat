@@ -499,6 +499,8 @@ export class Engine {
   /** Receipts to send, per conversation, batched (see `queueReceipt`). */
   private receipts = new Map<string, { delivered: string[]; read: string[] }>()
   private receiptTimer?: ReturnType<typeof setTimeout>
+  /** Invalidates read IDs already copied out of the buffer when the setting turns off. */
+  private readReceiptGeneration = 0
   private typingLeases = new Map<string, TypingLeases>()
   private typingSent = new Map<string, { active: boolean; at: number }>()
   private typingTimer?: ReturnType<typeof setInterval>
@@ -1783,6 +1785,7 @@ export class Engine {
 
   /** Marks received messages seen; sends read receipts if enabled. */
   async markRead(conversationId: string) {
+    const generation = this.readReceiptGeneration
     // Under the lock: the read-modify-write of the message list must not
     // interleave with a delivery appending to it.
     const changed = await this.exclusive(async () => {
@@ -1795,7 +1798,7 @@ export class Engine {
       await this.store.putJson(`messages:${conversationId}`, list)
       conv.unread = 0
       await this.persist()
-      if (!conv.request && this.state.readReceipts) {
+      if (!conv.request && this.state.readReceipts && generation === this.readReceiptGeneration) {
         for (const m of unseen) this.queueReceipt(conversationId, 'read', m.id)
       }
       return true
@@ -1812,6 +1815,19 @@ export class Engine {
   }
 
   async setReadReceipts(on: boolean) {
+    if (!on) {
+      // Fence copied batches immediately, even if an earlier task holds the lock.
+      this.readReceiptGeneration++
+      // Sealed outbox entries have already advanced the MLS ratchet.
+      for (const [conversationId, entry] of this.receipts) {
+        entry.read = []
+        if (entry.delivered.length === 0) this.receipts.delete(conversationId)
+      }
+      if (this.receipts.size === 0) {
+        clearTimeout(this.receiptTimer)
+        this.receiptTimer = undefined
+      }
+    }
     await this.exclusive(async () => {
       this.state.readReceipts = on
       await this.persist()
@@ -1881,6 +1897,7 @@ export class Engine {
   }
 
   private async sendReceipts() {
+    const generation = this.readReceiptGeneration
     const batch = [...this.receipts]
     this.receipts.clear()
     await this.exclusive(async () => {
@@ -1893,7 +1910,7 @@ export class Engine {
           [false, delivered],
           [true, read],
         ] as const) {
-          if (ids.length === 0) continue
+          if (ids.length === 0 || (isRead && (!this.state.readReceipts || generation !== this.readReceiptGeneration))) continue
           const messageId = randomId()
           const envelope = this.core!.sendReceipt(
             fromHex(conversationId),
