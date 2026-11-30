@@ -68,7 +68,7 @@ describe('socket and account session isolation', () => {
     engine['flushOutbox'] = vi.fn(async () => { await barrier })
     engine['sendCommit'] = vi.fn(async (pending) => {
       engine['state'].pendingCommit = pending
-      return 'lost'
+      return 'lost' as const
     })
     const one = engine.removeMember(first, member)
     const two = engine.removeMember(second, member)
