@@ -2556,7 +2556,7 @@ export class Engine {
       const claimed = await api.claim(account.token, batch.map(({ device }) => uuid(device)))
       const keys = batch.map(({ device }) => {
         const encoded = claimed.key_packages[uuid(device)]
-        if (!encoded) throw new Error('A parent group device has no available keys; try again later')
+        if (!encoded) throw new Error('No key was available for a parent group device. Its keys may be unavailable, or this device may have reached its claim limit. Try again later.')
         return fromBase64(encoded)
       })
       this.checkIdentities(batch.map(({ account, device }) => makeIdentity(account, device)), keys)

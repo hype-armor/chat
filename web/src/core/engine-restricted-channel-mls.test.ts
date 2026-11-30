@@ -227,7 +227,7 @@ describe('restricted channels with real MLS', () => {
     alice.engine['checkIdentities'] = vi.fn()
     const complete = Object.fromEntries(devices.slice(0, 200).map(({ device }) => [uuid(device), 'AA==']))
     claim.mockResolvedValueOnce({ key_packages: complete }).mockResolvedValueOnce({ key_packages: {} })
-    await expect(alice.engine['claimRestrictedInvitees'](devices, peopleToAdd)).rejects.toThrow('no available keys')
+    await expect(alice.engine['claimRestrictedInvitees'](devices, peopleToAdd)).rejects.toThrow('Its keys may be unavailable, or this device may have reached its claim limit')
     expect(claim.mock.calls.map(([, batch]) => batch.length)).toEqual([200, 1])
     await expect(alice.engine['claimRestrictedInvitees']([devices[0], devices[0]], peopleToAdd)).rejects.toThrow('Invalid parent group device roster')
     expect(claim).toHaveBeenCalledTimes(2)
