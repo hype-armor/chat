@@ -38,7 +38,7 @@ export function LinkThisDevice({ core, onCancel }: { core: CoreClient; onCancel:
     return () => {
       live = false
       clearTimeout(timer)
-      void core.cancelLink()
+      void core.cancelLink().catch((error: unknown) => console.warn('cancelling device link failed', error))
     }
   }, [core, attempt])
 

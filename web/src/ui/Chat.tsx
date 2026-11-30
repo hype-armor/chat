@@ -1592,7 +1592,9 @@ function Conversation({
   // Seen while visible: read receipts go out (FR-MSG-5).
   useEffect(() => {
     if (request) return
-    const mark = () => document.visibilityState === 'visible' && void core.markRead(id)
+    const mark = () => document.visibilityState === 'visible' && void core.markRead(id).catch((error: unknown) => {
+      console.warn('marking messages read failed', error)
+    })
     mark()
     document.addEventListener('visibilitychange', mark)
     return () => document.removeEventListener('visibilitychange', mark)

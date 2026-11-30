@@ -8,8 +8,15 @@ class FakeWorker implements WorkerLike {
   postMessage(message: unknown) {
     this.sent.push(message as RequestEnvelope)
   }
-  addEventListener(_type: 'message', listener: (event: MessageEvent<ResponseEnvelope>) => void) {
-    this.listener = listener
+  private failureListeners = new Map<string, () => void>()
+  addEventListener(type: 'message', listener: (event: MessageEvent<ResponseEnvelope>) => void): void
+  addEventListener(type: 'error' | 'messageerror', listener: () => void): void
+  addEventListener(type: string, listener: ((event: MessageEvent<ResponseEnvelope>) => void) | (() => void)) {
+    if (type === 'message') this.listener = listener as (event: MessageEvent<ResponseEnvelope>) => void
+    else this.failureListeners.set(type, listener as () => void)
+  }
+  fail(type: 'error' | 'messageerror') {
+    this.failureListeners.get(type)?.()
   }
   reply(data: ResponseEnvelope) {
     this.listener?.({ data } as MessageEvent<ResponseEnvelope>)
@@ -17,6 +24,53 @@ class FakeWorker implements WorkerLike {
 }
 
 describe('CoreClient', () => {
+  it.each(['error', 'messageerror'] as const)('settles pending requests on worker %s without replay', async (type) => {
+    const worker = new FakeWorker()
+    const client = new CoreClient(worker)
+    const events: CoreEvent[] = []
+    client.subscribe((event) => events.push(event))
+    const startup = client.view()
+    const mutation = client.sendText('conversation', 'hello')
+    const startupResult = expect(startup).rejects.toThrow('outcome of any pending action may be unknown')
+    const mutationResult = expect(mutation).rejects.toThrow('Reload the page')
+    worker.fail(type)
+    await Promise.all([startupResult, mutationResult])
+    expect((client as unknown as { pending: Map<number, unknown> }).pending.size).toBe(0)
+    expect(events).toMatchObject([{ type: 'view', view: { phase: 'startup-error' } }])
+    worker.reply({ id: worker.sent[0].id, body: { type: 'view', view: { phase: 'loading' } } })
+    await expect(client.status()).rejects.toThrow('Reload the page')
+    expect(worker.sent).toHaveLength(2)
+    expect(events).toHaveLength(1)
+    const late: CoreEvent[] = []
+    client.subscribe((event) => late.push(event))
+    expect(late).toMatchObject([{ type: 'view', view: { phase: 'startup-error' } }])
+  })
+
+  it('releases a request when postMessage throws', async () => {
+    const worker = new FakeWorker()
+    worker.postMessage = () => { throw new Error('Cannot clone request') }
+    const client = new CoreClient(worker)
+    await expect(client.status()).rejects.toThrow('Cannot clone request')
+    expect((client as unknown as { pending: Map<number, unknown> }).pending.size).toBe(0)
+  })
+
+  it.each(['error', 'messageerror'] as const)('reports worker %s with a lost reply after startup', async (type) => {
+    const worker = new FakeWorker()
+    const client = new CoreClient(worker)
+    const initial = client.view()
+    worker.reply({ id: worker.sent[0].id, body: { type: 'view', view: { phase: 'signed-out' } } })
+    await expect(initial).resolves.toEqual({ phase: 'signed-out' })
+    const events: CoreEvent[] = []
+    client.subscribe((event) => events.push(event))
+    const pending = client.sendText('conversation', 'message')
+    const result = expect(pending).rejects.toThrow('outcome of any pending action may be unknown')
+    worker.fail(type)
+    await result
+    expect((client as unknown as { pending: Map<number, unknown> }).pending.size).toBe(0)
+    expect(worker.sent).toHaveLength(2)
+    expect(events).toMatchObject([{ type: 'view', view: { phase: 'startup-error' } }])
+  })
+
   it('routes restricted channel creation and invitation through the worker', async () => {
     const worker = new FakeWorker()
     const client = new CoreClient(worker)
