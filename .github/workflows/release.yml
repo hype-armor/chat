@@ -1,23 +1,32 @@
 name: Release
 
-# A merged PR is the release boundary. This repository is pre-production, so
-# each release uses the shared source version plus an immutable PR prerelease
-# identifier (for example, v0.1.0-pr.123).
+# A merged PR can publish a prerelease only after the strict dependency audit.
+# Use the shared source version plus an immutable PR prerelease identifier
+# (for example, v0.1.0-pr.123).
 on:
   pull_request:
     branches: [main]
     types: [closed]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
-  release:
+  dependency-audit:
     if: github.event.pull_request.merged == true
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: dependency-audit
+    if: github.event.pull_request.merged == true
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     env:
       PR_NUMBER: ${{ github.event.pull_request.number }}
