@@ -2,8 +2,8 @@ name: Security
 
 # CI calls this audit before builds on pull requests and main/tag pushes.
 # The daily run also detects new advisories without a new commit.
-# One tool, one configuration: `cargo deny check` reads deny.toml, where every
-# accepted advisory has a reason and a way out.
+# deny.toml is the strict policy. An isolated PR policy can add one temporary
+# advisory exception while leaving the rest of cargo-deny mandatory.
 on:
   workflow_call:
   schedule:
@@ -20,8 +20,19 @@ jobs:
       # Pinned by commit SHA: a moved tag must not be able to run new code
       # here (audit M12).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Select strict or temporary PR-only audit policy (#295)
+        id: policy
+        env:
+          # Reusable workflows see the original caller's event. Closed PRs
+          # invoke Release, not PR validation, and use the strict policy.
+          CHAT_PR_AUDIT_EXCEPTION: >-
+            ${{ github.event_name == 'pull_request' && startsWith(github.workflow_ref, format('{0}/.github/workflows/ci.yml@', github.repository)) &&
+            contains(fromJSON('["opened","synchronize","reopened"]'), github.event.action) }}
+        run: python3 scripts/ci/select-dependency-audit.py
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
           command: check
-          arguments: --all-features
+          arguments: --all-features --locked --config ${{ steps.policy.outputs.config }}
           log-level: warn

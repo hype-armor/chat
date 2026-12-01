@@ -15,7 +15,24 @@ unchanged; see [ADR-0018](adr/0018-pull-based-dev-deployment.md).
 
 Security is a reusable dependency audit within CI. It also runs daily and on
 manual dispatch. Its standalone pull-request trigger is unnecessary because CI
-already calls it. Keep its pinned actions and existing audit policy.
+already calls it. The GitHub prerelease workflow also requires the strict audit
+of the merged commit before it builds or publishes archives.
+
+### Temporary PR-only Rust advisory exception
+
+[Issue #295](https://github.com/hype-armor/chat/issues/295) tracks removal of the
+`RUSTSEC-2026-0620` exception. It applies only to CI when a PR opens, reopens, or
+updates. The lockfile must contain one `curve25519-dalek` entry that matches the
+known crates.io 4.1.3 version, source, and checksum. The checkout must use the
+stable Rust toolchain and unchanged Cargo settings. Legacy override files force
+the strict audit. The advisory identifies stable Rust as a workaround for 4.1.3.
+This exception is not release clearance or a finding about deployed systems.
+
+The audit logs the exception and checks the locked graph with all features.
+Every other advisory and policy check stays mandatory. Main and tag image runs,
+GitHub prereleases, daily audits and manual audits use unchanged `deny.toml`.
+PRs return to strict policy on 2027-01-01 UTC at the latest, unless maintainers
+review and renew the exception. Remove it when the compatible upgrade lands.
 
 GitHub-managed analyses such as the repository's separate CodeQL checks sit
 outside this workflow graph. This refactor does not disable or reorder them.
@@ -109,9 +126,10 @@ python3 scripts/test-ci-graph.py
 git diff --check
 ```
 
-The graph tests require PyYAML (CI pins `6.0.3`). They include negative controls
-for broken gates, early expensive work, skipped checks, publication permissions,
-artifact paths, browser coverage, and declaration drift verification. They do
+The graph tests require Python 3.11 or later and PyYAML (CI pins `6.0.3`). They
+include negative controls for broken gates, early expensive work, skipped checks,
+publication permissions, the temporary PR audit policy, artifact paths, browser
+coverage, and declaration drift verification. They do
 not replace GitHub's workflow execution or integration/browser tests.
 
 Do not run deployment scripts, publish images, or change running services to
