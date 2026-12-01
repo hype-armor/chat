@@ -1,14 +1,26 @@
 #!/usr/bin/env python3
 """Validate fail-fast CI dependencies and retained checks. Requires PyYAML."""
 
+from contextlib import redirect_stdout
 from copy import deepcopy
+from datetime import date
+from io import StringIO
 from pathlib import Path
+import runpy
+from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 
 import yaml
 
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github/workflows"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github/workflows"
+PR_AUDIT_CONDITION = (
+    "${{ github.event_name == 'pull_request' && "
+    "startsWith(github.workflow_ref, format('{0}/.github/workflows/ci.yml@', github.repository)) && "
+    "contains(fromJSON('[\"opened\",\"synchronize\",\"reopened\"]'), github.event.action) }}"
+)
 CHEAP = {"dependency-audit", "build-controls", "helm", "web-checks"}
 EXPENSIVE = (
     "cargo clippy", "cargo test", "cargo build", "cargo install",
@@ -212,10 +224,41 @@ def validate_publication(images, security):
     assert security["permissions"] == {"contents": "read"}
     for job in security["jobs"].values():
         assert job.get("permissions", security["permissions"]) == {"contents": "read"}
-    deny = next(step for step in security["jobs"]["deny"]["steps"]
-                if step.get("uses", "").startswith("EmbarkStudios/cargo-deny-action@"))
-    assert deny["with"]["command"] == "check"
-    assert deny["with"]["arguments"] == "--all-features"
+    assert set(security["jobs"]) == {"deny"}
+    checkout, policy, deny = security["jobs"]["deny"]["steps"]
+    assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+    assert checkout["with"] == {"ref": "${{ github.sha }}"}
+    assert policy["id"] == "policy"
+    assert policy["run"] == "python3 scripts/ci/select-dependency-audit.py"
+    assert policy["env"] == {"CHAT_PR_AUDIT_EXCEPTION": PR_AUDIT_CONDITION}
+    assert deny["uses"] == "EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25"
+    assert deny["with"] == {
+        "command": "check",
+        "arguments": "--all-features --locked --config ${{ steps.policy.outputs.config }}",
+        "log-level": "warn",
+    }
+
+
+def validate_release(release):
+    jobs = release["jobs"]
+    assert set(jobs) == {"dependency-audit", "release"}
+    validate_required_execution(release, set(jobs))
+    assert release["on"] == {"pull_request": {"branches": ["main"], "types": ["closed"]}}
+    assert release["permissions"] == {"contents": "read"}
+    audit = jobs["dependency-audit"]
+    publish = jobs["release"]
+    merged = "github.event.pull_request.merged == true"
+    assert audit == {
+        "if": merged,
+        "uses": "./.github/workflows/security.yml",
+        "permissions": {"contents": "read"},
+    }
+    assert publish["if"] == merged
+    assert dependencies(publish) == {"dependency-audit"}, "Prereleases must wait for audit"
+    assert publish["permissions"] == {"contents": "write"}
+    checkout = publish["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "${{ github.sha }}", "Audit and release must use the same SHA"
 
 
 def validate_activity(workflow):
@@ -247,9 +290,9 @@ class GraphTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # BaseLoader keeps the YAML key `on` and quoted environment scalars intact.
-        cls.workflow, cls.images, cls.security = (
+        cls.workflow, cls.images, cls.security, cls.release = (
             yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
-            for name in ("ci.yml", "images.yml", "security.yml")
+            for name in ("ci.yml", "images.yml", "security.yml", "release.yml")
         )
 
     def test_current_graph(self):
@@ -257,6 +300,7 @@ class GraphTests(unittest.TestCase):
 
     def test_current_publication_and_audit(self):
         validate_publication(self.images, self.security)
+        validate_release(self.release)
 
     def rejected(self, change):
         workflow = deepcopy(self.workflow)
@@ -361,8 +405,36 @@ class GraphTests(unittest.TestCase):
     def test_security_validation_cannot_fail_softly(self):
         self.rejected_publication(lambda _, security: security["jobs"]["deny"].update(
             {"continue-on-error": "true"}))
-        self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][1].update(
+        self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][-1].update(
             {"continue-on-error": "true"}))
+
+    def test_audit_exception_requires_the_pr_validation_event(self):
+        for condition in (
+            "true",
+            "${{ github.event_name == 'pull_request' }}",
+            PR_AUDIT_CONDITION.replace('"reopened"', '"closed"'),
+        ):
+            with self.subTest(condition=condition):
+                self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][1]["env"].update(
+                    CHAT_PR_AUDIT_EXCEPTION=condition))
+
+    def test_audit_checks_cannot_use_an_unlocked_or_reduced_graph(self):
+        for arguments in ("--all-features", "--locked --exclude curve25519-dalek"):
+            with self.subTest(arguments=arguments):
+                self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][-1]["with"].update(
+                    arguments=arguments))
+
+    def test_prerelease_cannot_bypass_strict_audit(self):
+        for change in (
+            lambda r: r["jobs"]["release"].pop("needs"),
+            lambda r: r["jobs"]["release"].update({"if": "always()"}),
+            lambda r: r["jobs"]["release"]["steps"][0]["with"].update(ref="main"),
+            lambda r: r["jobs"]["dependency-audit"].update({"continue-on-error": "true"}),
+        ):
+            release = deepcopy(self.release)
+            change(release)
+            with self.assertRaises(AssertionError):
+                validate_release(release)
 
     def test_image_build_missing_validation(self):
         self.rejected_publication(lambda images, _: images["jobs"]["build"].pop("needs"))
@@ -384,6 +456,98 @@ class GraphTests(unittest.TestCase):
         for trigger in ("schedule", "workflow_dispatch", "workflow_call"):
             with self.subTest(trigger=trigger):
                 self.rejected_publication(lambda _, security: security["on"].pop(trigger))
+
+
+class AuditPolicyTests(unittest.TestCase):
+    registry = "registry+https://github.com/rust-lang/crates.io-index"
+    checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+    before_expiry = date(2026, 12, 31)
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name)
+        self.strict = self.workspace / "deny.toml"
+        self.strict.write_bytes((ROOT / "deny.toml").read_bytes())
+        self.toolchain = self.workspace / "rust-toolchain.toml"
+        self.toolchain.write_text('[toolchain]\nchannel = "stable"\n')
+        self.cargo_config = self.workspace / ".cargo/config.toml"
+        self.cargo_config.parent.mkdir()
+        self.cargo_config.write_text(
+            "[target.wasm32-unknown-unknown]\n"
+            "rustflags = ['--cfg', 'getrandom_backend=\"wasm_js\"']\n"
+        )
+        self.lock = self.workspace / "Cargo.lock"
+        self.lock_versions(("4.1.3", self.registry))
+        self.select = runpy.run_path(str(ROOT / "scripts/ci/select-dependency-audit.py"))["select_policy"]
+
+    def lock_versions(self, *versions):
+        self.lock.write_text(
+            'version = 4\n\n[[package]]\nname = "other"\nversion = "1.0.0"\n' + "".join(
+                f'\n[[package]]\nname = "curve25519-dalek"\nversion = "{version}"\n'
+                f'source = "{source}"\nchecksum = "{self.checksum}"\n'
+                for version, source in versions
+            )
+        )
+
+    def test_pr_policy_adds_only_the_reviewed_advisory_and_logs_it(self):
+        baseline = self.strict.read_bytes()
+        warning = StringIO()
+        with redirect_stdout(warning):
+            selected = self.select(self.workspace, True, self.before_expiry)
+        self.assertNotEqual(selected, self.strict)
+        self.assertEqual(self.strict.read_bytes(), baseline)
+        policy = tomllib.loads(selected.read_text())
+        exception = policy["advisories"]["ignore"].pop(0)
+        self.assertEqual(exception["id"], "RUSTSEC-2026-0620")
+        self.assertIn("#295", exception["reason"])
+        self.assertEqual(policy, tomllib.loads(baseline.decode()))
+        for text in ("::warning", "RUSTSEC-2026-0620", "4.1.3", "2027-01-01", "#295"):
+            self.assertIn(text, warning.getvalue())
+
+    def test_release_and_expired_pr_are_strict(self):
+        self.assertEqual(self.select(self.workspace, False, self.before_expiry), self.strict)
+        self.assertEqual(self.select(self.workspace, True, date(2027, 1, 1)), self.strict)
+        self.assertFalse((self.workspace / ".deny-pr-audit.toml").exists())
+
+    def test_changed_lock_or_nightly_is_strict(self):
+        for versions in ((), (("5.1.0", self.registry),), (("4.1.2", self.registry),),
+                         (("4.1.3", "git+https://example.test/dalek"),),
+                         (("4.1.3", self.registry), ("5.0.0", self.registry))):
+            with self.subTest(versions=versions):
+                self.lock_versions(*versions)
+                self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+        self.lock_versions(("4.1.3", self.registry))
+        self.lock.write_text(self.lock.read_text().replace(self.checksum, "0" * 64))
+        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+        self.lock_versions(("4.1.3", self.registry))
+        self.toolchain.write_text('[toolchain]\nchannel = "nightly"\n')
+        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+
+    def test_legacy_toolchain_and_cargo_files_are_strict(self):
+        for name, text in (("rust-toolchain", "nightly\n"),
+                           (".cargo/config", '[env]\nRUSTC_BOOTSTRAP = "1"\n')):
+            with self.subTest(name=name):
+                override = self.workspace / name
+                override.write_text(text)
+                self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+                override.unlink()
+
+    def test_changed_cargo_source_is_strict(self):
+        self.cargo_config.write_text(self.cargo_config.read_text() +
+                                     '\n[source.crates-io]\nreplace-with = "test-mirror"\n')
+        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+
+    def test_malformed_lock_and_global_advisory_ignore_fail_closed(self):
+        self.lock.write_text("[[bad TOML\n")
+        with self.assertRaises(tomllib.TOMLDecodeError):
+            self.select(self.workspace, True, self.before_expiry)
+        self.strict.write_text(self.strict.read_text().replace(
+            "ignore = [", 'ignore = ["RUSTSEC-2026-0620",', 1,
+        ))
+        with self.assertRaisesRegex(SystemExit, "must not be ignored by the strict audit"):
+            self.select(self.workspace, False, self.before_expiry)
+        self.assertFalse((self.workspace / ".deny-pr-audit.toml").exists())
 
 
 class ActivityGraphTests(unittest.TestCase):
