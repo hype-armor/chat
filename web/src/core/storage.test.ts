@@ -8,7 +8,7 @@ type Request = {
   onerror: (() => void) | null
 }
 
-function database() {
+function database(add?: (value?: unknown) => Request) {
   const transactions: ReturnType<typeof transaction>[] = []
   function transaction() {
     const requests: Request[] = []
@@ -24,7 +24,7 @@ function database() {
       error: null as DOMException | null,
       oncomplete: null as (() => void) | null,
       onabort: null as (() => void) | null,
-      objectStore: () => ({ put: operation, add: operation, delete: operation, clear: operation, get: operation }),
+      objectStore: () => ({ put: operation, add: add ?? operation, delete: operation, clear: operation, get: operation }),
       succeed() { for (const req of requests) req.onsuccess?.() },
       commit() { this.oncomplete?.() },
       abort() { this.error = new DOMException('Aborted', 'AbortError'); this.onabort?.() },
@@ -117,6 +117,29 @@ async function finishRead(tx: ReturnType<typeof recoveryDatabase>['transactions'
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('locates a CryptoKey clone failure at the existing IndexedDB add operation', async () => {
+  const cloneFailure = new DOMException('Test clone failure', 'DataCloneError')
+  const add = vi.fn(() => { throw cloneFailure })
+  const { db, transactions } = database(add)
+  const opening: Request = { result: db, error: null, onsuccess: null, onerror: null }
+  vi.stubGlobal('indexedDB', { open: () => opening })
+  const report = vi.fn()
+  const failed = expect(SecureStore.open(report)).rejects.toBe(cloneFailure)
+  opening.onsuccess?.()
+  await vi.waitFor(() => expect(transactions).toHaveLength(1))
+  transactions[0].succeed()
+  await vi.waitFor(() => expect(transactions).toHaveLength(2))
+  transactions[1].succeed()
+  await failed
+  expect(db.close).toHaveBeenCalledOnce()
+  expect(add).toHaveBeenCalledOnce()
+  expect(add).toHaveBeenCalledWith(expect.objectContaining({ extractable: false }), 'storage')
+  expect(report.mock.calls.flat()).toEqual([
+    'storage.open-db', 'storage.read-key', 'storage.generate-key', 'storage.begin-key-write',
+    'storage.recheck-key', 'storage.add-key',
+  ])
+})
 
 describe('SecureStore connection recovery', () => {
   async function recoveredStore(persistedKey?: CryptoKey) {

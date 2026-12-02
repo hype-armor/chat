@@ -47,6 +47,15 @@ export type AtomicStorageMutation =
   | { store: 'kv'; name: string; value: Uint8Array | undefined }
   | { store: 'files'; name: string; value: Blob | undefined }
 
+export type StorageOpenStage =
+  | 'storage.open-db'
+  | 'storage.read-key'
+  | 'storage.generate-key'
+  | 'storage.begin-key-write'
+  | 'storage.recheck-key'
+  | 'storage.add-key'
+  | 'storage.commit-key-write'
+
 export class SecureStore {
   private reconnecting?: Promise<IDBDatabase>
 
@@ -106,24 +115,31 @@ export class SecureStore {
     }
   }
 
-  static async open(): Promise<SecureStore> {
+  static async open(onStage?: (stage: StorageOpenStage) => void): Promise<SecureStore> {
+    onStage?.('storage.open-db')
     const db = await openDb()
     try {
+      onStage?.('storage.read-key')
       const tx = db.transaction('keys', 'readonly')
       let key = (await request(tx.objectStore('keys').get('storage'))) as CryptoKey | undefined
       if (!key) {
         // Key generation must finish before the transaction starts. Concurrent
         // openers serialize their read and conditional add in this transaction.
+        onStage?.('storage.generate-key')
         const candidate = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+        onStage?.('storage.begin-key-write')
         const creating = db.transaction('keys', 'readwrite')
         const done = committed(creating)
         try {
+          onStage?.('storage.recheck-key')
           const keys = creating.objectStore('keys')
           key = (await request(keys.get('storage'))) as CryptoKey | undefined
           if (!key) {
+            onStage?.('storage.add-key')
             await request(keys.add(candidate, 'storage'))
             key = candidate
           }
+          onStage?.('storage.commit-key-write')
           await done
         } catch (error) {
           try { creating.abort() } catch { /* Already finished or aborted. */ }

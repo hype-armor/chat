@@ -37,8 +37,8 @@ jobs:
           mkdir -p web/src/core/pkg
           cp scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/
           pnpm typecheck
-      - name: Check the worker client and PWA logic
-        run: pnpm --filter web exec vitest run src/core/client.test.ts src/pwa.test.ts --maxWorkers=2
+      - name: Check the worker client, secure storage, and PWA logic
+        run: pnpm --filter web exec vitest run src/core/client.test.ts src/core/storage.test.ts src/pwa.test.ts --maxWorkers=2
 
   web-assets:
     needs: checks
@@ -47,6 +47,7 @@ jobs:
     env:
       VITE_EXPERIMENTAL_GROUP_TOPICS: 'false'
       VITE_EXPERIMENTAL_RESTRICTED_CHANNELS: 'false'
+      VITE_IOS_STARTUP_DIAGNOSTICS: 'true'
     steps:
       - uses: actions/checkout@v4
         with:

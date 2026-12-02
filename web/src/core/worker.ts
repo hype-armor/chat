@@ -8,6 +8,7 @@ import type { MediaTransformOptions } from './media'
 import { holdChatStorage } from './tab-ownership'
 
 const groupTopics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true'
+const iosStartupDiagnostics = import.meta.env.VITE_IOS_STARTUP_DIAGNOSTICS === 'true'
 const emit = (event: CoreEvent) => self.postMessage({ id: 0, event })
 
 async function startEngine(): Promise<Engine> {
@@ -15,7 +16,37 @@ async function startEngine(): Promise<Engine> {
     restrictedChannels: import.meta.env.VITE_EXPERIMENTAL_RESTRICTED_CHANNELS === 'true',
     groupTopics,
   })
-  await engine.start()
+  if (!iosStartupDiagnostics) {
+    await engine.start()
+    return engine
+  }
+
+  // The smoke build runs the synthetic probe after real WASM init, but before
+  // secure storage. A passing probe cannot resolve the engine startup promise.
+  let stage = 'wasm.init'
+  let probe = 'not run'
+  try {
+    await engine.start({
+      wasmReady: () => {
+        stage = 'wasm.mls-probe'
+        let passed = false
+        try {
+          const version = core_version()
+          passed = self_test()
+          probe = `${passed ? 'passed' : 'failed'} (Rust ${version})`
+        } catch {
+          probe = 'threw'
+        }
+        if (!passed) throw new Error('Synthetic MLS probe did not pass')
+      },
+      stage: (next) => { stage = next },
+    })
+  } catch (error) {
+    // Report only fixed labels. Never forward database or exception contents.
+    const safeNames = ['AbortError', 'DataCloneError', 'InvalidStateError', 'NotAllowedError', 'QuotaExceededError', 'SecurityError', 'UnknownError']
+    const name = error instanceof DOMException && safeNames.includes(error.name) ? error.name : 'Error'
+    throw new Error(`iOS startup failed at ${stage} (${name}); isolated WASM/MLS: ${probe}`)
+  }
   return engine
 }
 

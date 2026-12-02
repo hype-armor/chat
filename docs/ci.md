@@ -72,8 +72,11 @@ It does not use a server, account, or signing secret.
 
 The test opens the existing Diagnostics screen. It requires the worker to
 report a Rust core version and a passing synthetic MLS self-test from WASM.
-Launching the app alone is not a pass. The `capacitor-ios-smoke` artifact
-retains simulator logs, the XCTest result bundle, and screenshots when available.
+The smoke build also runs a synthetic MLS probe after WASM loads but before
+secure storage opens. If startup fails, Diagnostics reports the probe result,
+the failing stage, and a safe error name. A probe pass does not replace the
+full worker test. The `capacitor-ios-smoke` artifact retains simulator logs,
+the XCTest result bundle, and screenshots when available.
 This test does not establish iPhone storage, background, push, or call behavior.
 A successful run does not select an architecture or authorize distribution.
 

@@ -136,7 +136,7 @@ import {
 import { type MediaTransformOptions, frameTransform } from './media'
 import { CALL_KINDS, type CallEnd, type CallRecord, GIVE_UP_MS, STALE_OFFER_MS, callNotice, isMissedCallNotice, safeSignalText } from './calls'
 import { acceptsGroupInfo, designatedCommitter, isGroupView, parseAdmins } from './roles'
-import { SecureStore } from './storage'
+import { SecureStore, type StorageOpenStage } from './storage'
 import { TypingClock, TypingLeases, TYPING_REFRESH_MS, TYPING_TTL_MS } from './typing'
 import { buildReplyLookup, hashHex, replyPreview, validContentHash, validReplyId } from './replies'
 
@@ -554,7 +554,10 @@ export class Engine {
 
   constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean } = {}) {}
 
-  async start() {
+  async start(diagnostics?: {
+    wasmReady: () => void
+    stage: (stage: StorageOpenStage | 'engine.read-account' | 'engine.read-core' | 'engine.restore') => void
+  }) {
     this.starting = true
     // Back on the network: reconnect now rather than after the back-off.
     self.addEventListener('online', () => {
@@ -565,10 +568,14 @@ export class Engine {
       this.connect()
     })
     await init()
-    this.store = await SecureStore.open()
+    diagnostics?.wasmReady()
+    this.store = await SecureStore.open(diagnostics?.stage)
+    diagnostics?.stage('engine.read-account')
     this.account = await this.store.getJson<Account>('account')
+    diagnostics?.stage('engine.read-core')
     const snapshot = await this.store.getBytes('core')
     if (this.account && snapshot) {
+      diagnostics?.stage('engine.restore')
       this.core = CoreClient.restore(snapshot)
       this.state = { ...emptyState(), ...(await this.store.getJson<State>('app')) }
       this.recent = new RecentIds(this.state.seen)

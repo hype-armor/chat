@@ -38,7 +38,7 @@ final class WorkerSmokeTests: XCTestCase {
             return XCTFail("Worker did not report a WASM self-test result within 30 seconds.")
         }
         guard passed.exists else {
-            return XCTFail("Worker reported a WASM failure: \(failed.label)")
+            return XCTFail("Full worker smoke failed: \(failed.label)")
         }
         XCTAssertTrue(web.staticTexts["MLS self-test"].exists)
         XCTAssertTrue(web.staticTexts["Core version"].exists)
