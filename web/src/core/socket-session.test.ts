@@ -60,6 +60,70 @@ afterEach(() => {
 })
 
 describe('socket and account session isolation', () => {
+  it('does not stage a second removal after an earlier reply is lost', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    const member = 'aa'.repeat(16)
+    const first = '44'.repeat(16)
+    const second = '55'.repeat(16)
+    engine['requireAdmin'] = vi.fn(() => ({ peers: [member] })) as unknown as Engine['requireAdmin']
+    const removeMembers = vi.fn(() => ({ commitHash: new Uint8Array([1]), commit: new Uint8Array([2]) }))
+    engine['core'] = { removeMembers } as unknown as NonNullable<Engine['core']>
+    engine['recipients'] = vi.fn(() => [])
+    engine['withoutAccounts'] = vi.fn(() => [])
+    let release!: () => void
+    const barrier = new Promise<void>((resolve) => { release = resolve })
+    engine['flushOutbox'] = vi.fn(async () => { await barrier })
+    engine['sendCommit'] = vi.fn(async (pending) => {
+      engine['state'].pendingCommit = pending
+      return 'lost' as const
+    })
+    const one = engine.removeMember(first, member)
+    const two = engine.removeMember(second, member)
+    const oneResult = expect(one).rejects.toThrow('Connection lost')
+    const twoResult = expect(two).rejects.toThrow('Still finishing an earlier group change')
+    release()
+    await Promise.all([oneResult, twoResult])
+    expect(removeMembers).toHaveBeenCalledOnce()
+    expect(engine['sendCommit']).toHaveBeenCalledOnce()
+    expect(engine['state'].pendingCommit?.conversationId).toBe(first)
+  })
+
+  it('does not stage a removal when the session ends during its flush', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    const member = 'aa'.repeat(16)
+    engine['requireAdmin'] = vi.fn(() => ({ peers: [member] })) as unknown as Engine['requireAdmin']
+    const removeMembers = vi.fn()
+    engine['core'] = { removeMembers } as unknown as NonNullable<Engine['core']>
+    let release!: () => void
+    let entered!: () => void
+    const barrier = new Promise<void>((resolve) => { release = resolve })
+    const flushing = new Promise<void>((resolve) => { entered = resolve })
+    engine['flushOutbox'] = vi.fn(async () => { entered(); await barrier })
+    const removal = engine.removeMember('44'.repeat(16), member)
+    const rejected = expect(removal).rejects.toThrow('The account session ended')
+    await flushing
+    engine['endingSession'] = true
+    release()
+    await rejected
+    expect(removeMembers).not.toHaveBeenCalled()
+  })
+
+  it('checks current group authorization again before staging a removal', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    const member = 'aa'.repeat(16)
+    engine['requireAdmin'] = vi.fn()
+      .mockReturnValueOnce({ peers: [member] })
+      .mockImplementationOnce(() => { throw new Error('Only group admins can do that') })
+    const removeMembers = vi.fn()
+    engine['core'] = { removeMembers } as unknown as NonNullable<Engine['core']>
+    engine['flushOutbox'] = vi.fn(async () => {})
+    await expect(engine.removeMember('44'.repeat(16), member)).rejects.toThrow('Only group admins')
+    expect(removeMembers).not.toHaveBeenCalled()
+  })
+
   it('preserves the account on an authentication timeout and retries the socket', async () => {
     const engine = setup()
     engine['connect']()
