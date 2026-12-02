@@ -46,6 +46,75 @@ function setup() {
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
 
 describe('directory reconciliation snapshots', () => {
+  it('keeps syncs serialized within one session', async () => {
+    const { engine } = setup()
+    const started = deferred<void>(), response = deferred<Awaited<ReturnType<typeof api.devices>>>()
+    const run = vi.spyOn(engine, 'runSync')
+    vi.mocked(api.devices).mockImplementationOnce(async () => { started.resolve(); return response.promise })
+    const first = engine['syncOwnDevices']()
+    await started.promise
+    const second = engine['syncOwnDevices']()
+    for (let i = 0; i < 10; i++) await Promise.resolve()
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(api.devices).toHaveBeenCalledTimes(1)
+    response.resolve({ devices: [{ device_id: myDevice, current: true, added_on: '', last_seen_on: null }] })
+    await Promise.all([first, second])
+    expect(api.devices).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears a scheduled sync on sign-out', async () => {
+    vi.useFakeTimers()
+    const { engine } = setup()
+    const sync = vi.spyOn(engine, 'syncOwnDevices')
+    engine['syncTimer'] = setTimeout(() => void engine['syncOwnDevices'](), 500)
+    await engine['signOut']('signed out')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('does not schedule a sync while sign-out is clearing storage', async () => {
+    vi.useFakeTimers()
+    const { engine } = setup()
+    const started = deferred<void>(), cleared = deferred<void>()
+    engine['store'].clear = async () => { started.resolve(); await cleared.promise }
+    const signOut = engine['signOut']('signed out')
+    await started.promise
+    Engine.prototype['scheduleSync'].call(engine)
+    cleared.resolve()
+    await signOut
+    engine['endingSession'] = false
+    const sync = vi.spyOn(engine, 'syncOwnDevices')
+    await vi.advanceTimersByTimeAsync(500)
+    expect(sync).not.toHaveBeenCalled()
+  })
+
+  it.each(['own', 'peer'] as const)('detaches a stalled %s directory sync on sign-out', async (stage) => {
+    const { engine, directory } = setup()
+    const oldCore = engine['core']!
+    const started = deferred<void>()
+    const ownResponse = deferred<Awaited<ReturnType<typeof api.devices>>>()
+    const peerResponse = deferred<Awaited<ReturnType<typeof api.devicesOf>>>()
+    if (stage === 'own') vi.mocked(api.devices).mockImplementationOnce(async () => { started.resolve(); return ownResponse.promise })
+    else directory.mockImplementationOnce(async () => { started.resolve(); return peerResponse.promise })
+    const oldSync = engine['syncOwnDevices']()
+    await started.promise
+    const queuedOldSync = engine['syncOwnDevices']()
+    await engine['signOut']('signed out')
+    engine['account'] = { accountId: bob, deviceId: bobDevice, username: 'bob', displayName: 'Bob', token: 'new-token' }
+    engine['core'] = oldCore
+    engine['connection'] = 'online'
+    engine['endingSession'] = false
+    vi.mocked(api.devices).mockResolvedValue({ devices: [{ device_id: bobDevice, current: true, added_on: '', last_seen_on: null }] })
+    await engine['syncOwnDevices']()
+    expect(engine['state'].myDevices).toEqual([bobDevice])
+    const callsBeforeOldReply = vi.mocked(api.devices).mock.calls.length
+    ownResponse.resolve({ devices: [{ device_id: myDevice, current: true, added_on: '', last_seen_on: null }] })
+    peerResponse.resolve({ devices: {} })
+    await Promise.all([oldSync, queuedOldSync])
+    expect(engine['state'].myDevices).toEqual([bobDevice])
+    expect(vi.mocked(api.devices)).toHaveBeenCalledTimes(callsBeforeOldReply)
+  })
+
   it.each(['conversation', 'member'] as const)('does not remove an unqueried new %s after a delayed directory response', async (change) => {
     const { engine, rosters, addRoom, directory, removeMembers } = setup()
     const started = deferred<void>(), response = deferred<Awaited<ReturnType<typeof api.devicesOf>>>()
