@@ -26,6 +26,7 @@ export default defineConfig({
     'restricted-channels.fixture.spec.ts',
     'details-priority.spec.ts',
     'storage-usage.fixture.spec.ts',
+    'linked-device-removal.fixture.spec.ts',
     'gif-fixture.spec.ts',
     'image-viewer.fixture.spec.ts',
     'permissions.fixture.spec.ts',
