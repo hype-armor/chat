@@ -106,6 +106,25 @@ backing, entitlement or access-group behavior on a signed build, or recovery
 after lock, reboot, or reinstall. The native probe and the full worker test
 have separate XCTest results. A Keychain pass cannot pass the full worker test.
 
+The synthetic composition gate is a third XCTest with a separate result. It
+builds a dedicated Vite entry, starts the real engine and WASM/MLS in a worker,
+and uses the real `SecureStore` with a separate IndexedDB database. This worker
+has no app command router or account inputs. The native simulator build adds a
+page relay that permits only fixed public fixture bytes and record names. It
+checks the view, main frame, origin, URL and navigation state before dispatch.
+The relay does not authenticate the worker or protect plaintext from same-page
+code. It must not handle real chat data. No key bytes cross the relay.
+
+The native fixture uses a run-specific Keychain item and AES-GCM. Its authenticated
+data binds the format version, store, record name and key generation. XCTest
+requires a committed record, process termination, readback on a fresh launch,
+tamper and record-substitution rejection, and missing-key failure with no
+replacement or fallback. It also probes revocation after a denied navigation.
+This does not establish rollback protection. The ordinary web bundle and unsigned
+worker app do not include the fixture assets. The native relay requires both the
+simulator build flag and an explicit launch mode. None of these results authorize
+production storage changes, device signing, or distribution.
+
 ## Stages
 
 1. **Cheap validation:** dependency audit, Rust formatting, workflow graph tests,

@@ -70,6 +70,11 @@ jobs:
           pnpm build
           test -s web/dist/index.html
           find web/dist -type f -name '*.wasm' -size +0c -print | grep '\.wasm$'
+          if grep -aRlE 'chatSyntheticComposition|chat-ios-synthetic-composition-v1' web/dist/; then
+            exit 1
+          else
+            test "$?" = 1
+          fi
       - name: Upload only the built web assets
         uses: actions/upload-artifact@v4
         with:
@@ -77,6 +82,27 @@ jobs:
           path: web/dist/
           if-no-files-found: error
           overwrite: true
+          retention-days: 3
+
+      # A fixture build failure must not prevent the baseline tests. The
+      # simulator gate fails if the composition artifact or test is missing.
+      - name: Build and check the separate synthetic composition assets
+        id: composition
+        continue-on-error: true
+        run: |
+          pnpm --filter web exec tsc --noEmit -p tsconfig.ios-composition.json
+          pnpm --filter web exec vite build --config vite.ios-composition.config.ts
+          test -s web/dist-ios-composition/index.html
+          find web/dist-ios-composition -type f -name '*.wasm' -size +0c -print | grep '\.wasm$'
+          grep -aRl 'chatSyntheticComposition' web/dist-ios-composition/assets/
+      - name: Upload the synthetic-only web assets
+        if: ${{ steps.composition.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacitor-ios-composition-assets
+          path: web/dist-ios-composition/
+          if-no-files-found: error
           retention-days: 3
 
   simulator:
@@ -97,11 +123,16 @@ jobs:
         with:
           name: capacitor-ios-web-assets
           path: web/dist
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: capacitor-ios-composition-assets
+          path: web/dist-ios-composition
       - name: Install XcodeGen
         run: |
           brew install xcodegen
           xcodegen --version
-      - name: Run the unsigned worker smoke and Xcode-default simulator Keychain probe
+      - name: Run the unsigned worker, isolated Keychain, and synthetic composition gates
         run: bash scripts/ios-smoke/run-simulator.sh
       - name: Retain simulator logs, screenshots, and test results
         if: ${{ always() }}

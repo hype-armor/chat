@@ -23,8 +23,8 @@ function committed(tx: IDBTransaction): Promise<void> {
   })
 }
 
-function openDb(): Promise<IDBDatabase> {
-  const req = indexedDB.open(DB_NAME, 2)
+function openDb(name = DB_NAME): Promise<IDBDatabase> {
+  const req = indexedDB.open(name, 2)
   req.onupgradeneeded = () => {
     for (const name of STORES) {
       if (!req.result.objectStoreNames.contains(name)) req.result.createObjectStore(name)
@@ -56,12 +56,17 @@ export type StorageOpenStage =
   | 'storage.add-key'
   | 'storage.commit-key-write'
 
+export interface RecordCipher {
+  seal(name: string, value: Uint8Array): Promise<Uint8Array>
+  open(name: string, sealed: Uint8Array): Promise<Uint8Array>
+}
+
 export class SecureStore {
   private reconnecting?: Promise<IDBDatabase>
 
   private constructor(
     private db: IDBDatabase,
-    private readonly key: CryptoKey,
+    private readonly key: CryptoKey | RecordCipher,
   ) {
     this.watchConnection(db)
   }
@@ -72,6 +77,8 @@ export class SecureStore {
 
   private reconnect(): Promise<IDBDatabase> {
     if (this.reconnecting) return this.reconnecting
+    const currentKey = this.key
+    if ('seal' in currentKey) throw new Error('Cannot reconnect an external cipher store')
     this.reconnecting = (async () => {
       const db = await openDb()
       this.watchConnection(db)
@@ -83,7 +90,7 @@ export class SecureStore {
         // CryptoKey objects cannot be compared by identity after an IDB read.
         const iv = crypto.getRandomValues(new Uint8Array(12))
         const probe = crypto.getRandomValues(new Uint8Array(32))
-        const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, probe)
+        const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, currentKey, probe)
         let opened: Uint8Array
         try {
           opened = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, sealed))
@@ -110,6 +117,7 @@ export class SecureStore {
     } catch (error) {
       if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error
       // Retry creation once. Never replay a transaction that already started.
+      if ('seal' in this.key) throw error
       const current = this.db === db ? await this.reconnect() : this.db
       return current.transaction(stores, mode)
     }
@@ -154,11 +162,17 @@ export class SecureStore {
     }
   }
 
+  static async openIsolated(name: string, cipher: RecordCipher): Promise<SecureStore> {
+    if (!name || name === DB_NAME) throw new Error('External cipher requires a separate database')
+    return new SecureStore(await openDb(name), cipher)
+  }
+
   async getBytes(name: string): Promise<Uint8Array | undefined> {
     const sealed = (await request((await this.transaction('kv', 'readonly')).objectStore('kv').get(name))) as
       | Uint8Array
       | undefined
     if (!sealed) return undefined
+    if ('seal' in this.key) return this.key.open(name, sealed)
     const iv = sealed.slice(0, 12)
     return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, this.key, sealed.slice(12)))
   }
@@ -172,7 +186,7 @@ export class SecureStore {
   async updateBatch(entries: readonly (readonly [string, Uint8Array | undefined])[]): Promise<void> {
     if (new Set(entries.map(([name]) => name)).size !== entries.length) throw new Error('Duplicate storage key in batch')
     if (!entries.length) return
-    const sealed = await Promise.all(entries.map(async ([name, value]) => [name, value === undefined ? undefined : await this.seal(value)] as const))
+    const sealed = await Promise.all(entries.map(async ([name, value]) => [name, value === undefined ? undefined : await this.seal(name, value)] as const))
     const tx = await this.transaction('kv', 'readwrite')
     const done = committed(tx)
     try {
@@ -224,7 +238,7 @@ export class SecureStore {
     const prepared = await Promise.all(mutations.map(async mutation => ({
       store: mutation.store, name: mutation.name,
       value: mutation.value === undefined ? undefined : mutation.store === 'kv'
-        ? await this.seal(new Uint8Array(mutation.value as Uint8Array))
+        ? await this.seal(mutation.name, new Uint8Array(mutation.value as Uint8Array))
         : await (mutation.value as Blob).arrayBuffer(),
     })))
     const stores = Array.from(new Set(['keys', ...prepared.map(mutation => mutation.store)]))
@@ -251,7 +265,8 @@ export class SecureStore {
     }
   }
 
-  private async seal(value: Uint8Array): Promise<Uint8Array> {
+  private async seal(name: string, value: Uint8Array): Promise<Uint8Array> {
+    if ('seal' in this.key) return this.key.seal(name, value)
     const iv = crypto.getRandomValues(new Uint8Array(12))
     const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, plain(value)))
     const sealed = new Uint8Array(12 + ct.length)
@@ -261,7 +276,7 @@ export class SecureStore {
   }
 
   async putBytes(name: string, value: Uint8Array): Promise<void> {
-    const sealed = await this.seal(value)
+    const sealed = await this.seal(name, value)
     const tx = await this.transaction('kv', 'readwrite')
     const done = committed(tx)
     // Request success is not acceptance: the transaction can still abort.

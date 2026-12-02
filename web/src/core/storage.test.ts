@@ -34,6 +34,46 @@ function database(add?: (value?: unknown) => Request) {
   return { db, transactions }
 }
 
+describe('isolated record cipher', () => {
+  it('cannot open the normal database', async () => {
+    await expect(SecureStore.openIsolated('chat', { seal: vi.fn(), open: vi.fn() })).rejects.toThrow('separate database')
+  })
+
+  it('seals by record before starting the write transaction and opens by the same record', async () => {
+    const { db, transactions } = database()
+    const plaintext = Uint8Array.of(1, 2)
+    const ciphertext = Uint8Array.of(3, 4)
+    const cipher = {
+      seal: vi.fn(async () => { expect(transactions).toHaveLength(0); return ciphertext }),
+      open: vi.fn(async () => plaintext),
+    }
+    const store = Reflect.construct(SecureStore, [db, cipher]) as SecureStore
+    const write = store.putBytes('fixture', plaintext)
+    await vi.waitFor(() => expect(transactions).toHaveLength(1))
+    expect(cipher.seal).toHaveBeenCalledWith('fixture', plaintext)
+    expect(transactions[0].values).toEqual([ciphertext])
+    transactions[0].succeed()
+    transactions[0].commit()
+    await write
+    const read = store.getBytes('fixture')
+    await vi.waitFor(() => expect(transactions).toHaveLength(2))
+    transactions[1].requests[0].result = ciphertext
+    transactions[1].succeed()
+    expect(await read).toEqual(plaintext)
+    expect(cipher.open).toHaveBeenCalledWith('fixture', ciphertext)
+  })
+
+  it('does not open a write transaction when the cipher refuses to seal', async () => {
+    const { db, transactions } = database()
+    const store = Reflect.construct(SecureStore, [db, {
+      seal: async () => { throw new Error('missing key') },
+      open: vi.fn(),
+    }]) as SecureStore
+    await expect(store.putBytes('fixture', Uint8Array.of(1))).rejects.toThrow('missing key')
+    expect(transactions).toHaveLength(0)
+  })
+})
+
 async function setup() {
   const { db, transactions } = database()
   const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])

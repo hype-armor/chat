@@ -31,6 +31,14 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
+        #if targetEnvironment(simulator) && CHAT_SYNTHETIC_COMPOSITION
+        if let composition = CompositionViewController.makeIfRequested() {
+            window.rootViewController = composition
+            self.window = window
+            window.makeKeyAndVisible()
+            return true
+        }
+        #endif
         #if targetEnvironment(simulator)
         if let probe = KeychainProbeViewController.makeIfRequested() {
             window.rootViewController = probe

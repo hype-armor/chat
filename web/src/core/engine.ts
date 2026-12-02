@@ -552,7 +552,11 @@ export class Engine {
   /** Hide pending topic mutations from all summary reads until the batch succeeds. */
   private pendingTopicViews = new Map<string, { topic: GroupTopic | undefined; accountId: string; epoch: number }>()
 
-  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean } = {}) {}
+  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: {
+    groupTopics?: boolean
+    restrictedChannels?: boolean
+    openStore?: () => Promise<SecureStore>
+  } = {}) {}
 
   async start(diagnostics?: {
     wasmReady: () => void
@@ -569,7 +573,7 @@ export class Engine {
     })
     await init()
     diagnostics?.wasmReady()
-    this.store = await SecureStore.open(diagnostics?.stage)
+    this.store = await (this.options.openStore?.() ?? SecureStore.open(diagnostics?.stage))
     diagnostics?.stage('engine.read-account')
     this.account = await this.store.getJson<Account>('account')
     diagnostics?.stage('engine.read-core')

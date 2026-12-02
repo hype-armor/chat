@@ -12,3 +12,4 @@ node_modules
 /.bot-integration-*/
 /.bot-world-integration-*/
 /web/navigation-diagnostic/
+/web/dist-ios-composition/
