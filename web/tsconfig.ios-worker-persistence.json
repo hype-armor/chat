@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": { "tsBuildInfoFile": "./node_modules/.tmp/ios-worker-persistence.tsbuildinfo" },
+  "include": ["src", "ios-worker-persistence"]
+}

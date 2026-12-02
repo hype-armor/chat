@@ -13,3 +13,4 @@ node_modules
 /.bot-world-integration-*/
 /web/navigation-diagnostic/
 /web/dist-ios-composition/
+/web/dist-ios-worker-persistence/

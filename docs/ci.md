@@ -67,8 +67,12 @@ uploads only `web/dist/` as `capacitor-ios-web-assets`. The `macos-26` job check
 out `scripts/ios-smoke/` with sparse checkout and downloads the built assets.
 This avoids resolving case-distinct web sources on the macOS volume.
 `scripts/ios-smoke/` runs separate worker and native Keychain UI tests. The
-unsigned worker app bundles the web output and starts on `capacitor://localhost`.
-It does not use a server, account, or signing secret.
+ordinary worker app bundles the web output and starts on `capacitor://localhost`.
+It does not use a server, account, or signing secret. Two fresh ARM64 simulators
+run the same ordinary worker test with the same assets and persistent store.
+One build disables Xcode signing. The other uses Xcode's default simulator
+signing and no team or profile. The script compares the built and installed
+web asset hashes and records WebKit master-key errors for each arm.
 
 The test opens the existing Diagnostics screen. It requires the worker to
 report a Rust core version and a passing synthetic MLS self-test from WASM.
@@ -102,9 +106,18 @@ uses its own unsigned build.
 The threat under test is modification of the sealed file, not a compromised
 app process, runner, or device. The key is available in native process memory
 while in use. The simulator does not establish device enforcement, hardware
-backing, entitlement or access-group behavior on a signed build, or recovery
+backing, entitlement or access-group behavior on a signed device build, or recovery
 after lock, reboot, or reinstall. The native probe and the full worker test
 have separate XCTest results. A Keychain pass cannot pass the full worker test.
+
+A separate persistence test runs after startup passes in either ordinary arm.
+It starts the real worker, terminates the app, and launches a bundled fixture
+at the same origin with the same data store. The fixture worker checks the
+existing IndexedDB key is non-extractable before opening stock `SecureStore`.
+It commits and reads an encrypted synthetic record, then checks decryption
+after confirmed termination and relaunch. The fixture reports only fixed labels.
+It does not call a native cipher or change web production assets. A failed
+startup or missing fixture leaves persistence `not-run`, not passed.
 
 The synthetic composition gate is a third XCTest with a separate result. It
 builds a dedicated Vite entry, starts the real engine and WASM/MLS in a worker,
@@ -120,8 +133,8 @@ data binds the format version, store, record name and key generation. XCTest
 requires a committed record, process termination, readback on a fresh launch,
 tamper and record-substitution rejection, and missing-key failure with no
 replacement or fallback. It also probes revocation after a denied navigation.
-This does not establish rollback protection. The ordinary web bundle and unsigned
-worker app do not include the fixture assets. The native relay requires both the
+This does not establish rollback protection. The ordinary web bundle and both ordinary
+simulator builds do not include the synthetic native composition assets. The native relay requires both the
 simulator build flag and an explicit launch mode. None of these results authorize
 production storage changes, device signing, or distribution.
 

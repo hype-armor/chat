@@ -12,6 +12,11 @@ cp scripts/ios-smoke/{project.yml,capacitor.config.json,AppDelegate.swift,Worker
 test -s web/dist/index.html
 find web/dist -name '*.wasm' -type f -print | grep '\.wasm$'
 cp -R web/dist "$project/public"
+persistence_assets=no
+if [[ -s web/dist-ios-worker-persistence/index.html ]]; then
+  cp -R web/dist-ios-worker-persistence "$project/public/worker-persistence"
+  persistence_assets=yes
+fi
 
 xcodebuild -version | tee "$logs/xcode-version.log"
 xcrun simctl list --json runtimes > "$logs/runtimes.json"
@@ -27,44 +32,53 @@ if not runtimes:
 print(max(runtimes, key=lambda r: tuple(map(int, r['version'].split('.'))))['identifier'])
 PY
 )
-udid=$(xcrun simctl create 'Chat iOS smoke' com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")
+unsigned_udid=''
+signed_udid=''
 # Invoked by the EXIT trap.
 # shellcheck disable=SC2329
 collect() {
   local status=$1
   trap - EXIT
-  for test in WorkerSmoke KeychainProbe Composition; do
+  for test in WorkerSmoke SignedWorkerSmoke WorkerPersistence SignedWorkerPersistence KeychainProbe Composition; do
     if [[ -d "$logs/$test.xcresult" ]]; then
       xcrun xcresulttool export attachments --path "$logs/$test.xcresult" \
         --output-path "$logs/$test-attachments" || true
     fi
   done
-  xcrun simctl io "$udid" screenshot "$logs/simulator.png" || true
-  xcrun simctl spawn "$udid" log show --last 15m --style compact \
-    --predicate 'process == "ChatIOSSmoke" OR subsystem BEGINSWITH "com.apple.WebKit" OR eventMessage CONTAINS "org.hypearmor.chat.iossmoke"' \
-    > "$logs/simulator.log" 2>&1 || true
-  xcrun simctl shutdown "$udid" || true
-  xcrun simctl delete "$udid" || true
+  if [[ -n "$signed_udid" ]]; then
+    xcrun simctl io "$signed_udid" screenshot "$logs/simulator.png" || true
+    xcrun simctl spawn "$signed_udid" log show --last 15m --style compact \
+      --predicate 'process == "ChatIOSSmoke" OR subsystem BEGINSWITH "com.apple.WebKit"' \
+      > "$logs/simulator.log" 2>&1 || true
+  fi
+  local id
+  for id in "$unsigned_udid" "$signed_udid"; do
+    [[ -n "$id" ]] || continue
+    xcrun simctl shutdown "$id" || true
+    xcrun simctl delete "$id" || true
+  done
   exit "$status"
 }
 trap 'collect "$?"' EXIT
 
-xcrun simctl boot "$udid"
-xcrun simctl bootstatus "$udid" -b 2>&1 | tee "$logs/boot.log"
 (cd "$project" && xcodegen generate) 2>&1 | tee "$logs/xcodegen.log"
 jobs=$(sysctl -n hw.logicalcpu)
-destination="platform=iOS Simulator,id=$udid"
 
-prepare_signed_simulator() {
-  local name=$1 build=$2
-  shift 2
+boot_simulator() {
+  xcrun simctl boot "$udid" || return $?
+  xcrun simctl bootstatus "$udid" -b 2>&1 | tee "$logs/$1-boot.log"
+}
+
+prepare_simulator_build() {
+  local name=$1 build=$2 signing=$3
+  shift 3
   local products="$build/Build/Products"
   local app="$products/Debug-iphonesimulator/ChatIOSSmoke.app"
-  # Let Xcode choose the identity and generate any simulator entitlements.
+  # When signing is allowed, let Xcode choose the simulator identity and entitlements.
   xcodebuild build-for-testing \
     -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke -configuration Debug \
     -sdk iphonesimulator -destination "$destination" -derivedDataPath "$build" \
-    -jobs "$jobs" CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM= PROVISIONING_PROFILE= \
+    -jobs "$jobs" CODE_SIGNING_ALLOWED="$signing" DEVELOPMENT_TEAM= PROVISIONING_PROFILE= \
     PROVISIONING_PROFILE_SPECIFIER= CODE_SIGN_ENTITLEMENTS= \
     "$@" 2>&1 | tee "$logs/$name-build.log" || return $?
 
@@ -74,18 +88,52 @@ prepare_signed_simulator() {
   check_probe_plan "${plans[0]}" "$app" || return $?
   xcrun vtool -arch arm64 -show-build "$app/ChatIOSSmoke" | tee "$logs/$name-platform.log" || return $?
   grep -Eq 'platform[[:space:]]+IOSSIMULATOR' "$logs/$name-platform.log" || return $?
-  verify_probe_signature "$app" "$name-built" || return $?
+  if [[ "$signing" == YES ]]; then
+    verify_probe_signature "$app" "$name-built" || return $?
+  else
+    record_entitlements "$name-built-signature" codesign --display --verbose=4 "$app" || return $?
+  fi
+  hash_public_assets "$app/public" > "$logs/$name-web-assets.sha256" || return $?
 
-  # Remove only the worker app from this disposable simulator before changing its identity.
+  # Remove only the prior test app from this disposable simulator before installation.
   if xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app >/dev/null 2>&1; then
     xcrun simctl uninstall "$udid" org.hypearmor.chat.iossmoke || return $?
   fi
   xcrun simctl install "$udid" "$app" || return $?
   local installed
   installed=$(xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app) || return $?
-  verify_probe_signature "$installed" "$name-installed" || return $?
+  if [[ "$signing" == YES ]]; then
+    verify_probe_signature "$installed" "$name-installed" || return $?
+  else
+    record_entitlements "$name-installed-signature" codesign --display --verbose=4 "$installed" || return $?
+  fi
   cmp "$app/ChatIOSSmoke" "$installed/ChatIOSSmoke" || return $?
-  signed_plan=${plans[0]}
+  hash_public_assets "$installed/public" > "$logs/$name-installed-web-assets.sha256" || return $?
+  cmp "$logs/$name-web-assets.sha256" "$logs/$name-installed-web-assets.sha256" || return $?
+  test_plan=${plans[0]}
+}
+
+hash_public_assets() {
+  python3 - "$1" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+root = pathlib.Path(sys.argv[1])
+if not (root / 'index.html').is_file():
+    sys.exit('The inspected app must contain bundled assets')
+for file in sorted(path for path in root.rglob('*') if path.is_file()):
+    print(hashlib.sha256(file.read_bytes()).hexdigest(), file.relative_to(root))
+PY
+}
+
+record_worker_keychain_errors() {
+  xcrun simctl spawn "$udid" log show --last 15m --style compact \
+    --predicate 'process == "ChatIOSSmoke" AND eventMessage CONTAINS "WebCrypto master key"' \
+    > "$logs/$1-webcrypto-keychain.log" 2>&1 || true
+  xcrun simctl spawn "$udid" log show --last 15m --style compact \
+    --predicate 'process == "ChatIOSSmoke" OR subsystem BEGINSWITH "com.apple.WebKit"' \
+    > "$logs/$1-webkit.log" 2>&1 || true
 }
 
 record_direct_launch() {
@@ -200,39 +248,94 @@ if (result['totalTestCount'], result['passedTests'], result['failedTests'], resu
 PY
 }
 
-worker_status=0
-run_test WorkerSmoke WorkerSmokeTests/testBundledWorkerRunsWasmMlsSelfTest \
-  test -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke \
-  -sdk iphonesimulator -derivedDataPath "$project/DerivedData" \
-  -jobs "$jobs" CODE_SIGNING_ALLOWED=NO || worker_status=$?
-probe_status=0
-signed_plan=''
-prepare_signed_simulator KeychainProbe "$project/KeychainDerivedData" || probe_status=$?
-if [[ "$probe_status" -eq 0 ]]; then
-  record_direct_launch || printf 'Direct launch diagnostics could not be completed\n' >&2
-  # Reuse the inspected app. Do not ask Xcode to rebuild or re-sign it.
-  run_test KeychainProbe KeychainProbeTests/testNativeKeychainRelaunchAndTamperRejection \
-    test-without-building -xctestrun "$signed_plan" || probe_status=$?
-fi
-
-composition_status=0
-signed_plan=''
-# Neither baseline build contains the fixture or enables its native relay.
-if [[ ! -s web/dist-ios-composition/index.html ]]; then
-  printf 'Synthetic composition skipped: missing fixture assets\n' >&2
-  composition_status=1
-elif cp -R web/dist-ios-composition "$project/public/compose"; then
-  prepare_signed_simulator Composition "$project/CompositionDerivedData" \
-    SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) CHAT_SYNTHETIC_COMPOSITION" || composition_status=$?
-  if [[ "$composition_status" -eq 0 ]]; then
-    run_test Composition CompositionTests/testWorkerStoreUsesNativeSyntheticCipher \
-      test-without-building -xctestrun "$signed_plan" || composition_status=$?
+compare_worker_arm() {
+  local smoke=$1 persistence=$2 signing=$3 build=$4 installed
+  local app="$build/Build/Products/Debug-iphonesimulator/ChatIOSSmoke.app"
+  build_status=0
+  startup_status=not-run
+  persistence_status=not-run
+  installed_status=not-run
+  test_plan=''
+  boot_simulator "$smoke" || build_status=$?
+  if [[ "$build_status" -eq 0 ]]; then
+    prepare_simulator_build "$smoke" "$build" "$signing" || build_status=$?
   fi
-else
-  composition_status=1
+  if [[ "$build_status" -eq 0 ]]; then
+    startup_status=0
+    run_test "$smoke" WorkerSmokeTests/testBundledWorkerRunsWasmMlsSelfTest \
+      test-without-building -xctestrun "$test_plan" || startup_status=$?
+  fi
+  if [[ "$startup_status" == 0 && "$persistence_assets" == yes ]]; then
+    persistence_status=0
+    run_test "$persistence" WorkerSmokeTests/testWorkerOwnedStorageAcrossRelaunch \
+      test-without-building -xctestrun "$test_plan" || persistence_status=$?
+  fi
+  if [[ "$build_status" -eq 0 ]]; then
+    installed_status=1
+    if installed=$(xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app) &&
+       cmp "$app/ChatIOSSmoke" "$installed/ChatIOSSmoke" &&
+       hash_public_assets "$installed/public" > "$logs/$smoke-post-test-web-assets.sha256" &&
+       cmp "$logs/$smoke-web-assets.sha256" "$logs/$smoke-post-test-web-assets.sha256"; then
+      installed_status=0
+    fi
+  fi
+  record_worker_keychain_errors "$smoke"
+  printf '%s build/install: %s\n%s startup: %s\n%s persistence: %s\n%s post-test app parity: %s\n' \
+    "$smoke" "$build_status" "$smoke" "$startup_status" "$smoke" "$persistence_status" \
+    "$smoke" "$installed_status" | tee -a "$logs/gates.log"
+}
+
+: > "$logs/gates.log"
+printf 'Worker persistence assets: %s\n' "$persistence_assets" | tee -a "$logs/gates.log"
+unsigned_udid=$(xcrun simctl create 'Chat unsigned worker' com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")
+signed_udid=$(xcrun simctl create 'Chat signed worker' com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")
+[[ -n "$unsigned_udid" && -n "$signed_udid" && "$unsigned_udid" != "$signed_udid" ]]
+printf 'Runtime: %s\nUnsigned simulator: %s\nSigned simulator: %s\n' "$runtime" "$unsigned_udid" "$signed_udid" > "$logs/worker-destinations.log"
+
+udid=$unsigned_udid
+destination="platform=iOS Simulator,id=$udid"
+compare_worker_arm WorkerSmoke WorkerPersistence NO "$project/UnsignedDerivedData"
+unsigned_build=$build_status
+unsigned_startup=$startup_status
+unsigned_persistence=$persistence_status
+unsigned_installed=$installed_status
+xcrun simctl shutdown "$udid" || true
+
+udid=$signed_udid
+destination="platform=iOS Simulator,id=$udid"
+compare_worker_arm SignedWorkerSmoke SignedWorkerPersistence YES "$project/SignedDerivedData"
+signed_build=$build_status
+signed_startup=$startup_status
+signed_persistence=$persistence_status
+signed_installed=$installed_status
+asset_parity=not-run
+if [[ "$unsigned_build" -eq 0 && "$signed_build" -eq 0 ]]; then
+  asset_parity=0
+  cmp "$logs/WorkerSmoke-web-assets.sha256" "$logs/SignedWorkerSmoke-web-assets.sha256" || asset_parity=$?
 fi
-printf 'Native Keychain probe exit: %s\nFull worker smoke exit: %s\nSynthetic composition exit: %s\n' \
-  "$probe_status" "$worker_status" "$composition_status" | tee "$logs/gates.log"
-if [[ "$worker_status" -ne 0 ]]; then exit "$worker_status"; fi
-if [[ "$probe_status" -ne 0 ]]; then exit "$probe_status"; fi
-exit "$composition_status"
+printf 'Worker web asset parity: %s\n' "$asset_parity" | tee -a "$logs/gates.log"
+
+# Run the separate probes only after the ordinary comparison. Neither can pass it.
+probe_status=not-run
+composition_status=not-run
+if [[ "$signed_build" -eq 0 ]]; then
+  record_direct_launch || printf 'Direct launch diagnostics could not be completed\n' >&2
+  probe_status=0
+  run_test KeychainProbe KeychainProbeTests/testNativeKeychainRelaunchAndTamperRejection \
+    test-without-building -xctestrun "$test_plan" || probe_status=$?
+  if [[ -s web/dist-ios-composition/index.html ]] && cp -R web/dist-ios-composition "$project/public/compose"; then
+    composition_status=0
+    prepare_simulator_build Composition "$project/CompositionDerivedData" YES \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS="\$(inherited) CHAT_SYNTHETIC_COMPOSITION" || composition_status=$?
+    if [[ "$composition_status" -eq 0 ]]; then
+      run_test Composition CompositionTests/testWorkerStoreUsesNativeSyntheticCipher \
+        test-without-building -xctestrun "$test_plan" || composition_status=$?
+    fi
+  fi
+fi
+printf 'Native Keychain probe: %s\nSynthetic composition: %s\n' \
+  "$probe_status" "$composition_status" | tee -a "$logs/gates.log"
+for status in "$unsigned_startup" "$signed_startup" "$unsigned_persistence" "$signed_persistence" \
+  "$unsigned_installed" "$signed_installed" "$asset_parity" "$probe_status" "$composition_status"; do
+  if [[ "$status" != 0 ]]; then exit 1; fi
+done

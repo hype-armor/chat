@@ -4,13 +4,38 @@ import WebKit
 
 // This shell must not load a development server or a hosted app.
 final class SmokeViewController: CAPBridgeViewController {
+    #if targetEnvironment(simulator)
+    private var persistence: (phase: String, run: UUID)? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "--chat-worker-persistence"), index + 2 < args.count,
+              ["seed", "verify"].contains(args[index + 1]), let run = UUID(uuidString: args[index + 2]) else { return nil }
+        return (args[index + 1], run)
+    }
+
+    override func instanceDescriptor() -> InstanceDescriptor {
+        let descriptor = super.instanceDescriptor()
+        if persistence != nil { descriptor.appStartPath = "worker-persistence/index.html" }
+        return descriptor
+    }
+    #endif
+
     override func webViewConfiguration(for config: InstanceConfiguration) -> WKWebViewConfiguration {
         precondition(config.localURL.absoluteString == "capacitor://localhost" && config.serverURL == config.localURL)
         return super.webViewConfiguration(for: config)
     }
 
     override func webView(with frame: CGRect, configuration: WKWebViewConfiguration) -> WKWebView {
+        precondition(configuration.websiteDataStore.isPersistent)
         // Capacitor has installed its user-content controller here.
+        #if targetEnvironment(simulator)
+        if let persistence {
+            configuration.userContentController.addUserScript(WKUserScript(source: """
+                if (location.href === 'capacitor://localhost/worker-persistence/index.html') {
+                    window.chatWorkerPersistence = {phase: '\(persistence.phase)', run: '\(persistence.run.uuidString)'};
+                }
+                """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+        #endif
         configuration.userContentController.addUserScript(WKUserScript(source: """
             if (location.protocol === 'capacitor:' && location.host === 'localhost') {
                 const origin = document.createElement('p');

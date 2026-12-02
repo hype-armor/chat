@@ -70,7 +70,7 @@ jobs:
           pnpm build
           test -s web/dist/index.html
           find web/dist -type f -name '*.wasm' -size +0c -print | grep '\.wasm$'
-          if grep -aRlE 'chatSyntheticComposition|chat-ios-synthetic-composition-v1' web/dist/; then
+          if grep -aRlE 'chatSyntheticComposition|chat-ios-synthetic-composition-v1|chatWorkerPersistence' web/dist/; then
             exit 1
           else
             test "$?" = 1
@@ -105,6 +105,24 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+      - name: Build the worker persistence fixture
+        id: worker-persistence
+        continue-on-error: true
+        run: |
+          pnpm --filter web exec tsc --noEmit -p tsconfig.ios-worker-persistence.json
+          pnpm --filter web exec vite build --config vite.ios-worker-persistence.config.ts
+          test -s web/dist-ios-worker-persistence/index.html
+          grep -aRl 'chatWorkerPersistence' web/dist-ios-worker-persistence/assets/
+      - name: Upload the worker persistence fixture
+        if: ${{ steps.worker-persistence.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacitor-ios-worker-persistence-assets
+          path: web/dist-ios-worker-persistence/
+          if-no-files-found: error
+          retention-days: 3
+
   simulator:
     needs: web-assets
     runs-on: macos-26
@@ -128,11 +146,16 @@ jobs:
         with:
           name: capacitor-ios-composition-assets
           path: web/dist-ios-composition
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: capacitor-ios-worker-persistence-assets
+          path: web/dist-ios-worker-persistence
       - name: Install XcodeGen
         run: |
           brew install xcodegen
           xcodegen --version
-      - name: Run the unsigned worker, isolated Keychain, and synthetic composition gates
+      - name: Compare unsigned and Xcode-signed workers, then run the isolated probes
         run: bash scripts/ios-smoke/run-simulator.sh
       - name: Retain simulator logs, screenshots, and test results
         if: ${{ always() }}
