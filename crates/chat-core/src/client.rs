@@ -429,6 +429,22 @@ impl Client {
         Ok(Some((sender, event)))
     }
 
+    /// Checks an unauthenticated header for deferral only. Never accept or
+    /// acknowledge a delivery using this result. The caller must check that the
+    /// local app already recorded a departure before deferring anything.
+    pub fn is_future_group_delivery(&self, delivered_id: &[u8], env: &Envelope) -> bool {
+        env.version == PROTOCOL_VERSION
+            && env.conversation_id == delivered_id
+            && matches!(
+                ContentType::try_from(env.content_type),
+                Ok(ContentType::Application | ContentType::Handshake | ContentType::Proposal)
+            )
+            && self
+                .conversations
+                .get(delivered_id)
+                .is_some_and(|conv| conv.is_active() && conv.has_future_header(&env.ciphertext))
+    }
+
     pub fn receive(&mut self, env: &Envelope) -> Result<Event> {
         if env.content_type == i32::from(ContentType::Welcome) {
             if self.conversations.contains_key(&env.conversation_id) {
@@ -578,6 +594,61 @@ mod tests {
                 body: body.to_owned(),
             })),
         }
+    }
+
+    #[test]
+    fn future_delivery_uses_inner_group_and_epoch_without_changing_state() {
+        let mut alice = Client::new(Device::new(b"alice").unwrap());
+        let mut bob = Client::new(Device::new(b"bob").unwrap());
+        let kp = bob.key_packages(1).unwrap().remove(0);
+        let started = alice
+            .start_conversation(
+                &[JoinPackage {
+                    identity: b"bob",
+                    key_package: &kp,
+                }],
+                vec![1],
+            )
+            .unwrap();
+        let id = started.conversation_id;
+        bob.receive(&started.welcome).unwrap();
+        let kp = bob.key_packages(1).unwrap().remove(0);
+        let other = alice
+            .start_conversation(
+                &[JoinPackage {
+                    identity: b"bob",
+                    key_package: &kp,
+                }],
+                vec![4],
+            )
+            .unwrap();
+        bob.receive(&other.welcome).unwrap();
+        let departed = alice.remove_members(&id, &[b"bob"], vec![2]).unwrap();
+        alice.confirm_commit(&id).unwrap();
+        let mut future = alice.send(&id, &text("later epoch"), vec![3]).unwrap();
+        future.epoch = 0; // Only the inner MLS epoch matters.
+        let mut current = departed.commit;
+        current.epoch = u64::MAX;
+        let before = bob.snapshot().unwrap();
+        assert!(bob.is_future_group_delivery(&id, &future));
+        assert!(!bob.is_future_group_delivery(&id, &current));
+        assert!(!bob.is_future_group_delivery(&id, &started.welcome));
+        assert!(!bob.is_future_group_delivery(b"unknown", &future));
+        let mut wrong_route = future.clone();
+        wrong_route.conversation_id = b"unknown".to_vec();
+        assert!(!bob.is_future_group_delivery(&id, &wrong_route));
+        assert!(!bob.is_future_group_delivery(b"unknown", &wrong_route));
+        wrong_route.conversation_id = other.conversation_id;
+        assert!(!bob.is_future_group_delivery(&wrong_route.conversation_id, &wrong_route));
+        let mut malformed = future.clone();
+        malformed.ciphertext.push(0);
+        assert!(!bob.is_future_group_delivery(&id, &malformed));
+        let mut unsupported = future;
+        unsupported.version = 0;
+        assert!(!bob.is_future_group_delivery(&id, &unsupported));
+        assert_eq!(bob.snapshot().unwrap(), before);
+        bob.receive(&current).unwrap();
+        assert!(!bob.is_active(&id).unwrap());
     }
 
     #[test]
