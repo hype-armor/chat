@@ -16,6 +16,7 @@ targets:
     platform: iOS
     sources:
       - AppDelegate.swift
+      - KeychainProbe.swift
       - capacitor.config.json
       - path: public
         type: folder
@@ -35,6 +36,7 @@ targets:
     platform: iOS
     sources:
       - WorkerSmokeTests.swift
+      - KeychainProbeTests.swift
     dependencies:
       - target: ChatIOSSmoke
     settings:

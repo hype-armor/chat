@@ -66,8 +66,9 @@ After cheap checks pass, Ubuntu builds the real Rust WASM and web app. The job
 uploads only `web/dist/` as `capacitor-ios-web-assets`. The `macos-26` job checks
 out `scripts/ios-smoke/` with sparse checkout and downloads the built assets.
 This avoids resolving case-distinct web sources on the macOS volume.
-`scripts/ios-smoke/` generates an unsigned Capacitor simulator app and runs one
-XCTest UI test. The app bundles the web output and starts on `capacitor://localhost`.
+`scripts/ios-smoke/` generates an unsigned Capacitor simulator app and runs
+separate worker and native Keychain UI tests. In worker mode, the app bundles
+the web output and starts on `capacitor://localhost`.
 It does not use a server, account, or signing secret.
 
 The test opens the existing Diagnostics screen. It requires the worker to
@@ -79,6 +80,23 @@ full worker test. The `capacitor-ios-smoke` artifact retains simulator logs,
 the XCTest result bundle, and screenshots when available.
 This test does not establish iPhone storage, background, push, or call behavior.
 A successful run does not select an architecture or authorize distribution.
+
+The separate native Keychain probe tests a possible alternative to storing the
+web `CryptoKey` in IndexedDB. It never starts Capacitor or exposes a JavaScript
+bridge. A unique synthetic run uses a 256-bit CryptoKit AES-GCM key stored as a
+probe-specific Keychain item with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
+The app container holds only the sealed test payload. The probe checks recovery
+after process termination and rejects a modified ciphertext with the original
+authentication tag. It reports safe stage names and numeric Keychain statuses,
+not key bytes or payload data. The disposable simulator contains the test state;
+the probe also attempts to remove its own item and file after verification.
+
+The threat under test is modification of the sealed file, not a compromised
+app process, runner, or device. The key is available in native process memory
+while in use. The simulator does not establish device enforcement, hardware
+backing, entitlement or access-group behavior on a signed build, or recovery
+after lock, reboot, or reinstall. The native probe and the full worker test
+have separate XCTest results. A Keychain pass cannot pass the full worker test.
 
 ## Stages
 

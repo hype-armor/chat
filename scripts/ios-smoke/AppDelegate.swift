@@ -31,7 +31,15 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         let window = UIWindow(frame: UIScreen.main.bounds)
+        #if targetEnvironment(simulator)
+        if let probe = KeychainProbeViewController.makeIfRequested() {
+            window.rootViewController = probe
+        } else {
+            window.rootViewController = SmokeViewController()
+        }
+        #else
         window.rootViewController = SmokeViewController()
+        #endif
         self.window = window
         window.makeKeyAndVisible()
         return true

@@ -82,7 +82,7 @@ jobs:
   simulator:
     needs: web-assets
     runs-on: macos-26
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       # The default macOS volume cannot resolve the case-distinct web sources.
       - uses: actions/checkout@v4
@@ -101,7 +101,7 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen --version
-      - name: Boot the simulator and run the unsigned app smoke test
+      - name: Run the unsigned native Keychain probe and full worker smoke
         run: bash scripts/ios-smoke/run-simulator.sh
       - name: Retain simulator logs, screenshots, and test results
         if: ${{ always() }}
