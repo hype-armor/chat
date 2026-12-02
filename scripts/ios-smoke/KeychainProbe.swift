@@ -72,7 +72,7 @@ final class KeychainProbeViewController: UIViewController {
         switch mode {
         case "seed":
             try seed(query: query, context: context, file: file)
-            return "PASS: seed"
+            return "PASS: seed-encrypt; decrypt-before-termination"
         case "verify":
             defer {
                 _ = SecItemDelete(query as CFDictionary)
@@ -96,14 +96,16 @@ final class KeychainProbeViewController: UIViewController {
             let box = try AES.GCM.seal(Self.payload, using: key, authenticating: context)
             guard let combined = box.combined else { throw Failure.stage("seal-synthetic-payload") }
             try combined.write(to: file, options: .atomic)
+            _ = try openSyntheticPayload(query: query, context: context, file: file)
         } catch {
             _ = SecItemDelete(query as CFDictionary)
             try? FileManager.default.removeItem(at: file)
-            throw Failure.stage("seal-or-write-synthetic-payload")
+            throw (error as? Failure) ?? Failure.stage("seal-or-write-synthetic-payload")
         }
     }
 
-    private func verify(query: [String: Any], context: Data, file: URL) throws {
+    private func openSyntheticPayload(query: [String: Any], context: Data, file: URL)
+        throws -> (SymmetricKey, AES.GCM.SealedBox, Data) {
         var read = query
         read[kSecReturnData as String] = true
         read[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -123,7 +125,11 @@ final class KeychainProbeViewController: UIViewController {
             opened = try AES.GCM.open(box, using: key, authenticating: context)
         } catch { throw Failure.stage("authenticate-original-payload") }
         guard opened == Self.payload else { throw Failure.stage("unexpected-synthetic-payload") }
+        return (key, box, combined)
+    }
 
+    private func verify(query: [String: Any], context: Data, file: URL) throws {
+        let (key, box, combined) = try openSyntheticPayload(query: query, context: context, file: file)
         // Preserve the nonce and tag. Change one byte of the ciphertext.
         let nonceSize = box.nonce.withUnsafeBytes { $0.count }
         guard !box.ciphertext.isEmpty else { throw Failure.stage("empty-ciphertext") }

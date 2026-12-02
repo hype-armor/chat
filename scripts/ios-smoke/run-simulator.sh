@@ -3,12 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-[[ "$(uname -m)" == arm64 ]]
+[[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
 : "${RUNNER_TEMP:?Set RUNNER_TEMP to an absolute scratch directory}"
 logs="$RUNNER_TEMP/chat-ios-smoke"
 mkdir -p "$logs"
 project=$(mktemp -d "$RUNNER_TEMP/chat-ios-smoke-project.XXXXXX")
-cp scripts/ios-smoke/{project.yml,capacitor.config.json,AppDelegate.swift,WorkerSmokeTests.swift,KeychainProbe.swift,KeychainProbeTests.swift} "$project/"
+cp scripts/ios-smoke/{project.yml,capacitor.config.json,AppDelegate.swift,WorkerSmokeTests.swift,KeychainProbe.swift,KeychainProbeTests.swift,KeychainProbe.entitlements} "$project/"
 test -s web/dist/index.html
 find web/dist -name '*.wasm' -type f -print | grep '\.wasm$'
 cp -R web/dist "$project/public"
@@ -53,23 +53,107 @@ xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b 2>&1 | tee "$logs/boot.log"
 (cd "$project" && xcodegen generate) 2>&1 | tee "$logs/xcodegen.log"
 jobs=$(sysctl -n hw.logicalcpu)
+destination="platform=iOS Simulator,id=$udid"
+
+prepare_keychain_probe() {
+  local build="$project/KeychainDerivedData"
+  local products="$build/Build/Products"
+  local app="$products/Debug-iphonesimulator/ChatIOSSmoke.app"
+  local entitlements="$project/KeychainProbe.entitlements"
+  local identity='CHATIOS123.org.hypearmor.chat.iossmoke'
+  xcodebuild build-for-testing \
+    -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke -configuration Debug \
+    -sdk iphonesimulator -destination "$destination" -derivedDataPath "$build" \
+    -jobs "$jobs" CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$logs/KeychainProbe-build.log" || return $?
+
+  # Use only the new probe build. Never sign a device build or the worker build.
+  local plans=("$products"/*.xctestrun)
+  [[ "${#plans[@]}" -eq 1 && -f "${plans[0]}" && -d "$app" ]] || return 1
+  [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/embedded.provisionprofile" ]] || return 1
+  check_probe_plan "${plans[0]}" "$app" || return $?
+  xcrun vtool -arch arm64 -show-build "$app/ChatIOSSmoke" | tee "$logs/KeychainProbe-platform.log" || return $?
+  grep -Eq 'platform[[:space:]]+IOSSIMULATOR' "$logs/KeychainProbe-platform.log" || return $?
+  check_probe_entitlements "$entitlements" "$identity" || return $?
+  codesign --force --sign - --entitlements "$entitlements" "$app" || return $?
+  verify_probe_signature "$app" KeychainProbe-built "$identity" || return $?
+
+  # Remove only the worker app from this disposable simulator before changing its identity.
+  if xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app >/dev/null 2>&1; then
+    xcrun simctl uninstall "$udid" org.hypearmor.chat.iossmoke || return $?
+  fi
+  xcrun simctl install "$udid" "$app" || return $?
+  local installed
+  installed=$(xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app) || return $?
+  verify_probe_signature "$installed" KeychainProbe-installed "$identity" || return $?
+  keychain_plan=${plans[0]}
+}
+
+verify_probe_signature() {
+  local app=$1 name=$2 identity=$3
+  [[ -d "$app" ]] || return 1
+  codesign --verify --strict "$app" || return $?
+  codesign --display --verbose=4 "$app" > "$logs/$name-signature.log" 2>&1 || return $?
+  grep -qx 'Signature=adhoc' "$logs/$name-signature.log" || return $?
+  codesign --display --entitlements :- "$app" > "$logs/$name-effective.entitlements" || return $?
+  check_probe_entitlements "$logs/$name-effective.entitlements" "$identity"
+}
+
+check_probe_plan() {
+  python3 - "$1" "$2" <<'PY'
+import pathlib
+import plistlib
+import sys
+
+plan, app = map(pathlib.Path, sys.argv[1:])
+with (app / 'Info.plist').open('rb') as file:
+    info = plistlib.load(file)
+if (info.get('CFBundleIdentifier'), info.get('DTPlatformName')) != ('org.hypearmor.chat.iossmoke', 'iphonesimulator'):
+    sys.exit('The Keychain probe must use the smoke app and iOS Simulator SDK')
+with plan.open('rb') as file:
+    content = plistlib.load(file)
+
+def app_paths(tree):
+    if isinstance(tree, dict):
+        if 'UITargetAppPath' in tree:
+            yield tree['UITargetAppPath']
+        for value in tree.values():
+            yield from app_paths(value)
+    elif isinstance(tree, list):
+        for value in tree:
+            yield from app_paths(value)
+
+apps = {pathlib.Path(path.replace('__TESTROOT__', str(plan.parent))).resolve()
+        for path in app_paths(content)}
+if apps != {app.resolve()}:
+    sys.exit('The XCTest plan does not select the isolated Keychain probe app')
+PY
+}
+
+check_probe_entitlements() {
+  python3 - "$1" "$2" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], 'rb') as file:
+    if plistlib.load(file) != {'application-identifier': sys.argv[2]}:
+        sys.exit('Keychain probe entitlement list is not the exact expected app identifier')
+PY
+}
+
 run_test() {
   local name=$1 selector=$2 status=0
+  shift 2
   local result="$logs/$name.xcresult" summary="$logs/$name-summary.json"
   if [[ -e "$result" || -e "$summary" ]]; then
     printf 'Refusing stale test evidence for %s\n' "$name" >&2
     return 1
   fi
-  xcodebuild test \
-    -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke \
-    -destination "platform=iOS Simulator,id=$udid" \
-    -derivedDataPath "$project/DerivedData" \
-    -resultBundlePath "$result" \
-    -jobs "$jobs" -parallel-testing-enabled NO \
+  xcodebuild "$@" \
+    -destination "$destination" -resultBundlePath "$result" \
+    -parallel-testing-enabled NO \
     -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
     -maximum-test-execution-time-allowance 240 \
-    -only-testing:"ChatIOSSmokeTests/$selector" \
-    CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$logs/$name.log" || status=$?
+    -only-testing:"ChatIOSSmokeTests/$selector" 2>&1 | tee "$logs/$name.log" || status=$?
   if [[ ! -d "$result" ]]; then
     printf 'No fresh result bundle for %s\n' "$name" >&2
     if [[ "$status" -eq 0 ]]; then status=1; fi
@@ -92,9 +176,18 @@ PY
 }
 
 worker_status=0
-run_test WorkerSmoke WorkerSmokeTests/testBundledWorkerRunsWasmMlsSelfTest || worker_status=$?
+run_test WorkerSmoke WorkerSmokeTests/testBundledWorkerRunsWasmMlsSelfTest \
+  test -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke \
+  -sdk iphonesimulator -derivedDataPath "$project/DerivedData" \
+  -jobs "$jobs" CODE_SIGNING_ALLOWED=NO || worker_status=$?
 probe_status=0
-run_test KeychainProbe KeychainProbeTests/testNativeKeychainRelaunchAndTamperRejection || probe_status=$?
+keychain_plan=''
+prepare_keychain_probe || probe_status=$?
+if [[ "$probe_status" -eq 0 ]]; then
+  # Reuse the inspected app. Do not ask Xcode to rebuild or re-sign it.
+  run_test KeychainProbe KeychainProbeTests/testNativeKeychainRelaunchAndTamperRejection \
+    test-without-building -xctestrun "$keychain_plan" || probe_status=$?
+fi
 printf 'Native Keychain probe exit: %s\nFull worker smoke exit: %s\n' "$probe_status" "$worker_status" | tee "$logs/gates.log"
 if [[ "$worker_status" -ne 0 ]]; then exit "$worker_status"; fi
 exit "$probe_status"

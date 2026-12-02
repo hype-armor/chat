@@ -14,7 +14,7 @@ final class KeychainProbeTests: XCTestCase {
 
         app.launchArguments = ["--chat-keychain-probe", "seed", "--chat-keychain-run", run]
         app.launch()
-        guard check(app, expected: "PASS: seed") else { return }
+        guard check(app, expected: "PASS: seed-encrypt; decrypt-before-termination") else { return }
         app.terminate()
         guard app.wait(for: .notRunning, timeout: 15) else {
             return XCTFail("Native probe app did not terminate before verification.")

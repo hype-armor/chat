@@ -66,9 +66,8 @@ After cheap checks pass, Ubuntu builds the real Rust WASM and web app. The job
 uploads only `web/dist/` as `capacitor-ios-web-assets`. The `macos-26` job checks
 out `scripts/ios-smoke/` with sparse checkout and downloads the built assets.
 This avoids resolving case-distinct web sources on the macOS volume.
-`scripts/ios-smoke/` generates an unsigned Capacitor simulator app and runs
-separate worker and native Keychain UI tests. In worker mode, the app bundles
-the web output and starts on `capacitor://localhost`.
+`scripts/ios-smoke/` runs separate worker and native Keychain UI tests. The
+unsigned worker app bundles the web output and starts on `capacitor://localhost`.
 It does not use a server, account, or signing secret.
 
 The test opens the existing Diagnostics screen. It requires the worker to
@@ -85,11 +84,20 @@ The separate native Keychain probe tests a possible alternative to storing the
 web `CryptoKey` in IndexedDB. It never starts Capacitor or exposes a JavaScript
 bridge. A unique synthetic run uses a 256-bit CryptoKit AES-GCM key stored as a
 probe-specific Keychain item with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`.
-The app container holds only the sealed test payload. The probe checks recovery
-after process termination and rejects a modified ciphertext with the original
-authentication tag. It reports safe stage names and numeric Keychain statuses,
+The app container holds only the sealed test payload. The probe checks decryption
+before termination and after relaunch. It rejects a modified ciphertext with the
+original authentication tag. It reports safe stage names and numeric Keychain statuses,
 not key bytes or payload data. The disposable simulator contains the test state;
 the probe also attempts to remove its own item and file after verification.
+
+The unsigned probe returned `errSecMissingEntitlement`. The experiment now uses
+an ad hoc signature on a separate ARM64 simulator app only. The script verifies
+its SDK and XCTest plan, and checks the exact `application-identifier`
+entitlement in the built and installed app. The
+identifier `CHATIOS123.org.hypearmor.chat.iossmoke` uses a synthetic prefix, not
+an Apple team. The probe uses no explicit Keychain access group, credentials, or
+provisioning profile. It runs with `test-without-building` to keep the inspected
+app. The full worker test still uses its own unsigned build.
 
 The threat under test is modification of the sealed file, not a compromised
 app process, runner, or device. The key is available in native process memory
