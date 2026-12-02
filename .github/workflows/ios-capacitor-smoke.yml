@@ -40,10 +40,10 @@ jobs:
       - name: Check the worker client and PWA logic
         run: pnpm --filter web exec vitest run src/core/client.test.ts src/pwa.test.ts --maxWorkers=2
 
-  simulator:
+  web-assets:
     needs: checks
-    runs-on: macos-26
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       VITE_EXPERIMENTAL_GROUP_TOPICS: 'false'
       VITE_EXPERIMENTAL_RESTRICTED_CHANNELS: 'false'
@@ -51,11 +51,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check Apple Silicon and set the Cargo job budget
-        run: |
-          test "$(uname -m)" = arm64
-          xcodebuild -version
-          echo "CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu)" >> "$GITHUB_ENV"
+      - name: Set the Cargo job budget
+        run: echo "CARGO_BUILD_JOBS=$(nproc)" >> "$GITHUB_ENV"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -64,17 +61,45 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - name: Install Bash and XcodeGen
-        run: |
-          brew install bash xcodegen
-          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
-          xcodegen --version
       - name: Build the real Rust WASM and web assets
         run: |
           cargo install wasm-bindgen-cli --locked --version "$(scripts/wasm-bindgen-version.sh)"
           scripts/build-wasm.sh release --audited-release
           diff -u scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/chat_core.d.ts
           pnpm build
+          test -s web/dist/index.html
+          find web/dist -type f -name '*.wasm' -size +0c -print | grep '\.wasm$'
+      - name: Upload only the built web assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacitor-ios-web-assets
+          path: web/dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  simulator:
+    needs: web-assets
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      # The default macOS volume cannot resolve the case-distinct web sources.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ios-smoke
+      - name: Check Apple Silicon and Xcode
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+      - uses: actions/download-artifact@v4
+        with:
+          name: capacitor-ios-web-assets
+          path: web/dist
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+          xcodegen --version
       - name: Boot the simulator and run the unsigned app smoke test
         run: bash scripts/ios-smoke/run-simulator.sh
       - name: Retain simulator logs, screenshots, and test results

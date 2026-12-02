@@ -62,7 +62,10 @@ It does not replace the complete PR CI workflow or its required checks.
 
 `ios-capacitor-smoke.yml` runs on pushes to `work/ios-build-preflight` only.
 It is not a required PR check and does not change the publication graph.
-After cheap checks pass, `macos-26` builds the real Rust WASM and web app.
+After cheap checks pass, Ubuntu builds the real Rust WASM and web app. The job
+uploads only `web/dist/` as `capacitor-ios-web-assets`. The `macos-26` job checks
+out `scripts/ios-smoke/` with sparse checkout and downloads the built assets.
+This avoids resolving case-distinct web sources on the macOS volume.
 `scripts/ios-smoke/` generates an unsigned Capacitor simulator app and runs one
 XCTest UI test. The app bundles the web output and starts on `capacitor://localhost`.
 It does not use a server, account, or signing secret.
