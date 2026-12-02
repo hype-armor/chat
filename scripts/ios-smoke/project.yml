@@ -1,0 +1,52 @@
+name: ChatIOSSmoke
+options:
+  deploymentTarget:
+    iOS: '16.0'
+packages:
+  Capacitor:
+    url: https://github.com/ionic-team/capacitor-swift-pm.git
+    exactVersion: 8.6.3
+settings:
+  base:
+    CODE_SIGNING_ALLOWED: 'NO'
+    SWIFT_VERSION: '5.0'
+targets:
+  ChatIOSSmoke:
+    type: application
+    platform: iOS
+    sources:
+      - AppDelegate.swift
+      - capacitor.config.json
+      - path: public
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hypearmor.chat.iossmoke
+        GENERATE_INFOPLIST_FILE: 'YES'
+        INFOPLIST_KEY_UILaunchScreen_Generation: 'YES'
+        CURRENT_PROJECT_VERSION: '1'
+        MARKETING_VERSION: '0.1.0'
+    dependencies:
+      - package: Capacitor
+        products: [Capacitor, Cordova]
+  ChatIOSSmokeTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - WorkerSmokeTests.swift
+    dependencies:
+      - target: ChatIOSSmoke
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hypearmor.chat.iossmoke.tests
+        GENERATE_INFOPLIST_FILE: 'YES'
+        TEST_TARGET_NAME: ChatIOSSmoke
+schemes:
+  ChatIOSSmoke:
+    build:
+      targets:
+        ChatIOSSmoke: all
+    test:
+      targets:
+        - ChatIOSSmokeTests

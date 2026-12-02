@@ -1,0 +1,87 @@
+name: Capacitor iOS simulator smoke
+
+# Feasibility only. Do not run on main, tags, or pull requests.
+on:
+  push:
+    branches: [work/ios-build-preflight]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-capacitor-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+      - run: python3 scripts/test-ci-graph.py
+      - run: shellcheck scripts/ios-smoke/run-simulator.sh
+      - run: pnpm install --frozen-lockfile
+      - name: Check web types without compiling WASM
+        run: |
+          mkdir -p web/src/core/pkg
+          cp scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/
+          pnpm typecheck
+      - name: Check the worker client and PWA logic
+        run: pnpm --filter web exec vitest run src/core/client.test.ts src/pwa.test.ts --maxWorkers=2
+
+  simulator:
+    needs: checks
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      VITE_EXPERIMENTAL_GROUP_TOPICS: 'false'
+      VITE_EXPERIMENTAL_RESTRICTED_CHANNELS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Apple Silicon and set the Cargo job budget
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          echo "CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu)" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Bash and XcodeGen
+        run: |
+          brew install bash xcodegen
+          echo "$(brew --prefix bash)/bin" >> "$GITHUB_PATH"
+          xcodegen --version
+      - name: Build the real Rust WASM and web assets
+        run: |
+          cargo install wasm-bindgen-cli --locked --version "$(scripts/wasm-bindgen-version.sh)"
+          scripts/build-wasm.sh release --audited-release
+          diff -u scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/chat_core.d.ts
+          pnpm build
+      - name: Boot the simulator and run the unsigned app smoke test
+        run: bash scripts/ios-smoke/run-simulator.sh
+      - name: Retain simulator logs, screenshots, and test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacitor-ios-smoke
+          path: ${{ runner.temp }}/chat-ios-smoke
+          if-no-files-found: ignore
+          retention-days: 3

@@ -1,0 +1,9 @@
+{
+  "appId": "org.hypearmor.chat.iossmoke",
+  "appName": "Chat iOS Smoke",
+  "webDir": "public",
+  "server": {
+    "hostname": "localhost",
+    "iosScheme": "capacitor"
+  }
+}

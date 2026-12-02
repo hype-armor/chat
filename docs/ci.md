@@ -58,6 +58,22 @@ The WebKit job then runs both activity fixtures on an isolated runner.
 The workflow has read-only repository permission. It cannot publish or deploy.
 It does not replace the complete PR CI workflow or its required checks.
 
+## Capacitor iOS feasibility smoke
+
+`ios-capacitor-smoke.yml` runs on pushes to `work/ios-build-preflight` only.
+It is not a required PR check and does not change the publication graph.
+After cheap checks pass, `macos-26` builds the real Rust WASM and web app.
+`scripts/ios-smoke/` generates an unsigned Capacitor simulator app and runs one
+XCTest UI test. The app bundles the web output and starts on `capacitor://localhost`.
+It does not use a server, account, or signing secret.
+
+The test opens the existing Diagnostics screen. It requires the worker to
+report a Rust core version and a passing synthetic MLS self-test from WASM.
+Launching the app alone is not a pass. The `capacitor-ios-smoke` artifact
+retains simulator logs, the XCTest result bundle, and screenshots when available.
+This test does not establish iPhone storage, background, push, or call behavior.
+A successful run does not select an architecture or authorize distribution.
+
 ## Stages
 
 1. **Cheap validation:** dependency audit, Rust formatting, workflow graph tests,
