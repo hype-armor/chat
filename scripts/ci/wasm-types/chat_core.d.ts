@@ -125,6 +125,11 @@ export class CoreClient {
     installCallKeys(conversation_id: Uint8Array, call_id: Uint8Array, media: CallMedia): void;
     isActive(conversation_id: Uint8Array): boolean;
     /**
+     * Reads unauthenticated metadata for deferral of departed group traffic.
+     * A match does not authorize acceptance or acknowledgement.
+     */
+    isFutureGroupDelivery(delivered_id: Uint8Array, envelope: Uint8Array): boolean;
+    /**
      * The identity a key package claims, so the worker can check it against
      * the device it asked the directory for before staging an add (H1).
      */
@@ -819,6 +824,7 @@ export interface InitOutput {
     readonly coreclient_identity: (a: number) => [number, number];
     readonly coreclient_installCallKeys: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly coreclient_isActive: (a: number, b: number, c: number) => [number, number, number];
+    readonly coreclient_isFutureGroupDelivery: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly coreclient_keyPackageIdentity: (a: number, b: number, c: number) => [number, number, number, number];
     readonly coreclient_keyPackages: (a: number, b: number) => [number, number, number];
     readonly coreclient_lastSentContentHash: (a: number) => [number, number];

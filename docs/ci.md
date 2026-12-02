@@ -15,7 +15,33 @@ unchanged; see [ADR-0018](adr/0018-pull-based-dev-deployment.md).
 
 Security is a reusable dependency audit within CI. It also runs daily and on
 manual dispatch. Its standalone pull-request trigger is unnecessary because CI
-already calls it. Keep its pinned actions and existing audit policy.
+already calls it. The GitHub prerelease workflow also requires the audit of
+its exact merged commit before it builds or publishes archives.
+
+### Temporary Rust advisory exception for PR validation and main builds
+
+[Issue #295](https://github.com/hype-armor/chat/issues/295) tracks removal of the
+`RUSTSEC-2026-0620` exception. Only these workflow runs can use it:
+
+- CI when a PR opens, reopens, or updates.
+- Images on a non-deletion push to `main` in `hype-armor/chat`.
+- Release when a PR merges into `main` in `hype-armor/chat`.
+
+The lockfile must contain one `curve25519-dalek` entry that matches the known
+crates.io 4.1.3 version, source, and checksum. The checkout must select stable
+Rust and use unchanged Cargo settings. Legacy override files force the strict
+audit. For publication, recipe changes also force the strict audit until review.
+The reviewed native and WASM recipes use the lockfile and verify stable Rust
+and Cargo before compiling application code. RustSec identifies stable Rust as
+a workaround for 4.1.3. The exception does not upgrade the dependency or
+establish the status of any previously deployed artifact.
+
+The audit logs the exception and still checks the locked graph with all
+features. Every other advisory and policy check stays mandatory. Version-tag
+images, daily audits, and manual audits use unchanged `deny.toml`. All routes
+return to strict policy on 2027-01-01 UTC. Remove the exception when the
+compatible upgrade lands. Publication from `main` can trigger the existing
+dev-cluster pull timer; the exception does not change that deployment policy.
 
 GitHub-managed analyses such as the repository's separate CodeQL checks sit
 outside this workflow graph. This refactor does not disable or reorder them.
@@ -109,9 +135,10 @@ python3 scripts/test-ci-graph.py
 git diff --check
 ```
 
-The graph tests require PyYAML (CI pins `6.0.3`). They include negative controls
-for broken gates, early expensive work, skipped checks, publication permissions,
-artifact paths, browser coverage, and declaration drift verification. They do
+The graph tests require Python 3.11 or later and PyYAML (CI pins `6.0.3`). They
+include negative controls for broken gates, early expensive work, skipped checks,
+publication permissions, the temporary audit policy, artifact paths, browser
+coverage, and declaration drift verification. They do
 not replace GitHub's workflow execution or integration/browser tests.
 
 Do not run deployment scripts, publish images, or change running services to
