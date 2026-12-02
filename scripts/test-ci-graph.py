@@ -7,6 +7,7 @@ from datetime import date
 from io import StringIO
 from pathlib import Path
 import runpy
+from subprocess import run
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
@@ -16,11 +17,6 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
-PR_AUDIT_CONDITION = (
-    "${{ github.event_name == 'pull_request' && "
-    "startsWith(github.workflow_ref, format('{0}/.github/workflows/ci.yml@', github.repository)) && "
-    "contains(fromJSON('[\"opened\",\"synchronize\",\"reopened\"]'), github.event.action) }}"
-)
 CHEAP = {"dependency-audit", "build-controls", "helm", "web-checks"}
 EXPENSIVE = (
     "cargo clippy", "cargo test", "cargo build", "cargo install",
@@ -230,7 +226,8 @@ def validate_publication(images, security):
     assert checkout["with"] == {"ref": "${{ github.sha }}"}
     assert policy["id"] == "policy"
     assert policy["run"] == "python3 scripts/ci/select-dependency-audit.py"
-    assert policy["env"] == {"CHAT_PR_AUDIT_EXCEPTION": PR_AUDIT_CONDITION}
+    assert "env" not in policy and "env" not in security["jobs"]["deny"] and "env" not in security
+    assert security["on"]["workflow_call"] == "", "The caller cannot opt into an exception"
     assert deny["uses"] == "EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25"
     assert deny["with"] == {
         "command": "check",
@@ -408,15 +405,11 @@ class GraphTests(unittest.TestCase):
         self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][-1].update(
             {"continue-on-error": "true"}))
 
-    def test_audit_exception_requires_the_pr_validation_event(self):
-        for condition in (
-            "true",
-            "${{ github.event_name == 'pull_request' }}",
-            PR_AUDIT_CONDITION.replace('"reopened"', '"closed"'),
-        ):
-            with self.subTest(condition=condition):
-                self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][1]["env"].update(
-                    CHAT_PR_AUDIT_EXCEPTION=condition))
+    def test_audit_exception_cannot_be_supplied_by_the_caller(self):
+        self.rejected_publication(lambda _, security: security["on"].update(
+            workflow_call={"inputs": {"audit_scope": {"type": "string"}}}))
+        self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][1].update(
+            env={"CHAT_AUDIT_SCOPE": "main-images"}))
 
     def test_audit_checks_cannot_use_an_unlocked_or_reduced_graph(self):
         for arguments in ("--all-features", "--locked --exclude curve25519-dalek"):
@@ -424,7 +417,7 @@ class GraphTests(unittest.TestCase):
                 self.rejected_publication(lambda _, security: security["jobs"]["deny"]["steps"][-1]["with"].update(
                     arguments=arguments))
 
-    def test_prerelease_cannot_bypass_strict_audit(self):
+    def test_prerelease_cannot_bypass_audit(self):
         for change in (
             lambda r: r["jobs"]["release"].pop("needs"),
             lambda r: r["jobs"]["release"].update({"if": "always()"}),
@@ -458,6 +451,63 @@ class GraphTests(unittest.TestCase):
                 self.rejected_publication(lambda _, security: security["on"].pop(trigger))
 
 
+class AuditRouteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.route = staticmethod(runpy.run_path(str(ROOT / "scripts/ci/select-dependency-audit.py"))["audit_scope"])
+
+    main = "refs/heads/main"
+    repo = "hype-armor/chat"
+
+    def context(self, name, event_name, event):
+        return dict(event_name=event_name, ref=self.main, repository=self.repo, event=event,
+                    workflow_ref=f"{self.repo}/.github/workflows/{name}.yml@{self.main}")
+
+    def test_pr_validation_retains_existing_scope(self):
+        for action in ("opened", "synchronize", "reopened", "closed", "edited"):
+            with self.subTest(action=action):
+                event = self.context("ci", "pull_request", {"action": action})
+                event.update(ref="refs/pull/123/merge",
+                             workflow_ref=f"{self.repo}/.github/workflows/ci.yml@refs/pull/123/merge")
+                self.assertEqual(self.route(**event),
+                                 "pr-validation" if action in ("opened", "synchronize", "reopened") else "strict")
+
+    def test_images_only_accepts_non_deletion_push_via_main_images(self):
+        main_push = self.context("images", "push", {"ref": self.main, "deleted": False})
+        self.assertEqual(self.route(**main_push), "main-images")
+        for override in (
+            {"event_name": "schedule"}, {"event_name": "workflow_dispatch"},
+            {"event_name": "workflow_call"}, {"ref": "refs/tags/v1.0.0"},
+            {"ref": "refs/heads/feature"},
+            {"workflow_ref": f"{self.repo}/.github/workflows/ci.yml@{self.main}"},
+            {"workflow_ref": f"{self.repo}/.github/workflows/images.yml@refs/tags/v1.0.0"},
+            {"repository": "fork/chat"}, {"event": {"ref": self.main}},
+            {"event": {"ref": self.main, "deleted": True}},
+            {"event": {"ref": self.main, "deleted": "false"}},
+            {"event": {"ref": "refs/tags/v1.0.0", "deleted": False}},
+            {"event": []},
+        ):
+            with self.subTest(override=override):
+                self.assertEqual(self.route(**(main_push | override)), "strict")
+
+    def test_release_only_accepts_merged_main_pr_via_main_release(self):
+        merged = {"action": "closed", "pull_request": {"merged": True, "base": {"ref": "main"}}}
+        main_close = self.context("release", "pull_request", merged)
+        self.assertEqual(self.route(**main_close), "main-prerelease")
+        for override in (
+            {"event_name": "pull_request_target"}, {"ref": "refs/pull/123/merge"},
+            {"workflow_ref": f"{self.repo}/.github/workflows/ci.yml@{self.main}"},
+            {"repository": "fork/chat"}, {"event": merged | {"action": "opened"}},
+            {"event": {"action": "closed"}},
+            {"event": merged | {"pull_request": {"merged": False, "base": {"ref": "main"}}}},
+            {"event": merged | {"pull_request": {"merged": "true", "base": {"ref": "main"}}}},
+            {"event": merged | {"pull_request": {"merged": True}}},
+            {"event": merged | {"pull_request": {"merged": True, "base": {"ref": "feature"}}}},
+        ):
+            with self.subTest(override=override):
+                self.assertEqual(self.route(**(main_close | override)), "strict")
+
+
 class AuditPolicyTests(unittest.TestCase):
     registry = "registry+https://github.com/rust-lang/crates.io-index"
     checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
@@ -479,7 +529,14 @@ class AuditPolicyTests(unittest.TestCase):
         )
         self.lock = self.workspace / "Cargo.lock"
         self.lock_versions(("4.1.3", self.registry))
-        self.select = runpy.run_path(str(ROOT / "scripts/ci/select-dependency-audit.py"))["select_policy"]
+        selector = runpy.run_path(str(ROOT / "scripts/ci/select-dependency-audit.py"))
+        self.select = selector["select_policy"]
+        self.recipes = selector["PUBLICATION_RECIPES"]
+        self.scopes = ("pr-validation", "main-images", "main-prerelease")
+        for name in set().union(*(files.keys() for files in self.recipes.values())):
+            destination = self.workspace / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes((ROOT / name).read_bytes())
 
     def lock_versions(self, *versions):
         self.lock.write_text(
@@ -490,25 +547,55 @@ class AuditPolicyTests(unittest.TestCase):
             )
         )
 
-    def test_pr_policy_adds_only_the_reviewed_advisory_and_logs_it(self):
-        baseline = self.strict.read_bytes()
-        warning = StringIO()
-        with redirect_stdout(warning):
-            selected = self.select(self.workspace, True, self.before_expiry)
-        self.assertNotEqual(selected, self.strict)
-        self.assertEqual(self.strict.read_bytes(), baseline)
-        policy = tomllib.loads(selected.read_text())
-        exception = policy["advisories"]["ignore"].pop(0)
-        self.assertEqual(exception["id"], "RUSTSEC-2026-0620")
-        self.assertIn("#295", exception["reason"])
-        self.assertEqual(policy, tomllib.loads(baseline.decode()))
-        for text in ("::warning", "RUSTSEC-2026-0620", "4.1.3", "2027-01-01", "#295"):
-            self.assertIn(text, warning.getvalue())
+    def assert_strict(self):
+        for scope in self.scopes:
+            with self.subTest(scope=scope):
+                self.assertEqual(self.select(self.workspace, scope, self.before_expiry), self.strict)
+        self.assertFalse((self.workspace / ".deny-temporary-audit.toml").exists())
 
-    def test_release_and_expired_pr_are_strict(self):
-        self.assertEqual(self.select(self.workspace, False, self.before_expiry), self.strict)
-        self.assertEqual(self.select(self.workspace, True, date(2027, 1, 1)), self.strict)
-        self.assertFalse((self.workspace / ".deny-pr-audit.toml").exists())
+    def test_each_reviewed_scope_adds_only_one_advisory_and_logs_it(self):
+        baseline = self.strict.read_bytes()
+        for scope in self.scopes:
+            with self.subTest(scope=scope):
+                warning = StringIO()
+                with redirect_stdout(warning):
+                    selected = self.select(self.workspace, scope, self.before_expiry)
+                self.assertNotEqual(selected, self.strict)
+                self.assertEqual(self.strict.read_bytes(), baseline)
+                policy = tomllib.loads(selected.read_text())
+                exception = policy["advisories"]["ignore"].pop(0)
+                self.assertEqual(exception["id"], "RUSTSEC-2026-0620")
+                self.assertIn("#295", exception["reason"])
+                self.assertEqual(policy, tomllib.loads(baseline.decode()))
+                for text in ("::warning", scope, "RUSTSEC-2026-0620", "4.1.3", "2027-01-01", "#295"):
+                    self.assertIn(text, warning.getvalue())
+                selected.unlink()
+
+    def test_out_of_scope_and_expired_runs_are_strict(self):
+        for scope in ("strict", "", "version-tag", "daily", "manual", "true"):
+            self.assertEqual(self.select(self.workspace, scope, self.before_expiry), self.strict)
+        for scope in self.scopes:
+            self.assertEqual(self.select(self.workspace, scope, date(2027, 1, 1)), self.strict)
+        self.assertFalse((self.workspace / ".deny-temporary-audit.toml").exists())
+
+    def test_changed_publication_recipes_are_strict(self):
+        for scope, files in self.recipes.items():
+            for name in files:
+                with self.subTest(scope=scope, name=name):
+                    path = self.workspace / name
+                    baseline = path.read_bytes()
+                    path.write_bytes(baseline + b"\n")
+                    self.assertEqual(self.select(self.workspace, scope, self.before_expiry), self.strict)
+                    path.write_bytes(baseline)
+        override = self.workspace / "deploy/docker/web.Dockerfile.dockerignore"
+        override.write_text(".cargo/\n")
+        self.assertEqual(self.select(self.workspace, "main-images", self.before_expiry), self.strict)
+
+    def test_added_cargo_build_script_is_strict(self):
+        (self.workspace / "crates/chat-core/build.rs").write_text("fn main() {}\n")
+        for scope in self.recipes:
+            with self.subTest(scope=scope):
+                self.assertEqual(self.select(self.workspace, scope, self.before_expiry), self.strict)
 
     def test_changed_lock_or_nightly_is_strict(self):
         for versions in ((), (("5.1.0", self.registry),), (("4.1.2", self.registry),),
@@ -516,13 +603,13 @@ class AuditPolicyTests(unittest.TestCase):
                          (("4.1.3", self.registry), ("5.0.0", self.registry))):
             with self.subTest(versions=versions):
                 self.lock_versions(*versions)
-                self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+                self.assert_strict()
         self.lock_versions(("4.1.3", self.registry))
         self.lock.write_text(self.lock.read_text().replace(self.checksum, "0" * 64))
-        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+        self.assert_strict()
         self.lock_versions(("4.1.3", self.registry))
         self.toolchain.write_text('[toolchain]\nchannel = "nightly"\n')
-        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+        self.assert_strict()
 
     def test_legacy_toolchain_and_cargo_files_are_strict(self):
         for name, text in (("rust-toolchain", "nightly\n"),
@@ -530,24 +617,50 @@ class AuditPolicyTests(unittest.TestCase):
             with self.subTest(name=name):
                 override = self.workspace / name
                 override.write_text(text)
-                self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+                self.assert_strict()
                 override.unlink()
 
     def test_changed_cargo_source_is_strict(self):
         self.cargo_config.write_text(self.cargo_config.read_text() +
                                      '\n[source.crates-io]\nreplace-with = "test-mirror"\n')
-        self.assertEqual(self.select(self.workspace, True, self.before_expiry), self.strict)
+        self.assert_strict()
 
     def test_malformed_lock_and_global_advisory_ignore_fail_closed(self):
         self.lock.write_text("[[bad TOML\n")
         with self.assertRaises(tomllib.TOMLDecodeError):
-            self.select(self.workspace, True, self.before_expiry)
+            self.select(self.workspace, "pr-validation", self.before_expiry)
         self.strict.write_text(self.strict.read_text().replace(
             "ignore = [", 'ignore = ["RUSTSEC-2026-0620",', 1,
         ))
         with self.assertRaisesRegex(SystemExit, "must not be ignored by the strict audit"):
-            self.select(self.workspace, False, self.before_expiry)
-        self.assertFalse((self.workspace / ".deny-pr-audit.toml").exists())
+            self.select(self.workspace, "strict", self.before_expiry)
+        self.assertFalse((self.workspace / ".deny-temporary-audit.toml").exists())
+
+    def test_stable_release_toolchain_guard(self):
+        def tool(name, version):
+            path = self.workspace / name
+            path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} {version}'\n")
+            path.chmod(0o700)
+
+        def check(**env):
+            return run(["bash", str(ROOT / "scripts/ci/check-stable-release-rust.sh")],
+                       env={"PATH": f"{self.workspace}:/usr/bin:/bin", **env},
+                       capture_output=True, text=True)
+
+        tool("rustc", "1.99.0 (test)")
+        tool("cargo", "1.99.0 (test)")
+        self.assertEqual(check().returncode, 0)
+        for override in ("RUSTC_BOOTSTRAP", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC"):
+            with self.subTest(override=override):
+                result = check(**{override: "1"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(override, result.stderr)
+        for name in ("rustc", "cargo"):
+            for suffix in ("-nightly", "-beta.1", "-dev"):
+                with self.subTest(name=name, suffix=suffix):
+                    tool(name, "1.99.0" + suffix + " (test)")
+                    self.assertNotEqual(check().returncode, 0)
+            tool(name, "1.99.0 (test)")
 
 
 class ActivityGraphTests(unittest.TestCase):

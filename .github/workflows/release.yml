@@ -1,6 +1,6 @@
 name: Release
 
-# A merged PR can publish a prerelease only after the strict dependency audit.
+# A merged PR can publish a prerelease only after the dependency audit.
 # Use the shared source version plus an immutable PR prerelease identifier
 # (for example, v0.1.0-pr.123).
 on:
@@ -98,6 +98,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/ci/check-stable-release-rust.sh
           cargo build --locked --release -p chat-server --bins
           directory="chat-server-${{ steps.version.outputs.release }}-linux-x86_64"
           mkdir -p "release/$directory"
@@ -119,7 +120,7 @@ jobs:
           corepack enable
           pnpm install --frozen-lockfile
           cargo install wasm-bindgen-cli --locked --version "$(scripts/wasm-bindgen-version.sh)"
-          scripts/build-wasm.sh
+          scripts/build-wasm.sh release --audited-release
           pnpm --filter web build
           directory="chat-web-${{ steps.version.outputs.release }}"
           mkdir -p "release/$directory"
