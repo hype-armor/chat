@@ -2487,11 +2487,16 @@ export class Engine {
       if (!canSend()) throw new RestrictedAdmissionUnsent()
       await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
-    try { await attempt() } catch (error) {
-      if (!(error instanceof RestrictedAdmissionUnsent)) throw error
-      // A receipt or another application delivery can race the durable write.
-      // Apply queued deliveries, then retry once with the same unspent claims.
-      await attempt()
+    // Only a confirmed-unsent admission may reuse these claims. Each attempt
+    // releases the lock for queued deliveries and rechecks the entire plan.
+    for (let attempts = 0; ; attempts++) {
+      try {
+        await attempt()
+        break
+      } catch (error) {
+        if (!(error instanceof RestrictedAdmissionUnsent)) throw error
+        if (attempts >= 2) throw new Error('The channel is busy; try again after it synchronizes')
+      }
     }
     this.emitView()
     void this.flushOutbox()
