@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 logs="$RUNNER_TEMP/chat-ios-smoke"
 mkdir -p "$logs"
 project=$(mktemp -d "$RUNNER_TEMP/chat-ios-smoke-project.XXXXXX")
-cp scripts/ios-smoke/{project.yml,capacitor.config.json,AppDelegate.swift,WorkerSmokeTests.swift,KeychainProbe.swift,KeychainProbeTests.swift,KeychainProbe.entitlements} "$project/"
+cp scripts/ios-smoke/{project.yml,capacitor.config.json,AppDelegate.swift,WorkerSmokeTests.swift,KeychainProbe.swift,KeychainProbeTests.swift} "$project/"
 test -s web/dist/index.html
 find web/dist -name '*.wasm' -type f -print | grep '\.wasm$'
 cp -R web/dist "$project/public"
@@ -41,7 +41,7 @@ collect() {
   done
   xcrun simctl io "$udid" screenshot "$logs/simulator.png" || true
   xcrun simctl spawn "$udid" log show --last 15m --style compact \
-    --predicate 'process == "ChatIOSSmoke" OR subsystem BEGINSWITH "com.apple.WebKit"' \
+    --predicate 'process == "ChatIOSSmoke" OR subsystem BEGINSWITH "com.apple.WebKit" OR eventMessage CONTAINS "org.hypearmor.chat.iossmoke"' \
     > "$logs/simulator.log" 2>&1 || true
   xcrun simctl shutdown "$udid" || true
   xcrun simctl delete "$udid" || true
@@ -59,23 +59,21 @@ prepare_keychain_probe() {
   local build="$project/KeychainDerivedData"
   local products="$build/Build/Products"
   local app="$products/Debug-iphonesimulator/ChatIOSSmoke.app"
-  local entitlements="$project/KeychainProbe.entitlements"
-  local identity='CHATIOS123.org.hypearmor.chat.iossmoke'
+  # Let Xcode choose the identity and generate any simulator entitlements.
   xcodebuild build-for-testing \
     -project "$project/ChatIOSSmoke.xcodeproj" -scheme ChatIOSSmoke -configuration Debug \
     -sdk iphonesimulator -destination "$destination" -derivedDataPath "$build" \
-    -jobs "$jobs" CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$logs/KeychainProbe-build.log" || return $?
+    -jobs "$jobs" CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM= PROVISIONING_PROFILE= \
+    PROVISIONING_PROFILE_SPECIFIER= CODE_SIGN_ENTITLEMENTS= \
+    2>&1 | tee "$logs/KeychainProbe-build.log" || return $?
 
-  # Use only the new probe build. Never sign a device build or the worker build.
+  # Check only the new probe build. Do not modify its signature.
   local plans=("$products"/*.xctestrun)
   [[ "${#plans[@]}" -eq 1 && -f "${plans[0]}" && -d "$app" ]] || return 1
-  [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/embedded.provisionprofile" ]] || return 1
   check_probe_plan "${plans[0]}" "$app" || return $?
   xcrun vtool -arch arm64 -show-build "$app/ChatIOSSmoke" | tee "$logs/KeychainProbe-platform.log" || return $?
   grep -Eq 'platform[[:space:]]+IOSSIMULATOR' "$logs/KeychainProbe-platform.log" || return $?
-  check_probe_entitlements "$entitlements" "$identity" || return $?
-  codesign --force --sign - --entitlements "$entitlements" "$app" || return $?
-  verify_probe_signature "$app" KeychainProbe-built "$identity" || return $?
+  verify_probe_signature "$app" KeychainProbe-built || return $?
 
   # Remove only the worker app from this disposable simulator before changing its identity.
   if xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app >/dev/null 2>&1; then
@@ -84,18 +82,53 @@ prepare_keychain_probe() {
   xcrun simctl install "$udid" "$app" || return $?
   local installed
   installed=$(xcrun simctl get_app_container "$udid" org.hypearmor.chat.iossmoke app) || return $?
-  verify_probe_signature "$installed" KeychainProbe-installed "$identity" || return $?
+  verify_probe_signature "$installed" KeychainProbe-installed || return $?
+  cmp "$app/ChatIOSSmoke" "$installed/ChatIOSSmoke" || return $?
+
+  # Check whether Simulator accepts a native-only launch. XCTest checks readiness.
+  # No run ID is supplied, so this launch cannot create Keychain state.
+  local launch_status=0 terminate_status=0
+  xcrun simctl launch "$udid" org.hypearmor.chat.iossmoke --chat-keychain-probe \
+    > "$logs/KeychainProbe-direct-launch.log" 2>&1 || launch_status=$?
+  printf 'Direct simulator launch exit: %s\n' "$launch_status" | tee -a "$logs/KeychainProbe-direct-launch.log" || return $?
+  if [[ "$launch_status" -eq 0 ]]; then
+    xcrun simctl terminate "$udid" org.hypearmor.chat.iossmoke \
+      >> "$logs/KeychainProbe-direct-launch.log" 2>&1 || terminate_status=$?
+    printf 'Direct simulator termination exit: %s\n' "$terminate_status" >> "$logs/KeychainProbe-direct-launch.log"
+  fi
+  xcrun simctl spawn "$udid" log show --last 1m --style compact \
+    --predicate 'process == "ChatIOSSmoke" OR eventMessage CONTAINS "org.hypearmor.chat.iossmoke"' \
+    > "$logs/KeychainProbe-direct-launch-system.log" 2>&1 || true
   keychain_plan=${plans[0]}
 }
 
 verify_probe_signature() {
-  local app=$1 name=$2 identity=$3
-  [[ -d "$app" ]] || return 1
+  local app=$1 name=$2
+  [[ -d "$app" && ! -e "$app/embedded.mobileprovision" && ! -e "$app/embedded.provisionprofile" ]] || return 1
   codesign --verify --strict "$app" || return $?
   codesign --display --verbose=4 "$app" > "$logs/$name-signature.log" 2>&1 || return $?
   grep -qx 'Signature=adhoc' "$logs/$name-signature.log" || return $?
-  codesign --display --entitlements :- "$app" > "$logs/$name-effective.entitlements" || return $?
-  check_probe_entitlements "$logs/$name-effective.entitlements" "$identity"
+  grep -qx 'TeamIdentifier=not set' "$logs/$name-signature.log" || return $?
+  record_entitlements "$name-signature-entitlements" codesign --display --entitlements :- "$app"
+  # Xcode can put simulator entitlements in Mach-O sections, not the signature.
+  local section
+  for section in __entitlements __ents_der; do
+    record_entitlements "$name-$section" xcrun otool -arch arm64 -X -s __TEXT "$section" "$app/ChatIOSSmoke"
+  done
+}
+
+record_entitlements() {
+  local name=$1 status=0 output
+  shift
+  output="$logs/$name.data"
+  "$@" > "$output" 2> "$logs/$name.stderr" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf 'unreadable (exit %s)\n' "$status"
+  elif [[ -s "$output" ]]; then
+    printf 'present\n'
+  else
+    printf 'absent (no output)\n'
+  fi > "$logs/$name.status"
 }
 
 check_probe_plan() {
@@ -126,17 +159,6 @@ apps = {pathlib.Path(path.replace('__TESTROOT__', str(plan.parent))).resolve()
         for path in app_paths(content)}
 if apps != {app.resolve()}:
     sys.exit('The XCTest plan does not select the isolated Keychain probe app')
-PY
-}
-
-check_probe_entitlements() {
-  python3 - "$1" "$2" <<'PY'
-import plistlib
-import sys
-
-with open(sys.argv[1], 'rb') as file:
-    if plistlib.load(file) != {'application-identifier': sys.argv[2]}:
-        sys.exit('Keychain probe entitlement list is not the exact expected app identifier')
 PY
 }
 

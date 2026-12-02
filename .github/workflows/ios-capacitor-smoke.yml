@@ -101,7 +101,7 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen --version
-      - name: Run the unsigned worker smoke and ad hoc simulator Keychain probe
+      - name: Run the unsigned worker smoke and Xcode-default simulator Keychain probe
         run: bash scripts/ios-smoke/run-simulator.sh
       - name: Retain simulator logs, screenshots, and test results
         if: ${{ always() }}

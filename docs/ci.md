@@ -90,14 +90,14 @@ original authentication tag. It reports safe stage names and numeric Keychain st
 not key bytes or payload data. The disposable simulator contains the test state;
 the probe also attempts to remove its own item and file after verification.
 
-The unsigned probe returned `errSecMissingEntitlement`. The experiment now uses
-an ad hoc signature on a separate ARM64 simulator app only. The script verifies
-its SDK and XCTest plan, and checks the exact `application-identifier`
-entitlement in the built and installed app. The
-identifier `CHATIOS123.org.hypearmor.chat.iossmoke` uses a synthetic prefix, not
-an Apple team. The probe uses no explicit Keychain access group, credentials, or
-provisioning profile. It runs with `test-without-building` to keep the inspected
-app. The full worker test still uses its own unsigned build.
+The unsigned probe returned `errSecMissingEntitlement`. A manually signed app
+with a synthetic application identifier installed but did not launch. This
+comparison lets Xcode select its default signing identity for a separate ARM64
+simulator build. It requests no custom entitlements, Keychain groups, team,
+credentials, or provisioning profile. The script verifies the simulator SDK and
+XCTest plan and records the built and installed signatures and entitlements.
+`test-without-building` runs the inspected build. The full worker test still
+uses its own unsigned build.
 
 The threat under test is modification of the sealed file, not a compromised
 app process, runner, or device. The key is available in native process memory
