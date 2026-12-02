@@ -574,6 +574,18 @@ impl Conversation {
             .map(|(received, _)| received)
     }
 
+    /// Read the unauthenticated MLS header only to decide whether to defer.
+    /// A match does not authorize processing, persistence or acknowledgement.
+    pub(crate) fn has_future_header(&self, bytes: &[u8]) -> bool {
+        let Ok(message) = MlsMessageIn::tls_deserialize_exact(bytes) else {
+            return false;
+        };
+        let Ok(message) = message.try_into_protocol_message() else {
+            return false;
+        };
+        message.group_id() == self.group.group_id() && message.epoch().as_u64() > self.epoch()
+    }
+
     /// Epoch of the successfully authenticated MLS message, not relay metadata.
     pub(crate) fn receive_with_epoch(
         &mut self,
