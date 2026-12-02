@@ -1335,6 +1335,14 @@ impl CoreClient {
         )
     }
 
+    /// Reads unauthenticated metadata for deferral of departed group traffic.
+    /// A match does not authorize acceptance or acknowledgement.
+    #[wasm_bindgen(js_name = isFutureGroupDelivery)]
+    pub fn is_future_group_delivery(&self, delivered_id: &[u8], envelope: &[u8]) -> bool {
+        Envelope::decode(envelope)
+            .is_ok_and(|env| self.inner.is_future_group_delivery(delivered_id, &env))
+    }
+
     /// Decrypts an encoded `Envelope`.
     pub fn receive(&mut self, envelope: &[u8]) -> Result<EventView, JsError> {
         let env = Envelope::decode(envelope).map_err(|e| JsError::new(&e.to_string()))?;
