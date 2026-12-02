@@ -1351,6 +1351,9 @@ export class Engine {
     // let it hold the next account's username synchronization queue.
     this.usernameRefresh = Promise.resolve()
     this.usernameBackgroundSync = undefined
+    // Detach the old session's directory queue, including a stalled request.
+    this.syncChain = Promise.resolve()
+    clearTimeout(this.syncTimer)
     this.localityEpoch++
     clearTimeout(this.localityTimer)
     clearTimeout(this.meDeletionSyncTimer)
@@ -1397,8 +1400,12 @@ export class Engine {
 
   /** Runs `syncOwnDevices` soon, coalescing bursts (e.g. many joins). */
   private scheduleSync() {
+    if (this.endingSession) return
+    const epoch = this.draftEpoch
     clearTimeout(this.syncTimer)
-    this.syncTimer = setTimeout(() => void this.syncOwnDevices(), 500)
+    this.syncTimer = setTimeout(() => {
+      if (!this.endingSession && epoch === this.draftEpoch) void this.syncOwnDevices()
+    }, 500)
   }
 
   /**
@@ -1406,7 +1413,8 @@ export class Engine {
    * missing ones, removes deleted ones, and creates the self conversation.
    */
   private syncOwnDevices(): Promise<void> {
-    const run = this.syncChain.then(() => this.runSync())
+    const epoch = this.draftEpoch
+    const run = this.syncChain.then(() => epoch === this.draftEpoch ? this.runSync() : undefined)
     this.syncChain = run.catch(() => undefined)
     return run
   }
