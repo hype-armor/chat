@@ -13,6 +13,7 @@ RUN --mount=type=cache,id=chat-cargo-build-slot,target=/var/lock/chat-cargo-buil
     --mount=type=cache,id=chat-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=chat-cargo-target-rust1.99-bookworm-${TARGETOS}-${TARGETARCH}-${TARGETVARIANT},target=/src/target,sharing=locked \
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" CARGO_TARGET_DIR=/src/target \
+ && bash scripts/ci/check-stable-release-rust.sh \
  && cargo build --release --locked -p chat-server \
  && mkdir -p /out/tile-cache \
  && cp /src/target/release/chat-server /src/target/release/chat-admin /out/
