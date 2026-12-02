@@ -18,7 +18,7 @@ RUN --mount=type=cache,id=chat-cargo-build-slot,target=/var/lock/chat-cargo-buil
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" CARGO_TARGET_DIR=/src/target \
  && export PATH="/opt/chat-wasm-tools/bin:$PATH" \
  && cargo install wasm-bindgen-cli --locked --version "$(scripts/wasm-bindgen-version.sh)" --root /opt/chat-wasm-tools \
- && scripts/build-wasm.sh
+ && scripts/build-wasm.sh release --audited-release
 
 # 2. TypeScript/React app
 FROM node:24-slim AS web

@@ -2710,13 +2710,23 @@ export class Engine {
 
   /** Removes all of an account's devices (admins only). Needs a connection. */
   async removeMember(conversationId: string, account: string) {
-    const { core } = this.ready()
+    const { account: sessionAccount, core } = this.ready()
+    const epoch = this.draftEpoch
     const conv = this.requireAdmin(conversationId)
     if (conv.channelParentId) throw new Error('Channel removal is not available yet')
     if (!conv.peers.includes(account)) throw new Error('Not a member of this group')
     this.requireCommitPossible()
     await this.exclusive(async () => {
       await this.flushOutbox(true)
+      // Recheck the session, authorization, and pending slot after the flush.
+      // A queued operation or delivery can change them before this lock runs.
+      if (this.endingSession || this.account !== sessionAccount || this.core !== core || this.draftEpoch !== epoch) {
+        throw new Error('The account session ended; try again')
+      }
+      const current = this.requireAdmin(conversationId)
+      if (current.channelParentId) throw new Error('Channel removal is not available yet')
+      if (!current.peers.includes(account)) throw new Error('Not a member of this group')
+      this.requireCommitPossible()
       // The removed member gets the commit too, so they learn they're out.
       const everyone = this.recipients(conversationId)
       const staged = core.removeMembers(fromHex(conversationId), [fromHex(account)], randomId())
@@ -5221,7 +5231,10 @@ export class Engine {
     return changed
   }
 
-  private async onDeliver(frame: ServerFrameView, currentSocket: () => boolean = () => true) {
+  private async onDeliver(
+    frame: Pick<ServerFrameView, 'conversationId' | 'envelope' | 'messageId' | 'welcome'>,
+    currentSocket: () => boolean = () => true,
+  ) {
     const { envelope, messageId } = frame
     const conversationId = toHex(frame.conversationId)
     const trackRestrictedDelivery = this.options.restrictedChannels && currentSocket()
@@ -5229,11 +5242,23 @@ export class Engine {
     const epoch = this.draftEpoch
     const account = this.account
     const sameSession = () => !this.endingSession && this.draftEpoch === epoch && this.account === account
-    await this.exclusive(async () => {
+    const deferred = await this.exclusive(async () => {
       if (!currentSocket() || this.deliveryFenced) return
       try {
         const id = toHex(messageId)
         if (!this.recent.has(id)) {
+          const conversation = this.conv(conversationId)
+          const departed = conversation?.status === 'removed' || conversation?.status === 'left'
+          if (departed && !conversation.channelParentId && !awaitingChannelBinding(conversation)) {
+            const core = this.core
+            const known = core?.conversationIds().some((id: Uint8Array) => toHex(id) === conversationId)
+            if (frame.welcome || (core && (!known || !core.isActive(frame.conversationId) ||
+                core.isFutureGroupDelivery(frame.conversationId, envelope)))) {
+              // Keep unprocessed traffic on the relay. A newer inner epoch
+              // can justify deferral, not acceptance or reactivation.
+              return true
+            }
+          }
           if (!frame.welcome && !this.state.conversations[conversationId]) {
             // When someone adds us, other members can react to the commit
             // (e.g. send their profile) before the adder's welcome reaches the
@@ -5282,7 +5307,7 @@ export class Engine {
       if (remaining) this.restrictedDeliveries.set(conversationId, remaining)
       else this.restrictedDeliveries.delete(conversationId)
     })
-    if (!currentSocket() || this.deliveryFenced) return
+    if (deferred || !currentSocket() || this.deliveryFenced) return
     this.commitDepartures()
     void this.repairRestrictedChannels()
     void this.flushOutbox()
