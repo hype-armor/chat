@@ -123,17 +123,26 @@ export class CoreClient {
      * Installs a call's SFrame keys for the current epoch (ADR-0030).
      */
     installCallKeys(conversation_id: Uint8Array, call_id: Uint8Array, media: CallMedia): void;
+    /**
+     * Install the copy that the worker has already committed to its storage.
+     * Preserve the JavaScript client's identity for unrelated async work.
+     */
+    installVerifiedRejoin(staged: CoreClient): void;
     isActive(conversation_id: Uint8Array): boolean;
+    isDepartureEnvelope(group: Uint8Array, envelope: Uint8Array): boolean;
     /**
      * Reads unauthenticated metadata for deferral of departed group traffic.
      * A match does not authorize acceptance or acknowledgement.
      */
     isFutureGroupDelivery(delivered_id: Uint8Array, envelope: Uint8Array): boolean;
+    isPreRejoinDelivery(group: Uint8Array, envelope: Uint8Array, epoch: bigint): boolean;
+    isRejoinSource(group: Uint8Array): boolean;
     /**
      * The identity a key package claims, so the worker can check it against
      * the device it asked the directory for before staging an add (H1).
      */
     keyPackageIdentity(key_package: Uint8Array): Uint8Array;
+    keyPackageSigningKey(key_package: Uint8Array): Uint8Array;
     keyPackages(count: number): Array<any>;
     /**
      * Returns the encoded `Envelope` of a proposal removing this device.
@@ -146,6 +155,8 @@ export class CoreClient {
      */
     memberKeys(conversation_id: Uint8Array): Array<any>;
     members(conversation_id: Uint8Array): Array<any>;
+    membershipEpoch(group: Uint8Array): bigint;
+    publicSigningKey(): Uint8Array;
     /**
      * Decrypts an encoded `Envelope`.
      */
@@ -175,7 +186,7 @@ export class CoreClient {
     /**
      * `admins`: account ids (16 bytes each) in priority order.
      */
-    sendGroupInfo(conversation_id: Uint8Array, name: string, admins: Array<any>, sent_at_ms: number, message_id: Uint8Array): Uint8Array;
+    sendGroupInfo(conversation_id: Uint8Array, name: string, admins: Array<any>, sent_at_ms: number, message_id: Uint8Array, granted_admin?: Uint8Array | null): Uint8Array;
     /**
      * Encrypts one current-state attestation. This does not prove the claimed
      * original authorship. An absent state is invalid, not an explicit clear.
@@ -230,6 +241,12 @@ export class CoreClient {
      * Contains private keys: encrypt before storing.
      */
     snapshot(): Uint8Array;
+    /**
+     * Only for a worker that verified this exact invitation and obtained
+     * the returning user's approval. The calling client is not changed.
+     * `verifier_binding` is the 32-byte identity then the 32-byte signing-key digest.
+     */
+    stageVerifiedRejoin(group: Uint8Array, message_id: Uint8Array, welcome: Uint8Array, epoch: bigint, package_hash: Uint8Array, verifier_binding: Uint8Array): CoreClient;
     /**
      * `identities`: one 32-byte `account ‖ device` id per key package, in
      * the same order (audit H1).
@@ -289,6 +306,14 @@ export class EventView {
      * Admin account ids from a `GroupInfo`, 16 bytes each, concatenated.
      */
     groupAdmins: Uint8Array;
+    /**
+     * The account named in an explicit admin grant, if present.
+     */
+    get groupGrantedAdmin(): Uint8Array | undefined;
+    /**
+     * The account named in an explicit admin grant, if present.
+     */
+    set groupGrantedAdmin(value: Uint8Array | null | undefined);
     get groupName(): string | undefined;
     set groupName(value: string | null | undefined);
     get groupTopicClock(): number | undefined;
@@ -635,6 +660,7 @@ export interface InitOutput {
     readonly __wbg_get_eventview_deviceSync: (a: number) => [number, number];
     readonly __wbg_get_eventview_displayName: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupAdmins: (a: number) => [number, number];
+    readonly __wbg_get_eventview_groupGrantedAdmin: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupName: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupTopicClock: (a: number) => [number, number];
     readonly __wbg_get_eventview_groupTopicOriginalAuthor: (a: number) => [number, number];
@@ -739,6 +765,7 @@ export interface InitOutput {
     readonly __wbg_set_eventview_deviceSync: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_displayName: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupAdmins: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_eventview_groupGrantedAdmin: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupName: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupTopicClock: (a: number, b: number, c: number) => void;
     readonly __wbg_set_eventview_groupTopicOriginalAuthor: (a: number, b: number, c: number) => void;
@@ -823,14 +850,21 @@ export interface InitOutput {
     readonly coreclient_hasPendingProposals: (a: number, b: number, c: number) => [number, number, number];
     readonly coreclient_identity: (a: number) => [number, number];
     readonly coreclient_installCallKeys: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly coreclient_installVerifiedRejoin: (a: number, b: number) => void;
     readonly coreclient_isActive: (a: number, b: number, c: number) => [number, number, number];
+    readonly coreclient_isDepartureEnvelope: (a: number, b: number, c: number, d: number, e: number) => number;
     readonly coreclient_isFutureGroupDelivery: (a: number, b: number, c: number, d: number, e: number) => number;
+    readonly coreclient_isPreRejoinDelivery: (a: number, b: number, c: number, d: number, e: number, f: bigint) => number;
+    readonly coreclient_isRejoinSource: (a: number, b: number, c: number) => number;
     readonly coreclient_keyPackageIdentity: (a: number, b: number, c: number) => [number, number, number, number];
+    readonly coreclient_keyPackageSigningKey: (a: number, b: number, c: number) => [number, number, number, number];
     readonly coreclient_keyPackages: (a: number, b: number) => [number, number, number];
     readonly coreclient_lastSentContentHash: (a: number) => [number, number];
     readonly coreclient_leave: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
     readonly coreclient_memberKeys: (a: number, b: number, c: number) => [number, number, number];
     readonly coreclient_members: (a: number, b: number, c: number) => [number, number, number];
+    readonly coreclient_membershipEpoch: (a: number, b: number, c: number) => [bigint, number, number];
+    readonly coreclient_publicSigningKey: (a: number) => [number, number];
     readonly coreclient_receive: (a: number, b: number, c: number) => [number, number, number];
     readonly coreclient_removeMembers: (a: number, b: number, c: number, d: any, e: number, f: number) => [number, number, number];
     readonly coreclient_restore: (a: number, b: number) => [number, number, number];
@@ -838,7 +872,7 @@ export interface InitOutput {
     readonly coreclient_sendCall: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number) => [number, number, number, number];
     readonly coreclient_sendDeletion: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly coreclient_sendDeviceSync: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
-    readonly coreclient_sendGroupInfo: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number) => [number, number, number, number];
+    readonly coreclient_sendGroupInfo: (a: number, b: number, c: number, d: number, e: number, f: any, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
     readonly coreclient_sendGroupTopic: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => [number, number, number, number];
     readonly coreclient_sendGroupTopicAttestation: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number) => [number, number, number, number];
     readonly coreclient_sendGroupTopicRequest: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
@@ -852,6 +886,7 @@ export interface InitOutput {
     readonly coreclient_sendText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly coreclient_sendTyping: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly coreclient_snapshot: (a: number) => [number, number, number, number];
+    readonly coreclient_stageVerifiedRejoin: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number, k: number, l: number) => [number, number, number];
     readonly coreclient_startConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly coreclient_startRestrictedConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly decodeQr: (a: number, b: number, c: number, d: number) => [number, number];
