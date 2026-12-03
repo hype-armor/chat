@@ -104,7 +104,9 @@ test('group title menu opens info and keeps group actions on one row', async ({ 
   await expect(ann.getByRole('button', { name: 'Back to conversation' })).toBeFocused()
   await closeDetails(ann)
   await ann.getByRole('button', { name: 'Conversation menu' }).click()
-  await expect(ann.getByRole('menuitem')).toHaveText(['Group voice call', 'Group video call', 'Group info', 'Add people'])
+  await expect(ann.getByRole('menuitem')).toHaveText([
+    'Group voice call', 'Group video call', 'Group info', 'Verify a returning device', 'Add people',
+  ])
   await ann.getByRole('menuitem', { name: 'Add people', exact: true }).click()
   await expect(ann.getByRole('menu')).toBeHidden()
   await expect(ann.getByLabel('Usernames to add')).toBeVisible()

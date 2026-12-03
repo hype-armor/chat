@@ -17,6 +17,7 @@ import type {
   StorageUsage,
   InviteOffer,
   LinkOffer,
+  RejoinCode,
   LocationInfo,
   MediaInfo,
   MediaSettings,
@@ -49,14 +50,15 @@ export function canEncryptCalls(): boolean {
 }
 import workerUrl from './worker.ts?worker&url'
 
-// One worker per page in the topic experiment. React can call its render
-// initializer twice in development; an unused worker must not take the lock.
-let topicClient: CoreClient | undefined
+// React can initialize a page twice in development. An unused worker
+// must not end up holding this page's lifetime storage lock.
+let pageClient: CoreClient | undefined
 
 /** The subset of `Worker` the client uses, so tests can substitute a fake. */
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void
   addEventListener(type: 'message', listener: (event: MessageEvent<ResponseEnvelope>) => void): void
+  addEventListener(type: 'error' | 'messageerror', listener: () => void): void
 }
 
 /** Promise-based access to the core worker, plus its pushed events. */
@@ -64,9 +66,12 @@ export class CoreClient {
   private nextId = 1
   private pending = new Map<number, (body: CoreResponseBody) => void>()
   private listeners = new Set<(event: CoreEvent) => void>()
+  private failed = false
+  private readonly failureMessage = 'The app lost contact with its chat worker. Reload the page to recover. The outcome of any pending action may be unknown.'
 
   constructor(private readonly worker: WorkerLike) {
     worker.addEventListener('message', ({ data }) => {
+      if (this.failed) return
       if ('event' in data) {
         for (const listener of this.listeners) listener(data.event)
         return
@@ -77,17 +82,27 @@ export class CoreClient {
         resolve(data.body)
       }
     })
+    const fail = () => {
+      if (this.failed) return
+      this.failed = true
+      const body: CoreResponseBody = { type: 'error', message: this.failureMessage }
+      for (const resolve of this.pending.values()) resolve(body)
+      this.pending.clear()
+      const event: CoreEvent = { type: 'view', view: { phase: 'startup-error', message: this.failureMessage } }
+      for (const listener of this.listeners) listener(event)
+    }
+    worker.addEventListener('error', fail)
+    worker.addEventListener('messageerror', fail)
   }
 
   static start(): CoreClient {
-    const create = () => new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' }))
-    if (import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true') return (topicClient ??= create())
-    return create()
+    return (pageClient ??= new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' })))
   }
 
   /** Subscribes to worker events; returns an unsubscribe function. */
   subscribe(listener: (event: CoreEvent) => void): () => void {
     this.listeners.add(listener)
+    if (this.failed) listener({ type: 'view', view: { phase: 'startup-error', message: this.failureMessage } })
     return () => this.listeners.delete(listener)
   }
 
@@ -125,6 +140,22 @@ export class CoreClient {
 
   async addMembers(conversationId: string, usernames: string[], accountIds?: string[]) {
     expect(await this.call({ type: 'addMembers', conversationId, usernames, accountIds }), 'ok')
+  }
+
+  async beginVerifiedRejoin(conversationId: string): Promise<RejoinCode> {
+    return expect(await this.call({ type: 'beginVerifiedRejoin', conversationId }), 'rejoinCode').code
+  }
+
+  async cancelVerifiedRejoin(conversationId: string, requestId: string) {
+    expect(await this.call({ type: 'cancelVerifiedRejoin', conversationId, requestId }), 'ok')
+  }
+
+  async confirmVerifiedRejoin(conversationId: string, code: string) {
+    expect(await this.call({ type: 'confirmVerifiedRejoin', conversationId, code }), 'ok')
+  }
+
+  async issueVerifiedRejoin(conversationId: string, code: string): Promise<RejoinCode> {
+    return expect(await this.call({ type: 'issueVerifiedRejoin', conversationId, code }), 'rejoinCode').code
   }
 
   async pushKey(): Promise<string> {
@@ -306,8 +337,8 @@ export class CoreClient {
   }
 
   /** Sends a photo or file; `caption` may be empty. */
-  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number): Promise<TextSent> {
-    const { draft, consumedRevision } = expect(await this.call({ type: 'sendFile', conversationId, file, caption, media, draftRevision }), 'fileSent')
+  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number, rejoinGeneration?: string): Promise<TextSent> {
+    const { draft, consumedRevision } = expect(await this.call({ type: 'sendFile', conversationId, file, caption, media, draftRevision, rejoinGeneration }), 'fileSent')
     return { ...(draft === undefined ? {} : { draft }), ...(consumedRevision === undefined ? {} : { consumedRevision }) }
   }
 
@@ -436,10 +467,16 @@ export class CoreClient {
   }
 
   private call(request: CoreRequest): Promise<CoreResponseBody> {
+    if (this.failed) return Promise.resolve({ type: 'error', message: this.failureMessage })
     const id = this.nextId++
     return new Promise((resolve) => {
       this.pending.set(id, resolve)
-      this.worker.postMessage({ id, request })
+      try {
+        this.worker.postMessage({ id, request })
+      } catch (error) {
+        this.pending.delete(id)
+        resolve({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+      }
     })
   }
 }
