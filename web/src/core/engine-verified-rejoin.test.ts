@@ -175,6 +175,22 @@ describe('settled verified group invitation', () => {
     const messageId = byteFields(welcome!).get(6)![0]
     expect(approval.nonce).toBe(live.nonce)
     const frame = { conversationId: id, messageId, envelope: welcome!, welcome: true }
+    const binding = approval.verifier + approval.verifierKey
+    const stage = (bindingHex: string, packageHex = approval.keyPackage) =>
+      receivingCore.stageVerifiedRejoin(id, messageId, welcome!, approval.epoch, fromHex(packageHex), fromHex(bindingHex))
+    const removedSnapshot = receivingCore.snapshot()
+    for (const invalid of ['', binding.slice(0, 62), binding.slice(0, 64), binding.slice(2), binding + '00']) {
+      expect(() => stage(invalid)).toThrow('invalid rejoin proof field')
+    }
+    for (const invalid of [approval.keyPackage.slice(2), approval.keyPackage + '00']) {
+      expect(() => stage(binding, invalid)).toThrow('invalid rejoin proof field')
+    }
+    const flipFirstByte = (hex: string) => (parseInt(hex.slice(0, 2), 16) ^ 1).toString(16).padStart(2, '0') + hex.slice(2)
+    for (const invalid of [approval.verifierKey + approval.verifier,
+      flipFirstByte(approval.verifier) + approval.verifierKey, approval.verifier + flipFirstByte(approval.verifierKey)]) {
+      expect(() => stage(invalid)).toThrow('verified welcome does not match')
+    }
+    expect(receivingCore.snapshot()).toEqual(removedSnapshot)
     const store = new Map<string, Uint8Array>()
     const putBatch = vi.fn(async (batch: [string, Uint8Array][]) => {
       for (const [key, data] of batch) store.set(key, data)

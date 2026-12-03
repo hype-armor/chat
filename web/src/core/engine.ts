@@ -5422,7 +5422,7 @@ export class Engine {
     let draft: CoreClient
     try {
       draft = core.stageVerifiedRejoin(frame.conversationId, frame.messageId, frame.envelope, approval.epoch,
-        fromHex(approval.keyPackage), fromHex(approval.verifier), fromHex(approval.verifierKey))
+        fromHex(approval.keyPackage), fromHex(approval.verifier + approval.verifierKey))
     } catch {
       return false
     }

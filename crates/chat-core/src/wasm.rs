@@ -692,6 +692,7 @@ impl CoreClient {
 
     /// Only for a worker that verified this exact invitation and obtained
     /// the returning user's approval. The calling client is not changed.
+    /// `verifier_binding` is the 32-byte identity then the 32-byte signing-key digest.
     #[wasm_bindgen(js_name = stageVerifiedRejoin)]
     pub fn stage_verified_rejoin(
         &self,
@@ -700,9 +701,11 @@ impl CoreClient {
         welcome: &[u8],
         epoch: u64,
         package_hash: &[u8],
-        verifier: &[u8],
-        verifier_key_hash: &[u8],
+        verifier_binding: &[u8],
     ) -> Result<CoreClient, JsError> {
+        let (verifier, verifier_key_hash) = verifier_binding
+            .split_at_checked(32)
+            .ok_or_else(|| JsError::new("invalid rejoin proof field"))?;
         let to_proof_field = |slice: &[u8]| -> Result<[u8; 32], JsError> {
             slice
                 .try_into()

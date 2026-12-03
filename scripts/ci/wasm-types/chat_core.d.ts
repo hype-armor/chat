@@ -244,8 +244,9 @@ export class CoreClient {
     /**
      * Only for a worker that verified this exact invitation and obtained
      * the returning user's approval. The calling client is not changed.
+     * `verifier_binding` is the 32-byte identity then the 32-byte signing-key digest.
      */
-    stageVerifiedRejoin(group: Uint8Array, message_id: Uint8Array, welcome: Uint8Array, epoch: bigint, package_hash: Uint8Array, verifier: Uint8Array, verifier_key_hash: Uint8Array): CoreClient;
+    stageVerifiedRejoin(group: Uint8Array, message_id: Uint8Array, welcome: Uint8Array, epoch: bigint, package_hash: Uint8Array, verifier_binding: Uint8Array): CoreClient;
     /**
      * `identities`: one 32-byte `account ‖ device` id per key package, in
      * the same order (audit H1).
@@ -885,7 +886,7 @@ export interface InitOutput {
     readonly coreclient_sendText: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number) => [number, number, number, number];
     readonly coreclient_sendTyping: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number, number];
     readonly coreclient_snapshot: (a: number) => [number, number, number, number];
-    readonly coreclient_stageVerifiedRejoin: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
+    readonly coreclient_stageVerifiedRejoin: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: bigint, i: number, j: number, k: number, l: number) => [number, number, number];
     readonly coreclient_startConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly coreclient_startRestrictedConversation: (a: number, b: any, c: any, d: number, e: number) => [number, number, number];
     readonly decodeQr: (a: number, b: number, c: number, d: number) => [number, number];
