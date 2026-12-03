@@ -43,10 +43,8 @@ multiple-versions = "warn"
 wildcards = "warn"
 
 [licenses]
-# This project is AGPL-3.0-or-later (workspace crates). Every other crate
-# must use a permissive licence.
+# Workspace crates are MIT. Other crates must use a license in this list.
 allow = [
-  "AGPL-3.0-or-later",
   "MIT",
   "MIT-0",
   "Apache-2.0",

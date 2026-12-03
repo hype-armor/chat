@@ -1,6 +1,6 @@
 # ADR-0012: Licence: AGPL-3.0-or-later (code), CC BY 4.0 (spec)
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0053](0053-mit-code-licence.md)
 - **Date:** 2026-10-28
 - **Related requirements:** NFR-SEC-8
 

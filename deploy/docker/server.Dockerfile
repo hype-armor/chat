@@ -23,6 +23,7 @@ COPY --from=build /out/chat-server /usr/local/bin/chat-server
 COPY --from=build /out/chat-admin /usr/local/bin/chat-admin
 # Map areas downloaded on demand (CHAT_TILES_DIR); a volume in practice.
 COPY --from=build --chown=nonroot:nonroot /out/tile-cache /srv/tile-cache
+COPY --from=build /src/LICENSE /usr/share/licenses/chat/LICENSE
 USER nonroot
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/chat-server"]

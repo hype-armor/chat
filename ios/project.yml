@@ -21,6 +21,11 @@ targets:
         buildPhase: resources
       - path: capacitor.config.json
         buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: ThirdPartyNotices
+        type: folder
+        buildPhase: resources
       - path: public
         type: folder
         buildPhase: resources
