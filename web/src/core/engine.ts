@@ -538,6 +538,8 @@ export class Engine {
   private deletionKnown = new Map<string, DeletionOriginal[]>()
   private draftEpoch = 0
   private endingSession = false
+  private startingDirectChats = new Map<string, { account: Account; core: CoreClient; epoch: number; promise: Promise<string> }>()
+  private acceptingDirectChats = new Set<string>()
   private usernameRefresh: Promise<void> = Promise.resolve()
   private usernameBackgroundSync?: Promise<void>
   private deletionInProgress = false
@@ -611,7 +613,7 @@ export class Engine {
     if (!this.store) return { phase: 'loading' }
     if (!this.account) return { phase: 'signed-out', notice: this.notice }
     const conversations = Object.values(this.state.conversations)
-      .filter((c) => !c.self && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
+      .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
       .sort((a, b) => b.lastAt - a.lastAt)
       .map((c) => ({
@@ -1369,6 +1371,7 @@ export class Engine {
     // Invalidate queued RPCs and transport now, then clear after an in-flight write ends.
     this.endingSession = true
     this.draftEpoch++
+    this.startingDirectChats.clear()
     // A fetch for the old account can remain pending indefinitely. Do not
     // let it hold the next account's username synchronization queue.
     this.usernameRefresh = Promise.resolve()
@@ -1411,6 +1414,7 @@ export class Engine {
       this.account = undefined
       this.core = undefined
       this.state = emptyState()
+      this.acceptingDirectChats.clear()
       this.draftChanges.clear()
       this.notice = notice
       await this.store.clear()
@@ -1620,10 +1624,11 @@ export class Engine {
   }
 
   /** Claims key packages for some devices (hex ids) of an account. */
-  private async deviceInvitee(account: string, devices: string[]): Promise<Invitee | undefined> {
+  private async deviceInvitee(account: string, devices: string[], checkSession?: () => void): Promise<Invitee | undefined> {
     const { account: me } = this.ready()
     if (devices.length === 0) return undefined
     const claimed = await api.claim(me.token, devices)
+    checkSession?.()
     const packages = new Map(Object.entries(claimed.key_packages).map(([id, kp]) => [deviceHex(id), kp]))
     const found = devices.filter((d) => packages.has(d))
     if (found.length === 0) return undefined
@@ -1657,9 +1662,9 @@ export class Engine {
   }
 
   /** This account's other devices, for new conversations. */
-  private async otherOwnDevices(): Promise<Invitee | undefined> {
+  private async otherOwnDevices(checkSession?: () => void): Promise<Invitee | undefined> {
     const thisDevice = deviceHex(this.ready().account.deviceId)
-    return this.ownInvitee(this.state.myDevices.filter((d) => d !== thisDevice))
+    return this.deviceInvitee(this.myAccount(), this.state.myDevices.filter((d) => d !== thisDevice), checkSession)
   }
 
   private async createSelfConversation(mine: string[], current: () => boolean) {
@@ -2174,20 +2179,66 @@ export class Engine {
 
   async startChat(name: string): Promise<string> {
     const { account, core } = this.ready()
+    const epoch = this.draftEpoch
+    const check = () => this.checkAccountSession(account, core, epoch)
+    check()
     const username = name.trim().toLowerCase()
     if (username === account.username) throw new Error("You can't start a chat with yourself")
     const found = await api.lookup(account.token, username)
+    check()
     const peer = found.account_id.replaceAll('-', '').toLowerCase()
     if (peer === account.accountId.replaceAll('-', '').toLowerCase()) throw new Error("You can't start a chat with yourself")
-    const existing = Object.values(this.state.conversations).find((c) => !c.channelParentId && !awaitingChannelBinding(c) && c.peers.length === 1 && c.peers[0] === peer)
+    const pending = this.startingDirectChats.get(peer)
+    if (pending?.account === account && pending.core === core && pending.epoch === epoch) {
+      const id = await pending.promise
+      check()
+      return id
+    }
+    const promise = this.findOrCreateDirectChat(account, core, username, peer, found.device_ids, check)
+    const start = { account, core, epoch, promise }
+    this.startingDirectChats.set(peer, start)
+    try {
+      const id = await promise
+      check()
+      return id
+    } finally {
+      if (this.startingDirectChats.get(peer) === start) this.startingDirectChats.delete(peer)
+    }
+  }
+
+  private activeDirectChat(core: CoreClient, peer: string): Conversation | undefined {
+    return Object.values(this.state.conversations).find((c) => {
+      if (c.self || c.status || c.channelParentId || awaitingChannelBinding(c) || isGroupView(c) ||
+          c.peers.length !== 1 || c.peers[0] !== peer) return false
+      try { return core.isActive(fromHex(c.id)) } catch { return false }
+    })
+  }
+
+  private async findOrCreateDirectChat(account: Account, core: CoreClient, username: string, peer: string, peerDevices: string[], check: () => void): Promise<string> {
+    // Incoming delivery can put its Welcome in memory before the durable write.
+    const existing = await this.exclusive(async () => {
+      check()
+      return this.activeDirectChat(core, peer)
+    })
+    check()
     if (existing) return existing.id
 
-    const claimed = await api.claim(account.token, found.device_ids)
-    const devices = Object.keys(claimed.key_packages)
-    if (devices.length === 0) throw new Error('This contact has no keys available right now; try again later')
-    const own = await this.otherOwnDevices()
+    const invitation = await (async () => {
+      const claimed = await api.claim(account.token, peerDevices)
+      check()
+      const devices = Object.keys(claimed.key_packages)
+      if (devices.length === 0) throw new Error('This contact has no keys available right now; try again later')
+      return { claimed, devices, own: await this.otherOwnDevices(check) }
+    })().then((keys) => ({ keys } as const), (error: unknown) => ({ error } as const))
+    check()
 
-    const id = await this.exclusive(async () => {
+    const { id, created } = await this.exclusive(async () => {
+      check()
+      // A received invitation can establish this conversation even if the claims failed.
+      const existing = this.activeDirectChat(core, peer)
+      if (existing) return { id: existing.id, created: false }
+      if ('error' in invitation) throw invitation.error
+      const { claimed, devices, own } = invitation.keys
       const identities = [
         ...devices.map((d) => makeIdentity(peer, deviceHex(d))),
         ...(own?.identities ?? []),
@@ -2201,22 +2252,39 @@ export class Engine {
       this.checkIdentities(identities.slice(0, devices.length), keyPackages.slice(0, devices.length))
       const started = core.startConversation(identities, keyPackages, randomId())
       const id = toHex(started.conversationId)
+      this.acceptingDirectChats.add(id)
       this.state.usernames[peer] = username
       this.state.conversations[id] = { id, peers: [peer], lastAt: Date.now() }
-      await this.observeKeysIn(id)
-      const welcomeId = randomId()
-      this.state.outbox.push({
-        messageId: toHex(welcomeId),
-        conversationId: id,
-        envelope: toBase64(started.welcome),
-        recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
-      })
-      this.queueProfile(id)
-      await this.persist()
-      return id
+      try {
+        await this.observeKeysIn(id)
+        check()
+        const welcomeId = randomId()
+        this.state.outbox.push({
+          messageId: toHex(welcomeId),
+          conversationId: id,
+          envelope: toBase64(started.welcome),
+          recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
+        })
+        this.queueProfile(id)
+        await this.persist()
+      } catch (error) {
+        // The MLS group exists in memory. Do not reuse it or transport its
+        // Welcome unless the snapshot and outbox were durably saved together.
+        // Sign-out instead clears this state under the same mutation lock.
+        if (!this.endingSession) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the original failure. */ }
+        }
+        throw error
+      }
+      this.acceptingDirectChats.delete(id)
+      return { id, created: true }
     })
-    this.emitView()
-    void this.flushOutbox()
+    check()
+    if (created) {
+      this.emitView()
+      void this.flushOutbox()
+    }
     return id
   }
 
@@ -2515,11 +2583,16 @@ export class Engine {
       if (!canSend()) throw new RestrictedAdmissionUnsent()
       await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
-    try { await attempt() } catch (error) {
-      if (!(error instanceof RestrictedAdmissionUnsent)) throw error
-      // A receipt or another application delivery can race the durable write.
-      // Apply queued deliveries, then retry once with the same unspent claims.
-      await attempt()
+    // Only a confirmed-unsent admission may reuse these claims. Each attempt
+    // releases the lock for queued deliveries and rechecks the entire plan.
+    for (let attempts = 0; ; attempts++) {
+      try {
+        await attempt()
+        break
+      } catch (error) {
+        if (!(error instanceof RestrictedAdmissionUnsent)) throw error
+        if (attempts >= 2) throw new Error('The channel is busy; try again after it synchronizes')
+      }
     }
     this.emitView()
     void this.flushOutbox()
@@ -2609,7 +2682,7 @@ export class Engine {
       const claimed = await api.claim(account.token, batch.map(({ device }) => uuid(device)))
       const keys = batch.map(({ device }) => {
         const encoded = claimed.key_packages[uuid(device)]
-        if (!encoded) throw new Error('A parent group device has no available keys; try again later')
+        if (!encoded) throw new Error('No key was available for a parent group device. Its keys may be unavailable, or this device may have reached its claim limit. Try again later.')
         return fromBase64(encoded)
       })
       this.checkIdentities(batch.map(({ account, device }) => makeIdentity(account, device)), keys)
@@ -6135,6 +6208,7 @@ export class Engine {
         const initialWelcomes = new Set(this.state.outbox.filter((item) => item.restrictedChannelSetup === 'welcome').map((item) => item.conversationId))
         const item = this.state.outbox.find((item) => {
           const { conversationId, groupTopic } = item
+          if (this.acceptingDirectChats.has(conversationId)) return false
           const conv = this.conv(conversationId)
           // Pause ordinary application sends as soon as the app marks the
           // group departed, even before the authenticated removal arrives.
@@ -6520,11 +6594,15 @@ export class Engine {
     }
   }
 
-  /** Validate UI-selected IDs independently of the UI, including after async waits. */
-  private checkGroupSelection(account: Account, core: CoreClient, epoch: number, accountIds: string[]) {
+  private checkAccountSession(account: Account, core: CoreClient, epoch: number) {
     if (this.endingSession || this.account !== account || this.core !== core || this.draftEpoch !== epoch) {
       throw new Error('The account session ended; try again')
     }
+  }
+
+  /** Validate UI-selected IDs independently of the UI, including after async waits. */
+  private checkGroupSelection(account: Account, core: CoreClient, epoch: number, accountIds: string[]) {
+    this.checkAccountSession(account, core, epoch)
     for (const id of accountIds) {
       const normalized = id.replaceAll('-', '').toLowerCase()
       if (!/^[0-9a-f]{32}$/.test(normalized) || normalized === deviceHex(account.accountId) ||

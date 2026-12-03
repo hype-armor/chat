@@ -58,6 +58,7 @@ let pageClient: CoreClient | undefined
 export interface WorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void
   addEventListener(type: 'message', listener: (event: MessageEvent<ResponseEnvelope>) => void): void
+  addEventListener(type: 'error' | 'messageerror', listener: () => void): void
 }
 
 /** Promise-based access to the core worker, plus its pushed events. */
@@ -65,9 +66,12 @@ export class CoreClient {
   private nextId = 1
   private pending = new Map<number, (body: CoreResponseBody) => void>()
   private listeners = new Set<(event: CoreEvent) => void>()
+  private failed = false
+  private readonly failureMessage = 'The app lost contact with its chat worker. Reload the page to recover. The outcome of any pending action may be unknown.'
 
   constructor(private readonly worker: WorkerLike) {
     worker.addEventListener('message', ({ data }) => {
+      if (this.failed) return
       if ('event' in data) {
         for (const listener of this.listeners) listener(data.event)
         return
@@ -78,6 +82,17 @@ export class CoreClient {
         resolve(data.body)
       }
     })
+    const fail = () => {
+      if (this.failed) return
+      this.failed = true
+      const body: CoreResponseBody = { type: 'error', message: this.failureMessage }
+      for (const resolve of this.pending.values()) resolve(body)
+      this.pending.clear()
+      const event: CoreEvent = { type: 'view', view: { phase: 'startup-error', message: this.failureMessage } }
+      for (const listener of this.listeners) listener(event)
+    }
+    worker.addEventListener('error', fail)
+    worker.addEventListener('messageerror', fail)
   }
 
   static start(): CoreClient {
@@ -87,6 +102,7 @@ export class CoreClient {
   /** Subscribes to worker events; returns an unsubscribe function. */
   subscribe(listener: (event: CoreEvent) => void): () => void {
     this.listeners.add(listener)
+    if (this.failed) listener({ type: 'view', view: { phase: 'startup-error', message: this.failureMessage } })
     return () => this.listeners.delete(listener)
   }
 
@@ -451,10 +467,16 @@ export class CoreClient {
   }
 
   private call(request: CoreRequest): Promise<CoreResponseBody> {
+    if (this.failed) return Promise.resolve({ type: 'error', message: this.failureMessage })
     const id = this.nextId++
     return new Promise((resolve) => {
       this.pending.set(id, resolve)
-      this.worker.postMessage({ id, request })
+      try {
+        this.worker.postMessage({ id, request })
+      } catch (error) {
+        this.pending.delete(id)
+        resolve({ type: 'error', message: error instanceof Error ? error.message : String(error) })
+      }
     })
   }
 }
