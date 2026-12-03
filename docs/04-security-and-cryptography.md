@@ -40,7 +40,7 @@ graph (who talks to whom), group membership, timing/presence metadata.
 | FS / PCS in groups | Strong, built in | Good 1:1; group PCS weaker | Weaker |
 | Standardisation | IETF standard | De-facto standard, well studied | Matrix spec; moving to MLS |
 | Post-quantum | PQ/hybrid ciphersuites being standardised | PQXDH + SPQR (shipped by Signal) | Not yet |
-| Mature libraries | OpenMLS (Rust, MIT; compiles to WASM), MLS++ (C++, BSD) | libsignal (Rust, AGPL-3.0 — fine now we're fully open — but no supported browser/WASM build) | vodozemac (Rust, Apache-2.0; WASM) |
+| Mature libraries | OpenMLS (Rust, MIT; compiles to WASM), MLS++ (C++, BSD) | libsignal (Rust, AGPL-3.0; requires a separate licensing review and has no supported browser/WASM build) | vodozemac (Rust, Apache-2.0; WASM) |
 | Ordering requirement | Needs a Delivery Service to **order commits** — tension with offline mode | No global ordering needed — great for offline | No global ordering |
 | Real-world | Webex, RCS (GSMA Universal Profile 3.0), Wire, Discord DAVE | Signal, WhatsApp | Element/Matrix |
 
