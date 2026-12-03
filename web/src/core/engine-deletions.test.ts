@@ -4,9 +4,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { Engine } from './engine'
 import { CoreClient, initSync } from './pkg/chat_core.js'
 import { SecureStore } from './storage'
-import { fromHex, makeIdentity } from './ids'
+import { fromHex, makeIdentity, toHex } from './ids'
 import { DELETE_WINDOW_MS, type DeletionLedger } from './deletions'
-import { api } from './api'
+import { api, toBase64 } from './api'
 import * as transfers from './transfers'
 import * as attachments from './attachments'
 import { deriveBackupKeys, openBackup } from './backup'
@@ -53,6 +53,35 @@ function setup() {
   const rows = () => engine.messages(conversation)
   return { engine, events, values, files, account, core, store, putBatch, flush, apply, ledger, rows }
 }
+type BackupHistory = {
+  messages: Record<string, { id: string; text: string; status: string }[]>
+  deletions: DeletionLedger
+  state: { avatars: Record<string, string> }
+}
+async function backupFixture() {
+  const s = setup()
+  const keys = await deriveBackupKeys(new Uint8Array(16))
+  s.store.getKey.mockResolvedValue(keys.encryption)
+  s.engine['state'].backup = { lastAt: at }
+  const started = deferred<void>(), finish = deferred<Uint8Array>()
+  const upload = vi.spyOn(api, 'uploadBackup').mockImplementationOnce(async () => {
+    started.resolve()
+    return finish.promise
+  }).mockResolvedValue(new Uint8Array())
+  const payload = (index: number) => openBackup<BackupHistory>(keys.encryption, upload.mock.calls[index][1])
+  const nextScheduled = async () => {
+    const scheduled = vi.spyOn(s.engine, 'backupNow')
+    s.engine['connection'] = 'online'
+    s.engine['startBackupTimer']()
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(scheduled).toHaveBeenCalledTimes(1)
+    await scheduled.mock.results[0].value
+    expect(upload).toHaveBeenCalledTimes(2)
+    return payload(1)
+  }
+  return { ...s, started, finish, upload, payload, nextScheduled }
+}
+
 beforeAll(() => initSync({ module: readFileSync(new URL('./pkg/chat_core_bg.wasm', import.meta.url)) }))
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(at + 100) })
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
@@ -304,6 +333,101 @@ describe('worker message deletion', () => {
     await s.engine['applyLive'](conversation, me, true, '98'.repeat(16), at + 100, { sessionId: fromHex(sessionId), location: { latitude: 1, longitude: 2, accuracyM: 1, free }, expiresAtMs: at + 100_000 } as unknown as Parameters<Engine['applyLive']>[5])
     expect(free).toHaveBeenCalled()
     expect(await s.rows()).toEqual([])
+  })
+
+  it.each(['append', 'settle'] as const)('uploads history changes from %s on the next scheduled backup', async (change) => {
+    const s = await backupFixture()
+    const id = 'ab'.repeat(16)
+    if (change === 'settle') s.values.set(historyKey, [{ ...original, status: 'sending' }])
+    const first = s.engine.backupNow()
+    await s.started.promise
+    await s.engine['exclusive'](async () => {
+      if (change === 'append') await s.engine['appendMessage'](conversation, { ...original, id, text: 'new message' })
+      else await s.engine['setStatus'](conversation, target, 'sent')
+    })
+    s.finish.resolve(new Uint8Array())
+    await first
+    expect(s.engine['backupDirty']).toBe(true)
+    const old = (await s.payload(0)).messages[conversation]
+    const next = (await s.nextScheduled()).messages[conversation]
+    if (change === 'append') {
+      expect(old.map((m) => m.id)).not.toContain(id)
+      expect(next).toContainEqual(expect.objectContaining({ id, text: 'new message' }))
+    } else {
+      expect(old).toContainEqual(expect.objectContaining({ id: target, status: 'sending' }))
+      expect(next).toContainEqual(expect.objectContaining({ id: target, status: 'sent' }))
+    }
+    expect(s.engine['backupDirty']).toBe(false)
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(s.upload).toHaveBeenCalledTimes(2)
+  })
+
+  it('backs up an avatar from deferred own-device sync after an older upload completes', async () => {
+    const s = await backupFixture()
+    const self = '77'.repeat(16), linked = '99'.repeat(16)
+    s.engine['state'].conversations[conversation].status = 'left'
+    s.engine['state'].conversations[self] = { id: self, peers: [], self: true, lastAt: at }
+    s.core.members = (id?: Uint8Array) => id && toHex(id) === self ? [identity, makeIdentity(me, linked)] : [identity, sender]
+    vi.spyOn(api, 'devices').mockResolvedValue({ devices: [device, linked].map((id) => ({
+      device_id: id, current: id === device, added_on: '', last_seen_on: null,
+    })) })
+    const avatar = toBase64(new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]))
+    s.engine['pendingSyncs'].push({
+      conversationId: self, device: linked, accountId: me, epoch: s.engine['draftEpoch'],
+      bytes: new TextEncoder().encode(JSON.stringify({ avatars: { [peer]: avatar } })),
+    })
+    const first = s.engine.backupNow()
+    await s.started.promise
+    s.engine['connection'] = 'online'
+    await s.engine['runSync']()
+    expect(s.engine.avatarOf(peer)).toBe(avatar)
+    expect(s.putBatch).not.toHaveBeenCalled()
+    s.finish.resolve(new Uint8Array())
+    await first
+    expect((await s.payload(0)).state.avatars[peer]).toBeUndefined()
+    expect((await s.nextScheduled()).state.avatars[peer]).toBe(avatar)
+    expect(s.engine['backupDirty']).toBe(false)
+  })
+
+  it('keeps a deletion pending when an older upload completes', async () => {
+    const s = await backupFixture()
+    const first = s.engine.backupNow()
+    await s.started.promise
+    await s.engine.deleteMessage(conversation, target, 'me')
+    s.finish.resolve(new Uint8Array())
+    await first
+    expect(s.engine['state'].backup?.lastAt).toBe(at)
+    const current = await s.nextScheduled()
+    expect(current.deletions.records).toContainEqual(expect.objectContaining({ scope: 'me', target }))
+    expect(JSON.stringify(current.messages[conversation])).not.toContain(original.text)
+  })
+
+  it('does not settle a backup against a replacement session', async () => {
+    const s = await backupFixture()
+    const first = s.engine.backupNow()
+    await s.started.promise
+    s.engine['draftEpoch']++
+    s.engine['account'] = { ...s.account, accountId: '99'.repeat(16) }
+    s.engine['state'].backup = { lastAt: at - 1 }
+    s.engine['backupDirty'] = true
+    s.finish.resolve(new Uint8Array())
+    await expect(first).rejects.toThrow('session ended')
+    expect(s.engine['state'].backup.lastAt).toBe(at - 1)
+    expect(s.engine['backupDirty']).toBe(true)
+    expect(s.putBatch).not.toHaveBeenCalled()
+  })
+
+  it('keeps changes pending if writing backup completion fails', async () => {
+    const s = await backupFixture()
+    const first = s.engine.backupNow()
+    await s.started.promise
+    const id = 'ab'.repeat(16)
+    await s.engine['exclusive'](() => s.engine['appendMessage'](conversation, { ...original, id, text: 'new message' }))
+    s.putBatch.mockRejectedValueOnce(new Error('storage full'))
+    s.finish.resolve(new Uint8Array())
+    await expect(first).rejects.toThrow('storage full')
+    expect(s.engine['backupDirty']).toBe(true)
+    expect((await s.nextScheduled()).messages[conversation]).toContainEqual(expect.objectContaining({ id }))
   })
 
   it('retains only a minimal pending Me upload capsule and purges it on permanent failure', async () => {

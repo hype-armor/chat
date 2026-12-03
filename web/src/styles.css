@@ -842,6 +842,11 @@ button.link.danger {
   gap: 0.5rem;
 }
 
+.device-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .link-new {
   display: grid;
   gap: 0.75rem;
