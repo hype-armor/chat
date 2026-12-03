@@ -16,6 +16,8 @@ concurrency:
 
 jobs:
   checks:
+    # Approve only the transition from the reviewed baseline, not reruns or later pushes.
+    if: ${{ github.run_attempt == '1' && github.event.before == 'b885021c68844678a71aefa51d19417888b9d8dc' && !github.event.forced }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -28,7 +30,7 @@ jobs:
       - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3 websockets==15.0.1
       - run: python3 scripts/test-ci-graph.py
       - run: python3 scripts/ios-hosted/test-preflight.py
-      - run: shellcheck -x scripts/ios-hosted/*.sh && bash scripts/ios-hosted/test-safari-gate.sh
+      - run: shellcheck scripts/ios-hosted/run-mac.sh
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -45,6 +47,7 @@ jobs:
 
   web-assets:
     needs: checks
+    if: ${{ github.run_attempt == '1' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -80,6 +83,7 @@ jobs:
 
   simulator:
     needs: web-assets
+    if: ${{ github.run_attempt == '1' }}
     runs-on: macos-26
     timeout-minutes: 40
     steps:
@@ -96,8 +100,7 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
-          xcrun simctl help launch
-          xcrun simctl help openurl
+          xcrun simctl help keychain
       - uses: actions/download-artifact@v4
         with:
           name: ios-hosted-web-assets
@@ -113,7 +116,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the disposable native relay once
         run: cargo build --locked -j "$(sysctl -n hw.logicalcpu)" -p chat-server --bin chat-server
-      - name: Gate the single signed app build on trusted Safari HTTPS and WSS
+      - name: Verify the private route, then test one signed Capacitor app
         run: bash scripts/ios-hosted/run-mac.sh
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

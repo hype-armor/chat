@@ -8,8 +8,8 @@ final class HostedTests: XCTestCase {
         let status = app.staticTexts["HostedStatus"]
         let completed = NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@", "Passed:", "Failed:")
         let progress = XCTNSPredicateExpectation(predicate: completed, object: status)
-        // 5 steps can each take 30 seconds, plus the 2 initial page waits.
-        XCTAssertEqual(XCTWaiter.wait(for: [progress], timeout: 185), .completed, status.label)
+        // Allow 2 bounded transport checks, the chat page waits, and 5 chat steps.
+        XCTAssertEqual(XCTWaiter.wait(for: [progress], timeout: 265), .completed, status.label)
         XCTAssertEqual(status.label, expected)
     }
 

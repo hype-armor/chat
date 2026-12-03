@@ -1,0 +1,9 @@
+{
+  "appId": "org.hypearmor.chat.ioshosted",
+  "appName": "Disposable Hosted Chat",
+  "webDir": "public",
+  "loggingBehavior": "none",
+  "ios": { "webContentsDebuggingEnabled": false, "handleApplicationNotifications": false },
+  "plugins": { "CapacitorHttp": { "enabled": false }, "CapacitorCookies": { "enabled": false } },
+  "packageClassList": []
+}

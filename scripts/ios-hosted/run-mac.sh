@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || { echo 'Requires Apple Silicon macOS'; exit 1; }
-[[ "${GITHUB_REPOSITORY:-}" == hype-armor/chat && "${GITHUB_REF:-}" == refs/heads/work/ios-build-preflight ]]
+[[ "${GITHUB_REPOSITORY:-}" == hype-armor/chat && "${GITHUB_REF:-}" == refs/heads/work/ios-build-preflight && "${GITHUB_RUN_ATTEMPT:-}" == 1 ]]
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 src="$repo/scripts/ios-hosted"
 assets="$repo/web/dist"
@@ -39,16 +39,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# shellcheck source=scripts/ios-hosted/safari-gate.sh
-source "$src/safari-gate.sh"
-
 # Ports are reserved for this fresh runner only. A collision fails closed.
 origin=https://localhost:9443
 db_port=15437
 relay_port=18073
-nonce=$(openssl rand -hex 16)
-route="/__safari_preflight/$nonce"
+runner_nonce=$(openssl rand -hex 16)
+app_nonces=()
+for _ in {1..4}; do app_nonces+=("$(openssl rand -hex 16)"); done
 mkdir "$scratch/proof" "$scratch/dbsocket" "$scratch/home"
+for nonce in "$runner_nonce" "${app_nonces[@]}"; do mkdir "$scratch/proof/$nonce"; done
 evidence="${RUNNER_TEMP:?}/chat-ios-hosted-evidence"
 mkdir -m 700 "$evidence"
 printf 'commit=%s\n' "$(git -C "$repo" rev-parse HEAD)" > "$evidence/stages.txt"
@@ -74,19 +73,20 @@ printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'subjectAltName=DNS:localhost
 openssl x509 -req -in "$scratch/leaf.csr" -CA "$scratch/ca.pem" -CAkey "$scratch/ca.key" -CAcreateserial \
   -days 1 -sha256 -extfile "$scratch/leaf.ext" -out "$scratch/leaf.pem" > "$scratch/leaf.log" 2>&1
 
-python3 "$src/preflight.py" "$scratch/probe.sock" "$origin" "$nonce" "$scratch/proof" > "$scratch/probe.log" 2>&1 &
+python3 "$src/preflight.py" "$scratch/probe.sock" "$origin" "$scratch/proof" "$runner_nonce" "${app_nonces[@]}" > "$scratch/probe.log" 2>&1 &
 probe=$!
-python3 - "$repo/deploy/docker/security-headers.inc.template" "$assets" "$scratch" "$route" "$relay_port" <<'PY'
+python3 - "$repo/deploy/docker/security-headers.inc.template" "$assets" "$scratch" "$relay_port" "$runner_nonce" "${app_nonces[@]}" <<'PY'
 from pathlib import Path
 import re, sys
-headers, assets, scratch, route, relay = sys.argv[1:]
+headers, assets, scratch, relay, *nonces = sys.argv[1:]
+probes = ' '.join(f'/__hosted_preflight/{nonce}/*' for nonce in nonces)
 lines = ['{', '  admin off', '  auto_https disable_redirects', '  servers {', '    protocols h1 h2', '  }', '}',
          'https://localhost:9443 {', '  bind 127.0.0.1', f'  tls "{scratch}/leaf.pem" "{scratch}/leaf.key"']
 for name, value in re.findall(r'^add_header (\S+) "(.*)" always;$', Path(headers).read_text(), flags=re.M):
     # Some WebKit versions do not match WSS against 'self'. Allow only this exact port.
     value = value.replace('${CSP_CONNECT_EXTRA}', 'wss://localhost:9443')
     lines.append(f'  header {name} "{value}"')
-lines.extend([f'  handle {route}/* {{', f'    reverse_proxy unix/{scratch}/probe.sock', '  }',
+lines.extend([f'  @probe path {probes}', '  handle @probe {', f'    reverse_proxy unix/{scratch}/probe.sock', '  }',
               '  @api path /v1/* /readyz', '  handle @api {', f'    reverse_proxy 127.0.0.1:{relay}', '  }',
               '  handle {', f'    root * "{assets}"', '    file_server', '  }', '}'])
 assert any('Content-Security-Policy' in line for line in lines)
@@ -114,12 +114,20 @@ if lsof -nP -a -p "$proxy,$relay,$pg_pid,$probe" -iUDP -Fn > "$scratch/udp.log";
   echo 'Unexpected test-process UDP listener' >&2; exit 1
 fi
 if lsof -nP -a -p "$probe" -iTCP -sTCP:LISTEN -Fn > "$scratch/probe-tcp.log"; then
-  echo 'Safari probe must use its private Unix socket' >&2; exit 1
+  echo 'Transport probe must use its private Unix socket' >&2; exit 1
 fi
 live_fp=$(openssl s_client -connect 127.0.0.1:9443 -servername localhost -CAfile "$scratch/ca.pem" \
   -verify_hostname localhost -verify_return_error </dev/null 2> "$scratch/s-client.log" | openssl x509 -noout -fingerprint -sha256)
 [[ "$live_fp" == "$(openssl x509 -in "$scratch/leaf.pem" -noout -fingerprint -sha256)" ]]
 printf '%s\n' 'transport.loopback_only=passed' 'transport.live_certificate=matched' >> "$evidence/stages.txt"
+# Verify the actual Caddy/Unix route before creating the Simulator or building the app.
+runner_status=0
+python3 "$src/runner-probe.py" "$scratch/ca.pem" "$runner_nonce" > "$scratch/runner-proof.txt" 2> "$scratch/runner-probe.log" || runner_status=$?
+grep -Ex 'runner\.(document_and_script|https_fetch|wss_echo)=passed' "$scratch/runner-proof.txt" >> "$evidence/stages.txt" || true
+if [[ "$runner_status" != 0 || ! -f "$scratch/proof/$runner_nonce/passed" ]]; then
+  echo 'Runner HTTPS/WSS route failed; app build not started' >&2
+  exit 1
+fi
 
 runtime=com.apple.CoreSimulator.SimRuntime.iOS-26-5
 xcrun simctl list runtimes -j | python3 -c 'import json,sys; assert any(r["isAvailable"] and r["identifier"] == sys.argv[1] for r in json.load(sys.stdin)["runtimes"])' "$runtime"
@@ -128,24 +136,30 @@ udid=$(xcrun simctl create 'Disposable Chat Hosted' com.apple.CoreSimulator.SimD
 xcrun simctl boot "$udid"
 xcrun simctl bootstatus "$udid" -b
 printf 'simulator.runtime=%s\n' "$runtime" >> "$evidence/stages.txt"
-# No app build or XcodeGen until this Safari gate passes.
-if ! safari_gate "$udid" "$origin" "$route" "$scratch/proof" "$scratch/ca.pem" "$scratch/leaf.pem" "$evidence/safari.txt" \
-    > "$scratch/safari.log" 2>&1; then
-  grep -E '^safari\.error=(invalid-input|stale-proof|leaf-verification|root-conversion|simulator-import|shutdown|boot|bootstatus|launch|openurl|trusted-probe-timeout|fingerprint)$' \
-    "$scratch/safari.log" >> "$evidence/stages.txt" || true
-  if [[ -f "$scratch/proof/simctl-error.txt" ]]; then
-    grep -Ex 'safari\.simctl\.error=(unknown|[A-Za-z.]{1,64},-?[0-9]{1,10})' \
-      "$scratch/proof/simctl-error.txt" >> "$evidence/stages.txt" || true
-  fi
-  echo 'Safari trusted HTTPS/WSS gate failed; app build not started' >&2
+openssl x509 -in "$scratch/ca.pem" -outform DER -out "$scratch/root.cer"
+if ! xcrun simctl keychain "$udid" add-root-cert "$scratch/root.cer" > "$scratch/simulator-import.log" 2>&1; then
+  printf '%s\n' 'simulator.error=ca-import' >> "$evidence/stages.txt"
   exit 1
 fi
-kill "$probe"
-wait "$probe" 2>/dev/null || true
-probe=''
-echo 'Safari confirmed trusted HTTPS and WSS inside the Simulator'
+xcrun simctl shutdown "$udid"
+xcrun simctl boot "$udid"
+xcrun simctl bootstatus "$udid" -b
+printf '%s\n' 'simulator.ca_import=passed' >> "$evidence/stages.txt"
 
-cp "$src/HostedApp.swift" "$src/HostedTests.swift" "$src/ChatProbe.js" "$src/project.yml" "$scratch/"
+cp "$src"/{HostedApp.swift,HostedViewController.swift,HostedTests.swift,ChatProbe.js,capacitor.config.json,project.yml} "$scratch/"
+# Capacitor requires the startup resource to exist in the bundle, even for a
+# hosted server URL. The local placeholders serve no app or fixture content.
+python3 - "$scratch" "${app_nonces[@]}" <<'PY'
+from pathlib import Path
+import json, sys
+scratch = Path(sys.argv[1])
+paths = [f'/__hosted_preflight/{nonce}/index.html' for nonce in sys.argv[2:]]
+for path in paths:
+    placeholder = scratch / 'public' / path[1:]
+    placeholder.parent.mkdir(parents=True, exist_ok=True)
+    placeholder.write_text('<!doctype html><title>No bundled app</title>\n')
+(scratch / 'ProbeRoutes.json').write_text(json.dumps(paths))
+PY
 (cd "$scratch" && xcodegen generate > "$scratch/xcodegen.log" 2>&1)
 destination="platform=iOS Simulator,id=$udid"
 if ! xcodebuild -project "$scratch/ChatIOSHosted.xcodeproj" -scheme ChatIOSHosted -configuration Debug \
@@ -154,7 +168,7 @@ if ! xcodebuild -project "$scratch/ChatIOSHosted.xcodeproj" -scheme ChatIOSHoste
     PROVISIONING_PROFILE_SPECIFIER= CODE_SIGN_ENTITLEMENTS= CODE_SIGNING_ALLOWED=YES \
     build-for-testing > "$scratch/xcode-build.log" 2>&1; then
   # Publish only source locations, never compiler messages or absolute paths.
-  grep -oE '(HostedApp|HostedTests)\.swift:[0-9]+:[0-9]+: error:' "$scratch/xcode-build.log" \
+  grep -oE '(HostedApp|HostedTests|HostedViewController)\.swift:[0-9]+:[0-9]+: error:' "$scratch/xcode-build.log" \
     | sort -u >> "$evidence/stages.txt" || true
   echo 'Xcode simulator build-for-testing failed' >&2
   exit 1
@@ -191,14 +205,21 @@ paths = {pathlib.Path(p.replace('__TESTROOT__', str(plan.parent))).resolve()
 assert paths == {app.resolve()}
 PY
 printf '%s\n' 'app.signed_arm64_simulator_build=passed' >> "$evidence/stages.txt"
-if ! xcodebuild test-without-building -xctestrun "${testplans[0]}" -destination "$destination" \
+test_status=0
+xcodebuild test-without-building -xctestrun "${testplans[0]}" -destination "$destination" \
     -parallel-testing-enabled NO -only-testing:ChatIOSHostedTests/HostedTests/testDisposableChat \
-    -resultBundlePath "$scratch/hosted.xcresult" > "$scratch/xcode-test.log" 2>&1; then
-  grep -oE '(Running|Failed): (signup-a|signup-b|send-first|reply|verify-reply|restored-a|restored-b|verify-relaunch|trusted page not ready|page load|test resource)' \
+    -resultBundlePath "$scratch/hosted.xcresult" > "$scratch/xcode-test.log" 2>&1 || test_status=$?
+container=$(xcrun simctl get_app_container "$udid" org.hypearmor.chat.ioshosted data 2> "$scratch/container.log") || container=''
+proof_status=0
+python3 "$src/collect-evidence.py" "$container" "$scratch/proof" "$evidence" "${app_nonces[@]}" \
+  > "$scratch/collect.log" 2>&1 || proof_status=$?
+if [[ "$test_status" != 0 || "$proof_status" != 0 ]]; then
+  grep -oE '(Running|Failed): (Capacitor transport peer [12]|signup-a|signup-b|send-first|reply|verify-reply|restored-a|restored-b|verify-relaunch|trusted page not ready|test resource)' \
     "$scratch/xcode-test.log" | sort -u >> "$evidence/stages.txt" || true
-  echo 'Signed hosted app interoperability failed; no retry' >&2
+  echo 'Signed Capacitor interoperability or its transport proof failed; no retry' >&2
   exit 1
 fi
+printf '%s\n' 'app.capacitor_transport_both_peers_and_launches=passed' >> "$evidence/stages.txt"
 xcrun xcresulttool get test-results summary --path "$scratch/hosted.xcresult" | python3 -c '
 import json, sys
 r = json.load(sys.stdin)
