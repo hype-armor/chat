@@ -1194,6 +1194,7 @@ impl App {
                 content::Body::GroupInfo(chat_proto::v1::GroupInfo {
                     name: room_name,
                     admins: vec![acct.account_id.as_bytes().to_vec()],
+                    granted_admin: Vec::new(),
                 }),
             ),
         ] {

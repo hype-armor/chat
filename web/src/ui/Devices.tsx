@@ -12,14 +12,20 @@ export function Devices({ core }: { core: CoreClient }) {
   const [linking, setLinking] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const running = useRef(false)
+  const deviceRequest = useRef(0)
+  const summary = useRef<HTMLElement>(null)
 
-  const load = () =>
-    core
-      .devices()
-      .then(setDevices)
-      .catch(() => undefined)
+  const load = () => {
+    const request = ++deviceRequest.current
+    return core.devices().then((loaded) => {
+      if (request === deviceRequest.current) setDevices(loaded)
+    }).catch(() => undefined)
+  }
 
   const run = async (action: () => Promise<void>) => {
+    if (running.current) return
+    running.current = true
     setBusy(true)
     setError(undefined)
     try {
@@ -27,38 +33,50 @@ export function Devices({ core }: { core: CoreClient }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusy(false)
       void load()
+      running.current = false
+      setBusy(false)
     }
+  }
+
+  const remove = (device: DeviceInfo, name: string) => {
+    if (running.current || device.current) return
+    if (!window.confirm(`Remove ${name}?\n\nThis will sign out that device and can erase its local message history.`)) return
+    // The focused Remove button will be disabled, then removed.
+    summary.current?.focus({ preventScroll: true })
+    void run(async () => {
+      await core.removeDevice(device.id)
+      setDevices((current) => current.filter((item) => item.id !== device.id))
+    })
   }
 
   return (
     <details className="devices" onToggle={(e) => (e.currentTarget.open ? void load() : undefined)}>
-      <summary>Linked devices</summary>
+      <summary ref={summary}>Linked devices</summary>
       <ul aria-label="Devices">
-        {devices.map((d, i) => (
-          <li key={d.id}>
-            <span>
-              {d.current ? 'This device' : `Device ${i + 1}`}
-              <span className="muted small">
-                {' '}
-                · added {d.addedOn}
-                {d.lastSeenOn && !d.current ? ` · last active ${d.lastSeenOn}` : ''}
+        {devices.map((d) => {
+          const name = d.current ? 'This device' : `Device added ${d.addedOn} · ID ${d.id}`
+          const lastActive = !d.current && d.lastSeenOn ? ` · last active ${d.lastSeenOn}` : ''
+          return (
+            <li key={d.id}>
+              <span className="device-name">
+                {name}
+                <span className="muted small">{d.current ? ` · added ${d.addedOn}` : lastActive}</span>
               </span>
-            </span>
-            {!d.current && (
-              <button
-                type="button"
-                className="link small danger"
-                disabled={busy}
-                onClick={() => run(() => core.removeDevice(d.id))}
-                aria-label={`Remove device ${i + 1}`}
-              >
-                Remove
-              </button>
-            )}
-          </li>
-        ))}
+              {!d.current && (
+                <button
+                  type="button"
+                  className="link small danger"
+                  disabled={busy}
+                  onClick={() => remove(d, name + lastActive)}
+                  aria-label={`Remove ${name}${lastActive}`}
+                >
+                  Remove
+                </button>
+              )}
+            </li>
+          )
+        })}
       </ul>
       {linking ? (
         <LinkNewDevice core={core} busy={busy} run={run} onDone={() => setLinking(false)} />
@@ -139,8 +157,10 @@ export function Scanner({
   accept,
   onCode,
   onClose,
+  fallback = 'Type the code instead.',
 }: {
   core: CoreClient
+  fallback?: string
   /** Codes this scanner is looking for; others are ignored. */
   accept: (text: string) => boolean
   onCode: (text: string) => void
@@ -180,7 +200,7 @@ export function Scanner({
     }
     const failed = (error: unknown) => {
       capture.cancel()
-      if (live) setError(`${mediaAccessError(error, 'camera')} Type the code instead.`)
+      if (live) setError(`${mediaAccessError(error, 'camera')} ${fallback}`)
     }
     // Skip StrictMode's discarded effect before it can open a second prompt.
     void Promise.resolve().then(async () => {
@@ -197,7 +217,7 @@ export function Scanner({
       clearTimeout(timer)
       capture.cancel()
     }
-  }, [core])
+  }, [core, fallback])
 
   return (
     <div className="scanner">

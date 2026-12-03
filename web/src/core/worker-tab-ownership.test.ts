@@ -5,7 +5,7 @@ const mock = vi.hoisted(() => ({ start: vi.fn(), setGroupTopic: vi.fn(), attachM
 vi.mock('./engine', () => ({
   describeError: String,
   Engine: class {
-    constructor(private readonly emit: (event: CoreEvent) => void) { mock.constructed() }
+    constructor(private readonly emit: (event: CoreEvent) => void, options: unknown) { mock.constructed(options) }
     async start() {
       await mock.start()
       this.emit({ type: 'view', view: this.view() })
@@ -116,12 +116,23 @@ describe('opt-in worker storage ownership', () => {
     expect(mock.setGroupTopic).not.toHaveBeenCalled()
   })
 
-  it('does not access Web Locks in default builds', async () => {
+  it('requires the same lifetime lock in default builds with Web Locks', async () => {
     vi.stubEnv('VITE_EXPERIMENTAL_GROUP_TOPICS', 'false')
     const locks = pendingLock()
     const scope = await spawn()
+    expect(await scope.request(view)).toEqual({ id: 1, body: { type: 'view', view: { phase: 'waiting-for-tab' } } })
+    expect(locks.request).toHaveBeenCalledOnce()
+    expect(mock.constructed).not.toHaveBeenCalled()
+    void locks.grant()
     expect(await scope.request(view)).toEqual({ id: 1, body: { type: 'view', view: { phase: 'signed-out' } } })
-    expect(locks.request).not.toHaveBeenCalled()
-    expect(mock.start).toHaveBeenCalledTimes(1)
+    expect(mock.constructed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ exclusiveStorage: true }))
+  })
+
+  it('allows existing default chat to start without Web Locks but cannot enable rejoin', async () => {
+    vi.stubEnv('VITE_EXPERIMENTAL_GROUP_TOPICS', 'false')
+    vi.stubGlobal('navigator', {})
+    const scope = await spawn()
+    expect(await scope.request(view)).toEqual({ id: 1, body: { type: 'view', view: { phase: 'signed-out' } } })
+    expect(mock.constructed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ exclusiveStorage: false }))
   })
 })

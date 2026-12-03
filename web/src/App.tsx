@@ -72,7 +72,8 @@ function Running() {
     )
   }
 
-  const canUseDiagnostics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS !== 'true' || view.phase !== 'loading'
+  // Diagnostics sends a worker command on mount. Wait for storage startup.
+  const canUseDiagnostics = view.phase !== 'loading'
   const diagnosticsOpen = canUseDiagnostics && showDiagnostics
   return (
     <CoreContext.Provider value={core}>

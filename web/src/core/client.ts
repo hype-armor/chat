@@ -17,6 +17,7 @@ import type {
   StorageUsage,
   InviteOffer,
   LinkOffer,
+  RejoinCode,
   LocationInfo,
   MediaInfo,
   MediaSettings,
@@ -49,9 +50,9 @@ export function canEncryptCalls(): boolean {
 }
 import workerUrl from './worker.ts?worker&url'
 
-// One worker per page in the topic experiment. React can call its render
-// initializer twice in development; an unused worker must not take the lock.
-let topicClient: CoreClient | undefined
+// React can initialize a page twice in development. An unused worker
+// must not end up holding this page's lifetime storage lock.
+let pageClient: CoreClient | undefined
 
 /** The subset of `Worker` the client uses, so tests can substitute a fake. */
 export interface WorkerLike {
@@ -95,9 +96,7 @@ export class CoreClient {
   }
 
   static start(): CoreClient {
-    const create = () => new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' }))
-    if (import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true') return (topicClient ??= create())
-    return create()
+    return (pageClient ??= new CoreClient(new Worker(scriptUrl(workerUrl), { type: 'module' })))
   }
 
   /** Subscribes to worker events; returns an unsubscribe function. */
@@ -141,6 +140,22 @@ export class CoreClient {
 
   async addMembers(conversationId: string, usernames: string[], accountIds?: string[]) {
     expect(await this.call({ type: 'addMembers', conversationId, usernames, accountIds }), 'ok')
+  }
+
+  async beginVerifiedRejoin(conversationId: string): Promise<RejoinCode> {
+    return expect(await this.call({ type: 'beginVerifiedRejoin', conversationId }), 'rejoinCode').code
+  }
+
+  async cancelVerifiedRejoin(conversationId: string, requestId: string) {
+    expect(await this.call({ type: 'cancelVerifiedRejoin', conversationId, requestId }), 'ok')
+  }
+
+  async confirmVerifiedRejoin(conversationId: string, code: string) {
+    expect(await this.call({ type: 'confirmVerifiedRejoin', conversationId, code }), 'ok')
+  }
+
+  async issueVerifiedRejoin(conversationId: string, code: string): Promise<RejoinCode> {
+    return expect(await this.call({ type: 'issueVerifiedRejoin', conversationId, code }), 'rejoinCode').code
   }
 
   async pushKey(): Promise<string> {
@@ -322,8 +337,8 @@ export class CoreClient {
   }
 
   /** Sends a photo or file; `caption` may be empty. */
-  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number): Promise<TextSent> {
-    const { draft, consumedRevision } = expect(await this.call({ type: 'sendFile', conversationId, file, caption, media, draftRevision }), 'fileSent')
+  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number, rejoinGeneration?: string): Promise<TextSent> {
+    const { draft, consumedRevision } = expect(await this.call({ type: 'sendFile', conversationId, file, caption, media, draftRevision, rejoinGeneration }), 'fileSent')
     return { ...(draft === undefined ? {} : { draft }), ...(consumedRevision === undefined ? {} : { consumedRevision }) }
   }
 

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Offline tests. No Docker Engine socket, image pulls, or running containers."""
+import copy
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -146,19 +149,24 @@ class FakeEngine:
         return 0, self.private_s3[path] + '\n200' if path in self.private_s3 else '\n404', ''
 
 
+def fake_rehearsal(work):
+    engine = FakeEngine(work)
+    owner = fixture.Rehearsal(engine, {'images': IMAGE_IDS, 'containers': {}}, SPEC)
+    engine.create(PROJECT, *fixture.ORIGINALS)
+    rows, network, volumes = owner.inventory(allow_partial=True)
+    owner.save('baseline', containers={k: r['Id'] for k, r in rows.items()}, network=network,
+               volumes=volumes)
+    owner.operation('start', fixture.ORIGINALS)
+    owner.save('fencing', marker=PROJECT + '-before-fence', pg_system='7312345678901234567')
+    engine.log.clear()
+    return engine, owner
+
+
 class RehearsalTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.engine = FakeEngine(Path(temp.name))
-        self.run_fixture = fixture.Rehearsal(self.engine, {'images': IMAGE_IDS, 'containers': {}}, SPEC)
-        self.engine.create(PROJECT, *fixture.ORIGINALS)
-        rows, network, volumes = self.run_fixture.inventory(allow_partial=True)
-        self.run_fixture.save('baseline', containers={k: r['Id'] for k, r in rows.items()}, network=network,
-                              volumes=volumes)
-        self.run_fixture.operation('start', fixture.ORIGINALS)
-        self.run_fixture.save('fencing', marker=PROJECT + '-before-fence', pg_system='7312345678901234567')
-        self.engine.log.clear()
+        self.engine, self.run_fixture = fake_rehearsal(Path(temp.name))
 
     def test_exact_stop_order_and_maintenance_proof(self):
         self.run_fixture.continue_run()
@@ -186,6 +194,132 @@ class RehearsalTest(unittest.TestCase):
             with self.assertRaisesRegex(fixture.Refusal, 'Unresolved Docker mutation'):
                 action()
         self.assertEqual(self.engine.log, before)
+
+    def check_interrupted_lifecycle(self, action, completion):
+        with tempfile.TemporaryDirectory() as directory:
+            engine, owner = fake_rehearsal(Path(directory))
+            if action == 'start':
+                # Reach maintenance with the outside probes running. The next
+                # start must be the private PostgreSQL container.
+                operation = owner.operation
+                def stage(action, names, *, require_fence=False):
+                    if action == 'start':
+                        operation('start', fixture.OBSERVERS, require_fence=True)
+                        raise RuntimeError('synthetic staging complete')
+                    operation(action, names, require_fence=require_fence)
+                with patch.object(owner, 'operation', side_effect=stage):
+                    with self.assertRaisesRegex(RuntimeError, 'synthetic staging complete'):
+                        owner.continue_run()
+                name, phase, initial = 'maint-pg', 'maintenance', False
+            else:
+                name, phase, initial = 'app', 'fencing', True
+            engine.log.clear()
+            row = engine.rows[name]
+            self.assertEqual((row['State']['Running'], row['State']['Pid']), (initial, 42 if initial else 0))
+
+            request_read, request_write = os.pipe()
+            try:
+                pid = os.fork()
+            except BaseException:
+                os.close(request_read)
+                os.close(request_write)
+                raise
+            if pid == 0:
+                os.close(request_read)
+                def report(value):
+                    os.write(request_write, json.dumps(value).encode() + b'\n')
+                def accept_then_wait(command, operation, *args, **kwargs):
+                    request = [command, operation, *args]
+                    if command != 'container' or operation != action or not args or args[-1] != row['Id']:
+                        report({'unexpected_run': request})
+                        os._exit(3)
+                    report(request)
+                    signal.alarm(15)  # Do not leave a waiting child if the test runner dies.
+                    while True:
+                        signal.pause()
+                def reject_create(*args):
+                    report({'unexpected_create': args})
+                    os._exit(3)
+                engine.run = accept_then_wait
+                engine.create = reject_create
+                try:
+                    owner.continue_run()
+                finally:
+                    os._exit(2)
+
+            os.close(request_write)
+            try:
+                poller = select.poll()
+                poller.register(request_read, select.POLLIN | select.POLLHUP | select.POLLERR)
+                self.assertTrue(poller.poll(10000), 'controller did not dispatch the fake request')
+                raw = os.read(request_read, 4096)
+                self.assertTrue(raw, 'controller exited before dispatch')
+                request = json.loads(raw)
+                expected = ['container', action] + (['--time', '45'] if action == 'stop' else []) + [row['Id']]
+                self.assertEqual(request, expected, 'unexpected fake daemon request')
+                journal_path = engine.work / 'journal.json'
+                journal_bytes = journal_path.read_bytes()
+                journal = json.loads(journal_bytes)
+                self.assertEqual(journal['phase'], phase)
+                self.assertEqual(journal['pending'], [action, name, row['Id']])
+                self.assertEqual(engine.log, [])
+
+                if completion == 'before-death':
+                    engine.run(*request)  # The fake daemon completed the request but lost its reply.
+                    self.assertEqual((row['State']['Running'], row['State']['Pid']), (not initial, 0 if initial else 42))
+                os.kill(pid, signal.SIGKILL)
+                _, status = os.waitpid(pid, 0)
+                pid = None
+                self.assertTrue(os.WIFSIGNALED(status))
+                self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+                self.assertEqual(journal_path.read_bytes(), journal_bytes)
+
+                def assert_refused():
+                    self.assertEqual(journal_path.read_bytes(), journal_bytes)
+                    state = copy.deepcopy((engine.rows, engine.volumes, engine.private_pg, engine.private_s3,
+                                           engine.writer_net, engine.log))
+                    with patch.object(engine, 'run', wraps=engine.run) as run, \
+                         patch.object(engine, 'create', wraps=engine.create) as create:
+                        for method in ('continue_run', 'abort'):
+                            # A new owner must use the durable journal, not the dead owner's memory.
+                            restarted = fixture.Rehearsal(engine, json.loads(journal_path.read_text()), SPEC)
+                            with self.assertRaisesRegex(fixture.Refusal, 'Unresolved Docker mutation'):
+                                getattr(restarted, method)()
+                            self.assertEqual(journal_path.read_bytes(), journal_bytes)
+                            self.assertEqual((engine.rows, engine.volumes, engine.private_pg, engine.private_s3,
+                                              engine.writer_net, engine.log), state)
+                            run.assert_not_called()
+                            create.assert_not_called()
+
+                assert_refused()
+                if completion == 'after-death':
+                    self.assertEqual((row['State']['Running'], row['State']['Pid']), (initial, 42 if initial else 0))
+                    engine.run(*request)  # The accepted fake request completes after controller death.
+                    self.assertEqual((row['State']['Running'], row['State']['Pid']), (not initial, 0 if initial else 42))
+                    self.assertEqual(journal_path.read_bytes(), journal_bytes)
+                    assert_refused()
+                elif completion == 'never':
+                    self.assertEqual((row['State']['Running'], row['State']['Pid']), (initial, 42 if initial else 0))
+            finally:
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+                os.close(request_read)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork and SIGKILL')
+    def test_interrupted_start_refuses_resume_and_abort(self):
+        for completion in ('never', 'before-death', 'after-death'):
+            with self.subTest(completion=completion):
+                self.check_interrupted_lifecycle('start', completion)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork and SIGKILL')
+    def test_interrupted_stop_refuses_resume_and_abort(self):
+        for completion in ('never', 'before-death', 'after-death'):
+            with self.subTest(completion=completion):
+                self.check_interrupted_lifecycle('stop', completion)
 
     def test_resume_from_known_fenced_checkpoint(self):
         self.run_fixture.operation('stop', fixture.WRITERS)

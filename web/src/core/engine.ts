@@ -8,6 +8,7 @@ import { bindingMatches, validReaction, reactionStates, reactionChips, type Reac
 import { matchesRestrictedChannelRoster, type ChannelDevice } from './restrictedChannel'
 import { acceptsRestrictedChannelInfo, authenticatedChannelRoster, missingRestrictedChannelDevices, restrictedInviteRoster, revokedRestrictedChannelDevices } from './restrictedChannelRoster'
 import { applyGroupTopic, applyGroupTopicSnapshot, compareTopic, MAX_GROUP_TOPIC_BYTES, nextGroupTopicClock, type GroupTopic } from './groupTopic'
+import { REJOIN_TTL_SECONDS, encodeRejoinApproval, encodeRejoinRequest, parseRejoinApproval, parseRejoinRequest, rejoinHash, sameRejoinRequest, type RejoinAcceptance, type RejoinApproval, type RejoinRequest } from './rejoin'
 
 import init, {
   AttachmentView,
@@ -225,6 +226,10 @@ type Conversation = {
   channelRenameCandidate?: ChannelInfoCandidate
   /** Admin account ids in priority order (groups only, ADR-0016). */
   admins?: string[]
+  /** An established ordinary group stays a group after members leave. */
+  ordinaryGroup?: boolean
+  /** Current accounts that require an explicit grant, not a cached admin list. */
+  adminGrantRequired?: string[]
   /** 'left' or 'removed': history stays readable, sending is disabled. */
   status?: 'left' | 'removed' | 'restoring'
   /** The account's private conversation of its own devices (ADR-0019); hidden. */
@@ -312,6 +317,7 @@ type PendingCommit = {
   commitHash: string
   /** The removal commit also goes to this device as a receipt, ordered before successors. */
   repairReceipt?: { messageId: string; envelope: string; removed: string[] }
+  verifiedRejoin?: true
   /**
    * For commits that add people. Their welcome travels with the commit (the
    * server accepts both together, ADR-0017); this records who was invited.
@@ -326,6 +332,8 @@ type HeaderLocality = { source: string; from: string; device: string; sentAt: nu
 
 type State = {
   conversations: Record<string, Conversation>
+  /** Replay records belong to this device only, not backup or own-device sync. */
+  rejoinAccepted?: Record<string, RejoinAcceptance>
   /** Device-local accepted topic state; not included in backups or device sync. */
   groupTopics?: Record<string, GroupTopic>
   groupTopicGenerations?: Record<string, number>
@@ -440,6 +448,8 @@ export class Engine {
   private pending?: PendingClient
   private state: State = emptyState()
   private recent = new RecentIds()
+  private rejoinRequest?: { request: RejoinRequest; session: { accountId: string; epoch: number }; monotonicExpiry: number; lastWall: number;
+    approval?: RejoinApproval; approvalCode?: string; storageRetry?: boolean }
   private ws?: WebSocket
   // A failed delivery can leave the in-memory MLS and application state changed.
   private deliveryFenced = false
@@ -486,6 +496,7 @@ export class Engine {
   private replenishing = false
   /** Something changed since the last backup upload. */
   private backupDirty = false
+  private backupGeneration = 0
   private backupTimer?: ReturnType<typeof setInterval>
   private keyCheckTimer?: ReturnType<typeof setInterval>
   private memberCheckTimer?: ReturnType<typeof setInterval>
@@ -499,6 +510,8 @@ export class Engine {
   /** Receipts to send, per conversation, batched (see `queueReceipt`). */
   private receipts = new Map<string, { delivered: string[]; read: string[] }>()
   private receiptTimer?: ReturnType<typeof setTimeout>
+  /** Invalidates read IDs already copied out of the buffer when the setting turns off. */
+  private readReceiptGeneration = 0
   private typingLeases = new Map<string, TypingLeases>()
   private typingSent = new Map<string, { active: boolean; at: number }>()
   private typingTimer?: ReturnType<typeof setInterval>
@@ -552,7 +565,7 @@ export class Engine {
   /** Hide pending topic mutations from all summary reads until the batch succeeds. */
   private pendingTopicViews = new Map<string, { topic: GroupTopic | undefined; accountId: string; epoch: number }>()
 
-  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean } = {}) {}
+  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean; exclusiveStorage?: boolean } = {}) {}
 
   async start() {
     this.starting = true
@@ -604,7 +617,10 @@ export class Engine {
       .map((c) => ({
         id: c.id,
         title: this.title(c),
-        isGroup: isGroupView(c),
+        isGroup: isGroupView(c) || !!this.state.rejoinAccepted?.[c.id],
+        canVerifyRejoin: this.options.exclusiveStorage && this.ordinaryRejoinGroup(c),
+        rejoinStorageRetry: this.rejoinRequest?.request.group === c.id && this.rejoinRequest.storageRetry,
+        rejoinGeneration: this.state.rejoinAccepted?.[c.id]?.welcomeId,
         ...this.restrictedChannelSummary(c),
         ...this.groupTopicSummary(c.id),
         amAdmin: (c.admins ?? []).includes(this.myAccount()),
@@ -815,6 +831,7 @@ export class Engine {
       this.account!.displayName = name
       this.noteProfileChanged()
       await this.store.putJson('account', this.account)
+      this.markBackupDirty()
       for (const c of Object.values(this.state.conversations)) {
         if (!c.self && !c.status) this.queueProfile(c.id)
       }
@@ -841,6 +858,7 @@ export class Engine {
       this.account!.avatar = bytes ? toBase64(bytes) : undefined
       this.noteProfileChanged()
       await this.store.putJson('account', this.account)
+      this.markBackupDirty()
       for (const c of Object.values(this.state.conversations)) {
         if (!c.self && !c.status) this.queueProfile(c.id)
       }
@@ -961,8 +979,9 @@ export class Engine {
     const key = await this.store.getKey('backup')
     this.assertDeletionSession(session)
     if (!key || !this.state.backup) return
-    const payload = await this.exclusive(async () => {
+    const { payload, backupGeneration } = await this.exclusive(async () => {
       this.assertDeletionSession(session)
+      const backupGeneration = this.backupGeneration
       const messages: Record<string, StoredMessage[]> = {}
       const conversations: State['conversations'] = {}
       for (const c of Object.values(this.state.conversations)) {
@@ -971,15 +990,16 @@ export class Engine {
         messages[c.id] = await this.stored(c.id)
       }
       const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
-      return {
+      const payload = structuredClone({
         version: 1,
-        deletions: structuredClone(await this.readDeletions()),
+        deletions: await this.readDeletions(),
         createdAt: Date.now(),
         displayName: account.displayName,
         avatar: account.avatar,
         state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
         messages,
-      } satisfies BackupPayload
+      } satisfies BackupPayload)
+      return { payload, backupGeneration }
     })
     const sealed = await sealBackup(key, payload)
     this.assertDeletionSession(session)
@@ -989,10 +1009,13 @@ export class Engine {
     if (generation !== this.deletionGeneration) return
     await this.exclusive(async () => {
       this.assertDeletionSession(session)
-      if (this.state.backup) this.state.backup.lastAt = payload.createdAt
-      await this.persist()
+      if (generation !== this.deletionGeneration || !this.state.backup) return
+      this.state.backup.lastAt = payload.createdAt
+      // Writing the upload status is not a change to the backup payload.
+      await this.persist(false)
+      this.assertDeletionSession(session)
+      this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
     })
-    this.backupDirty = generation !== this.deletionGeneration
     this.emitView()
   }
 
@@ -1342,6 +1365,7 @@ export class Engine {
 
   /** Called when the server no longer knows this device (it was removed). */
   private async signOut(notice: string) {
+    this.rejoinRequest = undefined
     // Invalidate queued RPCs and transport now, then clear after an in-flight write ends.
     this.endingSession = true
     this.draftEpoch++
@@ -1349,6 +1373,9 @@ export class Engine {
     // let it hold the next account's username synchronization queue.
     this.usernameRefresh = Promise.resolve()
     this.usernameBackgroundSync = undefined
+    // Detach the old session's directory queue, including a stalled request.
+    this.syncChain = Promise.resolve()
+    clearTimeout(this.syncTimer)
     this.localityEpoch++
     clearTimeout(this.localityTimer)
     clearTimeout(this.meDeletionSyncTimer)
@@ -1395,8 +1422,12 @@ export class Engine {
 
   /** Runs `syncOwnDevices` soon, coalescing bursts (e.g. many joins). */
   private scheduleSync() {
+    if (this.endingSession) return
+    const epoch = this.draftEpoch
     clearTimeout(this.syncTimer)
-    this.syncTimer = setTimeout(() => void this.syncOwnDevices(), 500)
+    this.syncTimer = setTimeout(() => {
+      if (!this.endingSession && epoch === this.draftEpoch) void this.syncOwnDevices()
+    }, 500)
   }
 
   /**
@@ -1404,7 +1435,8 @@ export class Engine {
    * missing ones, removes deleted ones, and creates the self conversation.
    */
   private syncOwnDevices(): Promise<void> {
-    const run = this.syncChain.then(() => this.runSync())
+    const epoch = this.draftEpoch
+    const run = this.syncChain.then(() => epoch === this.draftEpoch ? this.runSync() : undefined)
     this.syncChain = run.catch(() => undefined)
     return run
   }
@@ -1697,6 +1729,8 @@ export class Engine {
     const sync = parseDeviceSync(bytes)
     const conv = this.conv(conversationId)
     if (!sync || !conv) return
+    // Deferred own-device sync can update backup data without calling persist().
+    this.markBackupDirty()
     conv.self = true
     conv.peers = []
     let profileChanged = false
@@ -1743,7 +1777,11 @@ export class Engine {
 
   private applyMeta(conv: Conversation, meta: { name?: string; admins?: string[] }) {
     if (conv.name === undefined && meta.name) conv.name = meta.name
-    if ((conv.admins ?? []).length === 0 && meta.admins?.length) conv.admins = meta.admins
+    const rejoin = this.state.rejoinAccepted?.[conv.id]
+    const uninitializedAdmins = conv.admins === undefined || (!conv.ordinaryGroup && conv.admins.length === 0)
+    if (!rejoin?.awaitingMetadataFrom && uninitializedAdmins && meta.admins?.length) {
+      conv.admins = meta.admins.filter((admin) => !conv.adminGrantRequired?.includes(admin))
+    }
   }
 
   // ---- key packages ------------------------------------------------------------
@@ -1783,6 +1821,7 @@ export class Engine {
 
   /** Marks received messages seen; sends read receipts if enabled. */
   async markRead(conversationId: string) {
+    const generation = this.readReceiptGeneration
     // Under the lock: the read-modify-write of the message list must not
     // interleave with a delivery appending to it.
     const changed = await this.exclusive(async () => {
@@ -1792,10 +1831,10 @@ export class Engine {
       const unseen = list.filter((m) => m.status === 'received' && !m.seen && m.kind !== 'notice')
       if (unseen.length === 0 && !conv.unread) return false
       for (const m of unseen) m.seen = true
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
       conv.unread = 0
       await this.persist()
-      if (!conv.request && this.state.readReceipts) {
+      if (!conv.request && this.state.readReceipts && generation === this.readReceiptGeneration) {
         for (const m of unseen) this.queueReceipt(conversationId, 'read', m.id)
       }
       return true
@@ -1812,6 +1851,19 @@ export class Engine {
   }
 
   async setReadReceipts(on: boolean) {
+    if (!on) {
+      // Fence copied batches immediately, even if an earlier task holds the lock.
+      this.readReceiptGeneration++
+      // Sealed outbox entries have already advanced the MLS ratchet.
+      for (const [conversationId, entry] of this.receipts) {
+        entry.read = []
+        if (entry.delivered.length === 0) this.receipts.delete(conversationId)
+      }
+      if (this.receipts.size === 0) {
+        clearTimeout(this.receiptTimer)
+        this.receiptTimer = undefined
+      }
+    }
     await this.exclusive(async () => {
       this.state.readReceipts = on
       await this.persist()
@@ -1881,6 +1933,7 @@ export class Engine {
   }
 
   private async sendReceipts() {
+    const generation = this.readReceiptGeneration
     const batch = [...this.receipts]
     this.receipts.clear()
     await this.exclusive(async () => {
@@ -1893,7 +1946,7 @@ export class Engine {
           [false, delivered],
           [true, read],
         ] as const) {
-          if (ids.length === 0) continue
+          if (ids.length === 0 || (isRead && (!this.state.readReceipts || generation !== this.readReceiptGeneration))) continue
           const messageId = randomId()
           const envelope = this.core!.sendReceipt(
             fromHex(conversationId),
@@ -1929,7 +1982,7 @@ export class Engine {
       }
     }
     if (!changed) return
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -2571,6 +2624,129 @@ export class Engine {
     })
   }
 
+  private ordinaryRejoinGroup(conv?: Conversation): conv is Conversation {
+    return !!conv && (isGroupView(conv) || !!this.state.rejoinAccepted?.[conv.id]) && !conv.self && !conv.channelParentId && !awaitingChannelBinding(conv) && !conv.request && conv.status !== 'restoring'
+  }
+
+  private rejoinCode(text: string) {
+    const qr = encodeQr(text)
+    try { return { qrSize: qr.size, qrModules: Array.from(qr.modules) } } finally { qr.free() }
+  }
+
+  private rejoinStillOpen(open: NonNullable<Engine['rejoinRequest']>) {
+    const wall = Date.now()
+    if (this.endingSession || this.rejoinRequest !== open || open.session.epoch !== this.draftEpoch ||
+        open.session.accountId !== this.account?.accountId || wall < open.lastWall ||
+        wall >= open.request.expires * 1000 || performance.now() >= open.monotonicExpiry) return false
+    open.lastWall = wall
+    return true
+  }
+
+  async beginVerifiedRejoin(group: string) {
+    return this.exclusive(async () => {
+      const session = this.draftSession()
+      this.assertReactionSession(session)
+      const conv = this.conv(group)
+      const { core } = this.ready()
+      if (!this.options.exclusiveStorage || !this.ordinaryRejoinGroup(conv) || (conv.status !== 'left' && conv.status !== 'removed') || !core.isRejoinSource(fromHex(group))) {
+        throw new Error('This device has not verified its removal. The group stays read-only.')
+      }
+      const recipientKey = await rejoinHash(core.publicSigningKey())
+      this.assertReactionSession(session)
+      const wall = Date.now()
+      const request = { group, recipient: toHex(core.identity()), nonce: toHex(crypto.getRandomValues(new Uint8Array(32))),
+        recipientKey, expires: Math.floor(wall / 1000) + REJOIN_TTL_SECONDS }
+      const code = this.rejoinCode(encodeRejoinRequest(request))
+      this.rejoinRequest = { request, session, monotonicExpiry: performance.now() + REJOIN_TTL_SECONDS * 1000, lastWall: wall }
+      return { ...code, requestId: request.nonce, expires: request.expires, device: request.recipient.slice(32) }
+    })
+  }
+
+  async cancelVerifiedRejoin(group: string, requestId: string) {
+    await this.exclusive(async () => {
+      if (this.rejoinRequest?.request.group === group && this.rejoinRequest.request.nonce === requestId) this.rejoinRequest = undefined
+    })
+  }
+
+  async confirmVerifiedRejoin(group: string, code: string) {
+    const approval = await parseRejoinApproval(code)
+    await this.exclusive(async () => {
+      const open = this.rejoinRequest
+      const from = trySplitIdentity(fromHex(approval.verifier))
+      if (!open || !this.rejoinStillOpen(open) || open.request.group !== group || !sameRejoinRequest(open.request, approval) ||
+          !from || from.account === this.myAccount() || this.state.blocked.includes(from.account) ||
+          (open.approvalCode && open.approvalCode !== code)) throw new Error('Verification does not match a current request')
+      open.approval = approval
+      open.approvalCode = code
+      open.storageRetry = false
+      this.emitView()
+      // Until approval, #310 leaves the Welcome on the relay. One explicit
+      // confirmation can ask the normal connection path to receive it again.
+      if (this.ws) this.ws.close()
+      else this.connect()
+    })
+  }
+
+  async issueVerifiedRejoin(group: string, code: string) {
+    const request = parseRejoinRequest(code)
+    const session = this.draftSession()
+    const { core, account } = this.ready()
+    const receiver = splitIdentity(fromHex(request.recipient))
+    const device = toHex(receiver.device)
+    const valid = () => {
+      this.assertReactionSession(session)
+      this.requireCommitPossible()
+      const conv = this.conv(group)
+      const seconds = Math.floor(Date.now() / 1000)
+      if (!this.options.exclusiveStorage || !this.ordinaryRejoinGroup(conv) || conv.status || this.core !== core || request.group !== group ||
+          request.expires <= seconds || request.expires > seconds + REJOIN_TTL_SECONDS + 60 ||
+          receiver.account === this.myAccount() || this.state.blocked.includes(receiver.account) ||
+          !core.isActive(fromHex(group)) || this.memberDevices(group).includes(device)) throw new Error('This request is no longer eligible for a verified invitation')
+      // OpenMLS would otherwise consume a queued departure in the Add, while
+      // the explicit relay roster below would retain the removed device.
+      if (core.hasPendingProposals(fromHex(group))) throw new Error('Finish the earlier membership changes before verifying this invitation')
+      return conv
+    }
+    valid()
+    const claimed = await api.claim(account.token, [hexToUuid(device)])
+    const encoded = claimed.key_packages[hexToUuid(device)]
+    if (!encoded) throw new Error('This device has no available invitation keys')
+    const packageBytes = fromBase64(encoded)
+    if (toHex(core.keyPackageIdentity(packageBytes)) !== request.recipient ||
+        await rejoinHash(core.keyPackageSigningKey(packageBytes)) !== request.recipientKey) throw new Error('The invitation key does not match the verified device')
+    const packageHash = await rejoinHash(packageBytes)
+    const verifier = toHex(core.identity())
+    const verifierKey = await rejoinHash(core.publicSigningKey())
+    const response = await this.exclusive(async () => {
+      valid()
+      await this.flushOutbox(true)
+      valid()
+      const id = fromHex(group)
+      const commitId = randomId(), welcomeId = randomId()
+      const existing = this.memberDevices(group)
+      if (!existing.includes(deviceHex(account.deviceId))) throw new Error('This device is not a current group member')
+      const added = core.addMembers(id, [fromHex(request.recipient)], [packageBytes], commitId, welcomeId)
+      const pending: PendingCommit = { conversationId: group, commitHash: toBase64(added.commitHash), verifiedRejoin: true,
+        invitees: [{ account: receiver.account, username: '', devices: [device] }] }
+      const socket = this.ws
+      const outcome = await this.sendCommit(pending, added.commit, this.recipients(group), { envelope: added.welcome, recipients: [device] }, [...existing, device])
+      throwUnlessAccepted(outcome, 'verifying the invitation')
+      this.assertReactionSession(session)
+      if (socket !== this.ws || this.core !== core || Date.now() >= request.expires * 1000 ||
+          !core.isActive(id) || !(core.members(id) as Uint8Array[]).some((identity) => toHex(identity) === request.recipient)) {
+        throw new Error('The invitation could not be verified on this connection')
+      }
+      const approval = await encodeRejoinApproval({ ...request, verifier, verifierKey, keyPackage: packageHash,
+        epoch: core.membershipEpoch(id), commitId: toHex(commitId), commit: await rejoinHash(added.commit),
+        welcomeId: toHex(welcomeId), welcome: await rejoinHash(added.welcome) })
+      this.assertReactionSession(session)
+      if (socket !== this.ws || socket?.readyState !== WebSocket.OPEN || this.core !== core || Date.now() >= request.expires * 1000) throw new Error('The verification connection changed')
+      return { ...this.rejoinCode(approval), expires: request.expires, device: deviceHex(account.deviceId) }
+    })
+    void this.flushOutbox()
+    return response
+  }
+
   /**
    * Adds people to an existing conversation. The commit must be accepted by
    * the server before it is applied locally, so this needs a connection.
@@ -2692,8 +2868,10 @@ export class Engine {
     if (conv.channelParentId) throw new Error('Channel roles follow the parent group')
     if (!conv.peers.includes(account)) throw new Error('Not a member of this group')
     await this.exclusive(async () => {
-      conv.admins = [...new Set([...(conv.admins ?? []), account])]
-      this.queueGroupInfo(conversationId, conv.name ?? '', conv.admins)
+      const current = this.requireAdmin(conversationId)
+      if (current.channelParentId || !current.peers.includes(account)) throw new Error('Group membership changed')
+      current.admins = [...new Set([...(current.admins ?? []), account])]
+      this.queueGroupInfo(conversationId, current.name ?? '', current.admins, account)
       await this.persist()
     })
     this.emitView()
@@ -3028,7 +3206,7 @@ export class Engine {
         await this.store.putJson('deletions:' + session.accountId, ledger)
         this.assertDeletionSession(session)
         this.deletionCache = { ...session, ledger }
-        this.backupDirty = true
+        this.markBackupDirty()
         this.deletionGeneration++
       }
       return ledger
@@ -3272,6 +3450,7 @@ export class Engine {
     if (changed) this.emitDeletionBarrier(conversationId, ledger, raw)
     for (const record of ledger.records.filter((t) => t.conversation === conversationId)) this.applyDeletionEffects(record)
     const redacted = this.redactedHistory(conversationId, raw, ledger)
+    // Backups read the same redaction via stored(); ledger changes mark them dirty.
     await this.store.putJson('messages:' + conversationId, redacted)
     this.assertDeletionSession(session)
     this.refreshDeletionPreview(conversationId, redacted)
@@ -3340,7 +3519,7 @@ export class Engine {
         }
       }
       // Derived evidence must not hide readable history when storage is full.
-      if (changed) await this.store.putJson('messages:' + conversationId, list).catch(() => undefined)
+      if (changed) await this.putBackupHistory(conversationId, list).catch(() => undefined)
       if (session) this.assertDeletionSession(session)
       return visible.map(({ file, contentHash, replyToHash, reactionEvent: _event, hidden: _hidden, ...m }) => ({
         ...m,
@@ -3680,7 +3859,7 @@ export class Engine {
     })) return
     // These worker-only records never enter visible history, unread counts, previews, or receipts.
     list.push({ id: outgoingId ?? '', from: outgoingId ? 'me' : '', kind: 'notice', text: '', sentAt: update.at, status: outgoingId ? 'sending' : 'received', reactionEvent: update })
-    await this.store.putJson('messages:' + conversationId, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -4392,7 +4571,7 @@ export class Engine {
     message.live.latest = latest
     message.live.expiresAt = expiresAt
     message.live.untilStopped = untilStopped
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -4406,7 +4585,7 @@ export class Engine {
     message.live.ended = true
     message.live.latest = undefined
     if (stopped) message.live.stopped = true
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
     return true
   }
@@ -4724,7 +4903,7 @@ export class Engine {
       })
       message.status = 'sending'
       message.error = undefined
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
       await this.persist()
     })
     this.emit({ type: 'messages', conversationId })
@@ -4797,18 +4976,23 @@ export class Engine {
    * file is sealed under a new key and kept here sealed, then uploaded; the
    * key goes to the group in an MLS message.
    */
-  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number): Promise<TextSent> {
+  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number, rejoinGeneration?: string): Promise<TextSent> {
     const session = this.draftSession()
     if (draftRevision !== undefined) this.requireDraftRevision(draftRevision)
     this.checkCanSend(conversationId)
     if (file.size === 0) throw new Error('That file is empty')
     if (file.size > MAX_ATTACHMENT_BYTES) throw new Error('Files can be up to 100 MB')
     // Capture the user action before preparation and upload can overlap a newer draft.
-    const sentAt = await this.exclusive(async () => {
+    const { sentAt, membershipEpoch } = await this.exclusive(async () => {
       this.assertDraftSession(session)
-      if (!this.conv(conversationId)) throw new Error('Conversation not found')
+      const conv = this.conv(conversationId)
+      if (!conv) throw new Error('Conversation not found')
       this.checkCanSend(conversationId)
-      return this.compositionSentAt()
+      if (rejoinGeneration !== undefined && rejoinGeneration !== (this.state.rejoinAccepted?.[conversationId]?.welcomeId ?? '')) {
+        throw new Error('Group membership changed while preparing this file. Review the group and try again.')
+      }
+      return { sentAt: this.compositionSentAt(), membershipEpoch: this.ordinaryRejoinGroup(conv)
+        ? this.core!.membershipEpoch(fromHex(conversationId)) : undefined }
     })
     const image = await prepareImage(file, this.state.media.quality)
     // Clips: where they were filmed is blanked (ADR-0024).
@@ -4825,6 +5009,9 @@ export class Engine {
     const result = await this.exclusive(async () => {
       this.assertDraftSession(session)
       this.checkCanSend(conversationId)
+      if (membershipEpoch !== undefined && this.core!.membershipEpoch(fromHex(conversationId)) !== membershipEpoch) {
+        throw new Error('Group membership changed while preparing this file. Review the group and try again.')
+      }
       const current = draftRevision === undefined ? undefined : await this.readDraft(conversationId, session.accountId)
       this.assertDraftSession(session)
       const message: StoredMessage = {
@@ -4905,7 +5092,7 @@ export class Engine {
       }
       if (!message?.file || message.deleted) return
       Object.assign(message.file, change)
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
     })
   }
 
@@ -4974,7 +5161,7 @@ export class Engine {
         this.assertDeletionSession(session)
         const visible = list.findIndex((m) => m.id === messageId && !m.deleted)
         if (visible >= 0) list[visible] = message
-        await this.store.putJson('messages:' + conversationId, list)
+        await this.putBackupHistory(conversationId, list)
         this.assertDeletionSession(session)
         this.state.transfers = this.state.transfers.filter((t) => t.messageId !== messageId)
         await this.persist()
@@ -5092,11 +5279,7 @@ export class Engine {
     this.keyCheckTimer ??= setInterval(() => {
       if (this.connection === 'online') void this.replenishKeyPackages()
     }, KEY_PACKAGE_CHECK_MS)
-    this.backupTimer ??= setInterval(() => {
-      if (this.connection === 'online' && this.backupDirty && this.state.backup) {
-        this.backupNow().catch((e) => console.warn('backup failed', e))
-      }
-    }, BACKUP_INTERVAL_MS)
+    this.startBackupTimer()
     // Members' devices change without telling us (restores, deletions).
     this.memberCheckTimer ??= setInterval(() => {
       if (this.connection === 'online') {
@@ -5223,6 +5406,113 @@ export class Engine {
     return changed
   }
 
+  /** Called under the delivery lock. Unverified or invalid candidates do not
+   * mutate the live ratchet, the replay record, or any other conversation. */
+  private async acceptVerifiedWelcome(frame: Pick<ServerFrameView, 'conversationId' | 'envelope' | 'messageId' | 'welcome'>, group: string, current: () => boolean) {
+    const open = this.rejoinRequest
+    const approval = open?.approval
+    const conv = this.conv(group)
+    const core = this.core
+    if (!this.options.exclusiveStorage || !open || !approval || !this.rejoinStillOpen(open) || open.request.group !== group ||
+        approval.welcomeId !== toHex(frame.messageId) || !this.ordinaryRejoinGroup(conv) ||
+        (conv.status !== 'left' && conv.status !== 'removed') || !core ||
+        this.state.pendingCommit?.conversationId === group || this.state.blocked.includes(approval.verifier.slice(0, 32)) ||
+        this.state.outbox.some((item) => item.conversationId === group && item.messageId === this.sendingOutboxId) ||
+        await rejoinHash(frame.envelope) !== approval.welcome || !current() || !this.rejoinStillOpen(open)) return false
+    let draft: CoreClient
+    try {
+      draft = core.stageVerifiedRejoin(frame.conversationId, frame.messageId, frame.envelope, approval.epoch,
+        fromHex(approval.keyPackage), fromHex(approval.verifier + approval.verifierKey))
+    } catch {
+      return false
+    }
+    let installed = false
+    const storageFailed = () => {
+      // Only the detached copy has changed. Keep the exact approval in this
+      // worker so a transient storage failure does not require another Add.
+      if (this.rejoinStillOpen(open)) {
+        open.storageRetry = true
+        this.emitView()
+      }
+      return false
+    }
+    try {
+      const me = this.myAccount()
+      const keys = { ...this.state.keys }
+      const alerts = [...this.state.alerts]
+      const roster = new Map<string, string[]>()
+      for (const [identity, key] of draft.memberKeys(frame.conversationId) as Uint8Array[][]) {
+        const member = trySplitIdentity(identity)
+        if (!member) return false
+        const observed = roster.get(member.account) ?? []
+        observed.push(toHex(key))
+        roster.set(member.account, observed)
+      }
+      const peers = [...roster.keys()].filter((account) => account !== me)
+      for (const [account, observed] of roster) {
+        if (!observeKeys(keys, account, observed).length) continue
+        alerts.push({ id: toHex(randomId()), text: account === me
+          ? 'The rejoined group includes a device key not seen before for your account. Check Linked devices.'
+          : `${this.nameOf(account)}'s safety number changed: a device key was added.` })
+      }
+      // Saved history and title are not current group authority. Bootstrap
+      // metadata from the authenticated verifier, as for a fresh invitation.
+      const updated = { ...conv, status: undefined, peers, ordinaryGroup: true, admins: undefined,
+        adminGrantRequired: [...new Set([me, ...(conv.adminGrantRequired ?? []).filter((account) => peers.includes(account))])] }
+      const historyKey = `messages:${group}`
+      let history: StoredMessage[] | undefined
+      try { history = await this.store.getJson<StoredMessage[]>(historyKey) } catch { return storageFailed() }
+      let historyChanged = false
+      for (const message of history ?? []) {
+        if (message.from !== 'me' || message.status !== 'sending' || message.deleted) continue
+        // Do not let an unfinished transfer re-encrypt here after membership
+        // changed. Preserve the content and leave any retry to the user.
+        historyChanged = true
+        message.status = 'failed'
+        message.error = 'Not sent before you rejoined. Review it and try again.'
+      }
+      const seen = new RecentIds(this.recent.toJSON())
+      seen.add(approval.welcomeId)
+      const withoutGroup = <T,>(items: Record<string, T> | undefined) => {
+        const copy = { ...items }
+        delete copy[group]
+        return copy
+      }
+      const state: State = {
+        ...this.state, keys, alerts, conversations: { ...this.state.conversations, [group]: updated }, seen: seen.toJSON(),
+        rejoinAccepted: { ...this.state.rejoinAccepted, [group]: { epoch: String(approval.epoch), requestNonce: approval.nonce,
+          welcomeId: approval.welcomeId, welcome: approval.welcome, awaitingMetadataFrom: approval.verifier } },
+        outbox: this.state.outbox.filter((item) => item.conversationId !== group),
+        transfers: this.state.transfers.filter((item) => item.conversationId !== group || item.kind !== 'upload'),
+        early: this.state.early.filter((item) => item.conversationId !== group),
+        leaving: withoutGroup(this.state.leaving), groupTopics: withoutGroup(this.state.groupTopics),
+        groupTopicGenerations: withoutGroup(this.state.groupTopicGenerations), groupTopicClocks: withoutGroup(this.state.groupTopicClocks),
+        groupTopicSends: withoutGroup(this.state.groupTopicSends), topicRecoverySends: withoutGroup(this.state.topicRecoverySends),
+      }
+      if (!current() || !this.rejoinStillOpen(open)) return false
+      // Preserve history and drafts. Update only unfinished send statuses;
+      // those changes and the MLS and app snapshots commit together.
+      const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+      const entries: [string, Uint8Array][] = [['core', draft.snapshot()], ['app', encode(state)]]
+      if (historyChanged) entries.push([historyKey, encode(history)])
+      try { await this.store.putBatch(entries) } catch { return storageFailed() }
+      if (this.endingSession || this.account?.accountId !== open.session.accountId || this.draftEpoch !== open.session.epoch) return false
+      core.installVerifiedRejoin(draft)
+      installed = true
+      this.state = state
+      this.recent = seen
+      this.rejoinRequest = undefined
+      this.receipts.delete(group)
+      this.forgetLocality(group)
+      this.markBackupDirty()
+      this.emitView()
+      if (historyChanged) this.emit({ type: 'messages', conversationId: group })
+      return true
+    } finally {
+      if (!installed) draft.free()
+    }
+  }
+
   private async onDeliver(
     frame: Pick<ServerFrameView, 'conversationId' | 'envelope' | 'messageId' | 'welcome'>,
     currentSocket: () => boolean = () => true,
@@ -5238,6 +5528,27 @@ export class Engine {
       if (!currentSocket() || this.deliveryFenced) return
       try {
         const id = toHex(messageId)
+        const accepted = this.state.rejoinAccepted
+        const related = accepted && Object.entries(accepted).find(([, record]) => record.welcomeId === id)
+        if (related) {
+          const [group, record] = related
+          if (group === conversationId && frame.welcome && await rejoinHash(envelope) === record.welcome && currentSocket() && sameSession()) {
+            this.ws?.send(plain(encodeAck(0, messageId)))
+          }
+          return true
+        }
+        const rejoined = accepted && Object.hasOwn(accepted, conversationId) ? accepted[conversationId] : undefined
+        const saved = this.conv(conversationId)
+        const departedOrdinary = (saved?.status === 'removed' || saved?.status === 'left') && !saved.channelParentId && !awaitingChannelBinding(saved)
+        if (frame.welcome && ((departedOrdinary && !this.recent.has(id)) || rejoined)) {
+          if (departedOrdinary && await this.acceptVerifiedWelcome(frame, conversationId, () => currentSocket() && sameSession())) {
+            if (currentSocket() && sameSession()) this.ws?.send(plain(encodeAck(0, messageId)))
+          }
+          return true
+        }
+        if (rejoined && this.core && (this.core.isPreRejoinDelivery(frame.conversationId, envelope, BigInt(rejoined.epoch)) ||
+            this.core.isFutureGroupDelivery(frame.conversationId, envelope))) return true
+        let restoredGroup = false
         if (!this.recent.has(id)) {
           const conversation = this.conv(conversationId)
           const departed = conversation?.status === 'removed' || conversation?.status === 'left'
@@ -5262,7 +5573,7 @@ export class Engine {
             if (pending?.repairReceipt?.messageId === id && pending.conversationId === conversationId && pending.repairReceipt.envelope === toBase64(envelope)) {
               await this.finishCommit(pending)
             } else {
-              await this.process(envelope, id, conversationId)
+              restoredGroup = await this.process(envelope, id, conversationId) === 'restored-group'
             }
           }
           this.recent.add(id)
@@ -5284,6 +5595,8 @@ export class Engine {
         // Ack only after storage, and only on the socket that delivered the frame.
         if (!currentSocket() || this.deliveryFenced) return
         this.ws?.send(plain(encodeAck(0, messageId)))
+        // The initial directory pass can skip this group before its Welcome.
+        if (restoredGroup && sameSession()) this.scheduleSync()
       } catch (error) {
         // A replaced socket in the same session shares the potentially partial state.
         // A replacement session must not be closed or fenced by this failure.
@@ -5345,7 +5658,7 @@ export class Engine {
     // Consume the ratchet, but reject a conflicting outer routing hint.
     if ((event.kind === 'restrictedChannelInfo' || event.kind === 'groupTopic' || event.kind === 'groupTopicRequest' || event.kind === 'groupTopicAttestation') &&
         deliveredId !== undefined && toHex(event.conversationId) !== deliveredId) return
-    await this.apply(event, messageId)
+    return this.apply(event, messageId)
   }
 
   private restrictedChannelInfoSender(channelId: string, parentId: string, identity: Uint8Array): boolean {
@@ -5526,7 +5839,7 @@ export class Engine {
         this.queueProfile(conversationId)
         this.emitView()
         this.emit({ type: 'messages', conversationId })
-        return
+        return 'restored-group'
       } else {
         const conv: Conversation = { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
         const meta = this.state.syncedMeta[conversationId]
@@ -5585,6 +5898,7 @@ export class Engine {
       await this.observeKeysIn(conversationId)
       this.refreshCallKeys(conversationId)
       if (conv.self) return
+      this.retainOrdinaryAdmins(conv, peers)
       await this.endRemovedPeerLiveLocations(conversationId, conv.peers, peers)
       // Introduce ourselves to anyone new.
       if (peers.some((p) => !conv.peers.includes(p))) this.queueProfile(conversationId)
@@ -5685,15 +5999,28 @@ export class Engine {
         if (!mine && conv) await this.applyReceipts(conversationId, from, event.receiptKind === 1, event.receiptIds)
         return
       }
+      const rejoin = this.state.rejoinAccepted?.[conversationId]
+      const awaitingMetadata = rejoin?.awaitingMetadataFrom
       if (
         !conv?.channelParentId && event.groupName !== undefined &&
         conv &&
         !conv.status &&
-        acceptsGroupInfo(conv.admins, from)
+        (awaitingMetadata ? toHex(event.sender) === awaitingMetadata :
+          !(conv.ordinaryGroup && conv.admins?.length === 0) && acceptsGroupInfo(conv.admins, from))
       ) {
         if (event.groupName) conv.name = event.groupName.slice(0, 64)
-        const admins = parseAdmins(event.groupAdmins)
-        if (admins.length > 0) conv.admins = admins
+        let admins = parseAdmins(event.groupAdmins)
+        if (rejoin || conv.adminGrantRequired?.length) {
+          const me = this.myAccount()
+          const grant = event.groupGrantedAdmin
+          const explicitGrant = !awaitingMetadata && grant && conv.admins?.includes(from) ? toHex(grant) : undefined
+          admins = admins.filter((account) => (account === me || conv.peers.includes(account)) &&
+            (!conv.adminGrantRequired?.includes(account) || conv.admins?.includes(account) || account === explicitGrant))
+        }
+        if (admins.length > 0 || awaitingMetadata) {
+          conv.admins = admins
+          if (rejoin) rejoin.awaitingMetadataFrom = undefined
+        }
         this.emitView()
       }
       const callView = event.call
@@ -5809,6 +6136,14 @@ export class Engine {
         const item = this.state.outbox.find((item) => {
           const { conversationId, groupTopic } = item
           const conv = this.conv(conversationId)
+          // Pause ordinary application sends as soon as the app marks the
+          // group departed, even before the authenticated removal arrives.
+          if ((conv?.status === 'left' || conv?.status === 'removed') && !conv.self && !conv.channelParentId && !awaitingChannelBinding(conv)) {
+            const group = fromHex(conversationId)
+            return conv.status === 'left' && !!this.core &&
+              (this.core.conversationIds() as Uint8Array[]).some((known) => toHex(known) === conversationId) &&
+              this.core.isActive(group) && this.core.isDepartureEnvelope(group, fromBase64(item.envelope))
+          }
           // A topic on a channel is invalid, not paused. Select it for cancellation.
           return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !awaitingChannelBinding(conv) &&
             (item.restrictedChannelSetup === 'welcome' ? !!conv && this.initialRestrictedWelcomeReady(conv, item) :
@@ -5933,9 +6268,9 @@ export class Engine {
     }
   }
 
-  private request(encode: (requestId: number) => Uint8Array): Promise<ServerFrameView | undefined> {
+  private request(encode: (requestId: number) => Uint8Array, expectedSocket?: WebSocket): Promise<ServerFrameView | undefined> {
     const ws = this.ws
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(undefined)
+    if (!ws || (expectedSocket && ws !== expectedSocket) || ws.readyState !== WebSocket.OPEN) return Promise.resolve(undefined)
     const id = this.requestId()
     return new Promise((resolve) => {
       // A connection that stops answering is replaced; the request counts
@@ -5997,13 +6332,15 @@ export class Engine {
       await this.finishCommit(pending)
       return 'accepted'
     }
-    if (restricted) {
+    const durableStage = restricted || pending.verifiedRejoin
+    if (durableStage) {
       // A relay can accept the commit and its welcome before this worker sees
       // the reply. Preserve the staged MLS commit and recovery hash first.
       this.state.pendingCommit = pending
       await this.persistRestrictedMembership()
     }
-    if ((canSend && !canSend()) || (pending.repairReceipt &&
+    if ((canSend && !canSend()) || (pending.verifiedRejoin &&
+        (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession)) || (pending.repairReceipt &&
         (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession))) {
       // No request was issued. Discard the staged state durably before retrying.
       this.core!.discardCommit(id)
@@ -6024,21 +6361,28 @@ export class Engine {
             (membersAfter ?? []).map(fromHex),
           )
         : encodeSend(requestId, commit, recipients.map(fromHex), !!pending.repairReceipt, (membersAfter ?? []).map(fromHex)),
+      pending.verifiedRejoin ? socket : undefined,
     )
     if (!result) {
       // The server may or may not have accepted it; ask once reconnected.
-      if (!restricted) {
+      if (!durableStage) {
         this.state.pendingCommit = pending
         await this.persist()
       }
       return 'lost'
     }
     if (result.kind === 'send_result' && result.accepted) {
-      await this.finishCommit(pending)
+      try { await this.finishCommit(pending) } catch (error) {
+        if (pending.verifiedRejoin && !this.endingSession) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the settlement failure. */ }
+        }
+        throw error
+      }
       return 'accepted'
     }
     this.core!.discardCommit(id)
-    if (restricted) {
+    if (durableStage) {
       this.state.pendingCommit = undefined
       try { await this.persist() } catch (error) {
         this.deliveryFenced = true
@@ -6069,6 +6413,7 @@ export class Engine {
     this.refreshCallKeys(p.conversationId)
     if (conv && !conv.self) {
       const peers = this.peersOf(p.conversationId)
+      this.retainOrdinaryAdmins(conv, peers)
       await this.endRemovedPeerLiveLocations(p.conversationId, conv.peers, peers)
       conv.peers = peers
       this.pruneLocality(p.conversationId)
@@ -6094,7 +6439,7 @@ export class Engine {
       this.retryRestrictedBinding(conv)
     }
     try { await this.persist() } catch (error) {
-      if (conv?.channelParentId || this.pendingChannelNames.size) {
+      if (p.verifiedRejoin || conv?.channelParentId || this.pendingChannelNames.size) {
         this.deliveryFenced = true
         try { this.ws?.close() } catch { /* Preserve the write failure. */ }
       }
@@ -6104,6 +6449,22 @@ export class Engine {
     if (conv?.channelParentId) this.settlingRestrictedChannels.delete(conv.id)
     this.emitView()
     if (!conv?.channelParentId) void this.repairRestrictedChannels()
+  }
+
+  /** An ordinary group role cannot survive an interval with no leaf for the account. */
+  private retainOrdinaryAdmins(conv: Conversation, peers: string[]) {
+    if (conv.channelParentId || awaitingChannelBinding(conv) || !isGroupView(conv)) return
+    conv.ordinaryGroup = true
+    const me = this.myAccount()
+    const before = new Set(conv.peers)
+    const after = new Set(peers)
+    // An arriving account cannot inherit an earlier role from a cached list.
+    // Keep fences only for current accounts; a later Add creates a fresh one.
+    conv.adminGrantRequired = [...new Set([
+      ...(conv.adminGrantRequired ?? []).filter((account) => account === me || after.has(account)),
+      ...peers.filter((account) => !before.has(account)),
+    ])]
+    if (conv.admins) conv.admins = conv.admins.filter((admin) => admin === me || (before.has(admin) && after.has(admin)))
   }
 
   /** Clears all other members' live points in a conversation we left. Under the lock (issue #114). */
@@ -6240,9 +6601,10 @@ export class Engine {
     delete channel.channelNeedsBinding
   }
 
-  private queueGroupInfo(conversationId: string, name: string, admins: string[]) {
+  private queueGroupInfo(conversationId: string, name: string, admins: string[], grantedAdmin?: string) {
     const messageId = randomId()
-    const envelope = this.core!.sendGroupInfo(fromHex(conversationId), name, admins.map(fromHex), Date.now(), messageId)
+    const envelope = this.core!.sendGroupInfo(fromHex(conversationId), name, admins.map(fromHex), Date.now(), messageId,
+      grantedAdmin ? fromHex(grantedAdmin) : undefined)
     this.state.outbox.push({
       messageId: toHex(messageId),
       conversationId,
@@ -6410,7 +6772,7 @@ export class Engine {
     if (changed) this.emitDeletionBarrier(conversationId, ledger, list)
     const redacted = this.redactedHistory(conversationId, list, ledger)
     for (const record of ledger.records.filter((t) => suppresses(t, message, conversationId, this.myAccount()))) this.applyDeletionEffects({ ...record, target: message.id })
-    await this.store.putJson(`messages:${conversationId}`, redacted)
+    await this.putBackupHistory(conversationId, redacted)
     this.refreshDeletionPreview(conversationId, redacted)
     if (redacted.find((m) => m.id === message.id)?.deleted) {
       this.emit({ type: 'messages', conversationId })
@@ -6453,7 +6815,7 @@ export class Engine {
     if (!message || (status === 'sent' && message.status !== 'sending')) return
     message.status = status
     message.error = error
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -6472,12 +6834,30 @@ export class Engine {
       changed = true
     }
     // This is derived display recovery, not send acceptance. Keep readable history available.
-    if (changed) await this.store.putJson(`messages:${conversationId}`, list).catch(() => undefined)
+    if (changed) await this.putBackupHistory(conversationId, list).catch(() => undefined)
   }
 
-  private async persist() {
-    if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
+  private markBackupDirty() {
     this.backupDirty = true
+    this.backupGeneration++
+  }
+
+  private async putBackupHistory(conversationId: string, list: StoredMessage[]) {
+    await this.store.putJson(`messages:${conversationId}`, list)
+    this.markBackupDirty()
+  }
+
+  private startBackupTimer() {
+    this.backupTimer ??= setInterval(() => {
+      if (this.connection === 'online' && this.backupDirty && this.state.backup) {
+        this.backupNow().catch((e) => console.warn('backup failed', e))
+      }
+    }, BACKUP_INTERVAL_MS)
+  }
+
+  private async persist(markBackupDirty = true) {
+    if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
+    if (markBackupDirty) this.markBackupDirty()
     this.state.seen = this.recent.toJSON()
     // Retain already decrypted own-device input before persisting a consumed MLS ratchet.
     // If both ledger and app writes fail, replay must not lose the only normalized input.
