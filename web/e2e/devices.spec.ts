@@ -42,8 +42,11 @@ test('linking a second device by code, then removing it (ADR-0019)', async ({ br
   await expect(messages(bob).filter({ hasText: 'From the laptop' })).toHaveClass(/theirs/)
   await expect(messages(alice).filter({ hasText: 'From the laptop' })).toHaveClass(/mine/)
 
-  // Removing the laptop signs it out; Alice and Bob carry on.
-  await alice.getByRole('button', { name: 'Remove device 2' }).click()
+  // Confirming laptop removal signs it out; Alice and Bob carry on.
+  const removal = alice.waitForEvent('dialog')
+  const click = alice.getByRole('button', { name: /^Remove Device / }).click()
+  await (await removal).accept()
+  await click
   await expect(laptop.getByText(/This device is no longer signed in/)).toBeVisible({ timeout: 15_000 })
   await expect(alice.getByRole('list', { name: 'Devices' }).getByRole('listitem')).toHaveCount(1)
   await bob.getByRole('textbox', { name: 'Message', exact: true }).fill('Just you now')
