@@ -486,6 +486,7 @@ export class Engine {
   private replenishing = false
   /** Something changed since the last backup upload. */
   private backupDirty = false
+  private backupGeneration = 0
   private backupTimer?: ReturnType<typeof setInterval>
   private keyCheckTimer?: ReturnType<typeof setInterval>
   private memberCheckTimer?: ReturnType<typeof setInterval>
@@ -817,6 +818,7 @@ export class Engine {
       this.account!.displayName = name
       this.noteProfileChanged()
       await this.store.putJson('account', this.account)
+      this.markBackupDirty()
       for (const c of Object.values(this.state.conversations)) {
         if (!c.self && !c.status) this.queueProfile(c.id)
       }
@@ -843,6 +845,7 @@ export class Engine {
       this.account!.avatar = bytes ? toBase64(bytes) : undefined
       this.noteProfileChanged()
       await this.store.putJson('account', this.account)
+      this.markBackupDirty()
       for (const c of Object.values(this.state.conversations)) {
         if (!c.self && !c.status) this.queueProfile(c.id)
       }
@@ -963,8 +966,9 @@ export class Engine {
     const key = await this.store.getKey('backup')
     this.assertDeletionSession(session)
     if (!key || !this.state.backup) return
-    const payload = await this.exclusive(async () => {
+    const { payload, backupGeneration } = await this.exclusive(async () => {
       this.assertDeletionSession(session)
+      const backupGeneration = this.backupGeneration
       const messages: Record<string, StoredMessage[]> = {}
       const conversations: State['conversations'] = {}
       for (const c of Object.values(this.state.conversations)) {
@@ -973,15 +977,16 @@ export class Engine {
         messages[c.id] = await this.stored(c.id)
       }
       const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
-      return {
+      const payload = structuredClone({
         version: 1,
-        deletions: structuredClone(await this.readDeletions()),
+        deletions: await this.readDeletions(),
         createdAt: Date.now(),
         displayName: account.displayName,
         avatar: account.avatar,
         state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
         messages,
-      } satisfies BackupPayload
+      } satisfies BackupPayload)
+      return { payload, backupGeneration }
     })
     const sealed = await sealBackup(key, payload)
     this.assertDeletionSession(session)
@@ -991,10 +996,13 @@ export class Engine {
     if (generation !== this.deletionGeneration) return
     await this.exclusive(async () => {
       this.assertDeletionSession(session)
-      if (this.state.backup) this.state.backup.lastAt = payload.createdAt
-      await this.persist()
+      if (generation !== this.deletionGeneration || !this.state.backup) return
+      this.state.backup.lastAt = payload.createdAt
+      // Writing the upload status is not a change to the backup payload.
+      await this.persist(false)
+      this.assertDeletionSession(session)
+      this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
     })
-    this.backupDirty = generation !== this.deletionGeneration
     this.emitView()
   }
 
@@ -1707,6 +1715,8 @@ export class Engine {
     const sync = parseDeviceSync(bytes)
     const conv = this.conv(conversationId)
     if (!sync || !conv) return
+    // Deferred own-device sync can update backup data without calling persist().
+    this.markBackupDirty()
     conv.self = true
     conv.peers = []
     let profileChanged = false
@@ -1803,7 +1813,7 @@ export class Engine {
       const unseen = list.filter((m) => m.status === 'received' && !m.seen && m.kind !== 'notice')
       if (unseen.length === 0 && !conv.unread) return false
       for (const m of unseen) m.seen = true
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
       conv.unread = 0
       await this.persist()
       if (!conv.request && this.state.readReceipts && generation === this.readReceiptGeneration) {
@@ -1954,7 +1964,7 @@ export class Engine {
       }
     }
     if (!changed) return
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -3058,7 +3068,7 @@ export class Engine {
         await this.store.putJson('deletions:' + session.accountId, ledger)
         this.assertDeletionSession(session)
         this.deletionCache = { ...session, ledger }
-        this.backupDirty = true
+        this.markBackupDirty()
         this.deletionGeneration++
       }
       return ledger
@@ -3302,6 +3312,7 @@ export class Engine {
     if (changed) this.emitDeletionBarrier(conversationId, ledger, raw)
     for (const record of ledger.records.filter((t) => t.conversation === conversationId)) this.applyDeletionEffects(record)
     const redacted = this.redactedHistory(conversationId, raw, ledger)
+    // Backups read the same redaction via stored(); ledger changes mark them dirty.
     await this.store.putJson('messages:' + conversationId, redacted)
     this.assertDeletionSession(session)
     this.refreshDeletionPreview(conversationId, redacted)
@@ -3370,7 +3381,7 @@ export class Engine {
         }
       }
       // Derived evidence must not hide readable history when storage is full.
-      if (changed) await this.store.putJson('messages:' + conversationId, list).catch(() => undefined)
+      if (changed) await this.putBackupHistory(conversationId, list).catch(() => undefined)
       if (session) this.assertDeletionSession(session)
       return visible.map(({ file, contentHash, replyToHash, reactionEvent: _event, hidden: _hidden, ...m }) => ({
         ...m,
@@ -3710,7 +3721,7 @@ export class Engine {
     })) return
     // These worker-only records never enter visible history, unread counts, previews, or receipts.
     list.push({ id: outgoingId ?? '', from: outgoingId ? 'me' : '', kind: 'notice', text: '', sentAt: update.at, status: outgoingId ? 'sending' : 'received', reactionEvent: update })
-    await this.store.putJson('messages:' + conversationId, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -4422,7 +4433,7 @@ export class Engine {
     message.live.latest = latest
     message.live.expiresAt = expiresAt
     message.live.untilStopped = untilStopped
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -4436,7 +4447,7 @@ export class Engine {
     message.live.ended = true
     message.live.latest = undefined
     if (stopped) message.live.stopped = true
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
     return true
   }
@@ -4754,7 +4765,7 @@ export class Engine {
       })
       message.status = 'sending'
       message.error = undefined
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
       await this.persist()
     })
     this.emit({ type: 'messages', conversationId })
@@ -4935,7 +4946,7 @@ export class Engine {
       }
       if (!message?.file || message.deleted) return
       Object.assign(message.file, change)
-      await this.store.putJson(`messages:${conversationId}`, list)
+      await this.putBackupHistory(conversationId, list)
     })
   }
 
@@ -5004,7 +5015,7 @@ export class Engine {
         this.assertDeletionSession(session)
         const visible = list.findIndex((m) => m.id === messageId && !m.deleted)
         if (visible >= 0) list[visible] = message
-        await this.store.putJson('messages:' + conversationId, list)
+        await this.putBackupHistory(conversationId, list)
         this.assertDeletionSession(session)
         this.state.transfers = this.state.transfers.filter((t) => t.messageId !== messageId)
         await this.persist()
@@ -5122,11 +5133,7 @@ export class Engine {
     this.keyCheckTimer ??= setInterval(() => {
       if (this.connection === 'online') void this.replenishKeyPackages()
     }, KEY_PACKAGE_CHECK_MS)
-    this.backupTimer ??= setInterval(() => {
-      if (this.connection === 'online' && this.backupDirty && this.state.backup) {
-        this.backupNow().catch((e) => console.warn('backup failed', e))
-      }
-    }, BACKUP_INTERVAL_MS)
+    this.startBackupTimer()
     // Members' devices change without telling us (restores, deletions).
     this.memberCheckTimer ??= setInterval(() => {
       if (this.connection === 'online') {
@@ -6440,7 +6447,7 @@ export class Engine {
     if (changed) this.emitDeletionBarrier(conversationId, ledger, list)
     const redacted = this.redactedHistory(conversationId, list, ledger)
     for (const record of ledger.records.filter((t) => suppresses(t, message, conversationId, this.myAccount()))) this.applyDeletionEffects({ ...record, target: message.id })
-    await this.store.putJson(`messages:${conversationId}`, redacted)
+    await this.putBackupHistory(conversationId, redacted)
     this.refreshDeletionPreview(conversationId, redacted)
     if (redacted.find((m) => m.id === message.id)?.deleted) {
       this.emit({ type: 'messages', conversationId })
@@ -6483,7 +6490,7 @@ export class Engine {
     if (!message || (status === 'sent' && message.status !== 'sending')) return
     message.status = status
     message.error = error
-    await this.store.putJson(`messages:${conversationId}`, list)
+    await this.putBackupHistory(conversationId, list)
     this.emit({ type: 'messages', conversationId })
   }
 
@@ -6502,12 +6509,30 @@ export class Engine {
       changed = true
     }
     // This is derived display recovery, not send acceptance. Keep readable history available.
-    if (changed) await this.store.putJson(`messages:${conversationId}`, list).catch(() => undefined)
+    if (changed) await this.putBackupHistory(conversationId, list).catch(() => undefined)
   }
 
-  private async persist() {
-    if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
+  private markBackupDirty() {
     this.backupDirty = true
+    this.backupGeneration++
+  }
+
+  private async putBackupHistory(conversationId: string, list: StoredMessage[]) {
+    await this.store.putJson(`messages:${conversationId}`, list)
+    this.markBackupDirty()
+  }
+
+  private startBackupTimer() {
+    this.backupTimer ??= setInterval(() => {
+      if (this.connection === 'online' && this.backupDirty && this.state.backup) {
+        this.backupNow().catch((e) => console.warn('backup failed', e))
+      }
+    }, BACKUP_INTERVAL_MS)
+  }
+
+  private async persist(markBackupDirty = true) {
+    if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
+    if (markBackupDirty) this.markBackupDirty()
     this.state.seen = this.recent.toJSON()
     // Retain already decrypted own-device input before persisting a consumed MLS ratchet.
     // If both ledger and app writes fail, replay must not lose the only normalized input.
