@@ -25,4 +25,5 @@ WORKDIR /opt/chat
 COPY --from=build /out/chat-bot /opt/chat/bin/chat-bot
 COPY --from=build /src/scripts/bot-world /opt/chat/scripts/bot-world
 COPY --from=build /src/fixtures/bot-world /opt/chat/fixtures/bot-world
+COPY --from=build /src/LICENSE /usr/share/licenses/chat/LICENSE
 USER node

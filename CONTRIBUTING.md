@@ -1,7 +1,9 @@
 # Contributing
 
-Thanks for helping. This project is licensed AGPL-3.0-or-later; by
-contributing you agree your contributions are under the same licence.
+Thanks for helping. Project code is licensed under [MIT](LICENSE). By
+contributing code, you agree to license it under MIT and confirm you have the
+right to do so. The protocol specification remains CC BY 4.0. Preserve any
+applicable third-party licenses and notices.
 
 ## Before opening a pull request
 
