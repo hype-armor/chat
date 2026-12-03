@@ -5548,6 +5548,7 @@ export class Engine {
         }
         if (rejoined && this.core && (this.core.isPreRejoinDelivery(frame.conversationId, envelope, BigInt(rejoined.epoch)) ||
             this.core.isFutureGroupDelivery(frame.conversationId, envelope))) return true
+        let restoredGroup = false
         if (!this.recent.has(id)) {
           const conversation = this.conv(conversationId)
           const departed = conversation?.status === 'removed' || conversation?.status === 'left'
@@ -5572,7 +5573,7 @@ export class Engine {
             if (pending?.repairReceipt?.messageId === id && pending.conversationId === conversationId && pending.repairReceipt.envelope === toBase64(envelope)) {
               await this.finishCommit(pending)
             } else {
-              await this.process(envelope, id, conversationId)
+              restoredGroup = await this.process(envelope, id, conversationId) === 'restored-group'
             }
           }
           this.recent.add(id)
@@ -5594,6 +5595,8 @@ export class Engine {
         // Ack only after storage, and only on the socket that delivered the frame.
         if (!currentSocket() || this.deliveryFenced) return
         this.ws?.send(plain(encodeAck(0, messageId)))
+        // The initial directory pass can skip this group before its Welcome.
+        if (restoredGroup && sameSession()) this.scheduleSync()
       } catch (error) {
         // A replaced socket in the same session shares the potentially partial state.
         // A replacement session must not be closed or fenced by this failure.
@@ -5655,7 +5658,7 @@ export class Engine {
     // Consume the ratchet, but reject a conflicting outer routing hint.
     if ((event.kind === 'restrictedChannelInfo' || event.kind === 'groupTopic' || event.kind === 'groupTopicRequest' || event.kind === 'groupTopicAttestation') &&
         deliveredId !== undefined && toHex(event.conversationId) !== deliveredId) return
-    await this.apply(event, messageId)
+    return this.apply(event, messageId)
   }
 
   private restrictedChannelInfoSender(channelId: string, parentId: string, identity: Uint8Array): boolean {
@@ -5836,7 +5839,7 @@ export class Engine {
         this.queueProfile(conversationId)
         this.emitView()
         this.emit({ type: 'messages', conversationId })
-        return
+        return 'restored-group'
       } else {
         const conv: Conversation = { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
         const meta = this.state.syncedMeta[conversationId]

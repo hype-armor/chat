@@ -413,6 +413,49 @@ describe('restricted channels with real MLS', () => {
     expect(alice.engine['state'].pendingCommit).toBeUndefined()
   })
 
+  it.each(['stored', 'write failed'])('hands off device reconciliation after a restored parent Welcome (%s)', async (storage) => {
+    const { parentId, worker } = setup()
+    const alice = worker('alice')
+    const replacementDevice = hex('bf')
+    const replacementCore = new PendingClient().intoClient(makeIdentity(people.bob.account, replacementDevice))
+    const restored = worker('bob', true, { device: replacementDevice, core: replacementCore })
+    const parent = fromHex(parentId)
+    restored.engine['state'].conversations[parentId].status = 'restoring'
+    const directory = vi.spyOn(api, 'devicesOf').mockResolvedValue({ devices: {
+      [uuid(people.alice.account)]: [uuid(people.alice.device)],
+      [uuid(people.cathy.account)]: [uuid(people.cathy.device)],
+    } })
+    vi.spyOn(api, 'devices').mockResolvedValue({ devices: [{
+      device_id: uuid(replacementDevice), current: true, added_on: '', last_seen_on: null,
+    }] })
+    await restored.engine['syncOwnDevices']()
+    expect(directory).not.toHaveBeenCalled()
+    expect(restored.engine['scheduleSync']).not.toHaveBeenCalled()
+
+    const add = alice.core.addMembers(parent, [replacementCore.identity()], replacementCore.keyPackages(1), randomId(), randomId())
+    alice.core.confirmCommit(parent)
+    restored.send.mockClear()
+    if (storage === 'write failed') {
+      vi.mocked(restored.engine['store']!.putBatch).mockRejectedValueOnce(new Error('write failed'))
+      await expect(restored.deliver(parentId, add.welcome, true)).rejects.toThrow('write failed')
+      expect(restored.engine['deliveryFenced']).toBe(true)
+      expect(restored.engine['scheduleSync']).not.toHaveBeenCalled()
+      expect(restored.send).not.toHaveBeenCalled()
+      return
+    }
+    await restored.deliver(parentId, add.welcome, true)
+    expect(restored.core.isActive(parent)).toBe(true)
+    expect(restored.engine['scheduleSync']).toHaveBeenCalledTimes(1)
+    expect(restored.engine['restrictedRoster'](parentId)).toContainEqual(people.bob)
+
+    // Exercise the pass queued by the Welcome. The restored device now owns
+    // reconciliation of its account and must remove the old leaf from the parent.
+    restored.engine['request'] = vi.fn(async () => ({ kind: 'send_result', accepted: true }) as Awaited<ReturnType<Engine['request']>>)
+    await restored.engine['syncOwnDevices']()
+    expect(restored.engine['restrictedRoster'](parentId)).not.toContainEqual(people.bob)
+    expect(restored.engine['restrictedRoster'](parentId)).toContainEqual({ account: people.bob.account, device: replacementDevice })
+  })
+
   it('requires a fresh invitation after restore replaces every old child leaf of an account', async () => {
     const { parentId, claim, worker } = setup()
     const alice = worker('alice'), bob = worker('bob'), cathy = worker('cathy')
