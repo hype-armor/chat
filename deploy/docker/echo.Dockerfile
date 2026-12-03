@@ -19,5 +19,6 @@ RUN --mount=type=cache,id=chat-cargo-build-slot,target=/var/lock/chat-cargo-buil
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /out/chat-echo /usr/local/bin/chat-echo
+COPY --from=build /src/LICENSE /usr/share/licenses/chat/LICENSE
 USER nonroot
 ENTRYPOINT ["/usr/local/bin/chat-echo"]

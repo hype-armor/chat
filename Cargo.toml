@@ -4,7 +4,7 @@ members = ["crates/chat-proto", "crates/chat-core", "crates/chat-server", "crate
 
 [workspace.package]
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 repository = "https://github.com/hype-armor/chat"
 rust-version = "1.88"
 

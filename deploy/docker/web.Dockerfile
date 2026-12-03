@@ -41,6 +41,7 @@ FROM nginxinc/nginx-unprivileged:1.31-alpine
 COPY deploy/docker/nginx.conf.template /etc/nginx/templates/default.conf.template
 COPY deploy/docker/security-headers.inc.template /etc/nginx/templates/security-headers.inc.template
 COPY --from=web /src/web/dist /usr/share/nginx/html
+COPY LICENSE /usr/share/nginx/html/LICENSE
 # Extra CSP connect-src origins, e.g. the LiveKit URL: "wss://rtc.example.com"
 ENV CSP_CONNECT_EXTRA=""
 EXPOSE 8080

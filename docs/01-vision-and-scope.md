@@ -52,7 +52,7 @@ browsers cannot provide (see doc 07).
 
 Fully open: client, server, protocol spec, and infrastructure config are
 public. Anyone can self-host a server (Kubernetes Helm chart; Docker Compose for development). The main instance is hosted in the USA on Kubernetes (ADR-0014). Licence proposed in
-ADR-0012: AGPL-3.0-or-later for code, CC BY 4.0 for the protocol spec.
+ADR-0053: MIT for code, CC BY 4.0 for the protocol spec.
 
 ## Success metrics (initial)
 
