@@ -43,10 +43,15 @@ function Running() {
   }, [])
 
   useEffect(() => {
-    const unsubscribe = core.subscribe((e) => e.type === 'view' && setView(e.view))
+    let unavailable = false
+    const unsubscribe = core.subscribe((e) => {
+      if (e.type !== 'view') return
+      if (e.view.phase === 'startup-error') unavailable = true
+      setView(e.view)
+    })
     core
       .view()
-      .then(setView)
+      .then((initial) => { if (!unavailable) setView(initial) })
       .catch((e) => setFailed(e instanceof Error ? e.message : String(e)))
     return unsubscribe
   }, [core])
@@ -60,14 +65,15 @@ function Running() {
           {view.phase === 'waiting-for-tab' ? (
             <p role="status">Another Chat tab is open. Close it to continue here.</p>
           ) : (
-            <p role="alert">The app couldn't start: {view.message}</p>
+            <p role="alert">The app is unavailable: {view.message}</p>
           )}
         </main>
       </>
     )
   }
 
-  const canUseDiagnostics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS !== 'true' || view.phase !== 'loading'
+  // Diagnostics sends a worker command on mount. Wait for storage startup.
+  const canUseDiagnostics = view.phase !== 'loading'
   const diagnosticsOpen = canUseDiagnostics && showDiagnostics
   return (
     <CoreContext.Provider value={core}>
