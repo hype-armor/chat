@@ -88,6 +88,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             crates
+            proto
             deploy/docker
             scripts/ios-hosted
       - name: Require Apple Silicon and simulator tooling
