@@ -5,6 +5,32 @@ test('MLS core runs in the browser', async ({ page }) => {
   await expect(page.getByTestId('self-test')).toHaveText('passed')
 })
 
+test.describe('Diagnostics startup', () => {
+  test.use({ serviceWorkers: 'block' })
+
+  test('waits for the core worker before running the self-test', async ({ page }) => {
+    let workerRequested!: () => void
+    let releaseWorker!: () => void
+    const requested = new Promise<void>((resolve) => { workerRequested = resolve })
+    const held = new Promise<void>((resolve) => { releaseWorker = resolve })
+    await page.route((url) => /\/(src\/core\/worker\.ts|assets\/worker-[^/]+\.js)$/.test(url.pathname), async (route) => {
+      workerRequested()
+      await held
+      await route.continue()
+    })
+
+    try {
+      await page.goto('/#diagnostics', { waitUntil: 'domcontentloaded' })
+      await requested
+      await expect(page.getByRole('heading', { name: 'Diagnostics', exact: true })).toHaveCount(0)
+      await expect(page.getByText('Loading…', { exact: true })).toBeVisible()
+    } finally {
+      releaseWorker()
+    }
+    await expect(page.getByTestId('self-test')).toHaveText('passed')
+  })
+})
+
 test('50-member group commit benchmark completes', async ({ page }) => {
   await page.goto('/#diagnostics')
   await expect(page.getByTestId('self-test')).toHaveText('passed')

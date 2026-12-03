@@ -43,10 +43,10 @@ export function acceptsGroupInfo(admins: string[] | undefined, sender: string): 
  * direct-chat controls (verify, report, block). A name alone does not make a
  * group: a 1:1 peer can send a `GroupInfo`, and hiding the safety controls
  * behind a rename would help exactly the person they protect against (audit
- * M9). A real group has more than one other person, or a name together with
- * an admin list.
+ * M9). A real group has more than one other person, a name together with an
+ * admin list, or a previously established group whose roster has shrunk.
  */
-export function isGroupView(conv: { peers: string[]; name?: string; admins?: string[] }): boolean {
-  if (conv.peers.length > 1) return true
+export function isGroupView(conv: { peers: string[]; name?: string; admins?: string[]; ordinaryGroup?: boolean }): boolean {
+  if (conv.ordinaryGroup || conv.peers.length > 1) return true
   return conv.name !== undefined && (conv.admins ?? []).length > 0
 }

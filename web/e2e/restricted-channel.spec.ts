@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises'
 import { expect, test, type Page } from './fixtures'
 import { closeDetails, conversationAction, conversationDetails, createGroup, linkDevice, memberAction, messages, openChat, openSetting, randomUsername, signUp } from './support'
 
@@ -106,7 +107,7 @@ test('a linked device joins a private channel only after explicit admission', as
   await expect(cathyLinked.getByText('Device channel', { exact: true })).toHaveCount(0)
 })
 
-test('backup restore keeps only local history and requires a fresh private channel invitation', async ({ browser }) => {
+test('backup restore keeps only local history and requires a fresh private channel invitation', async ({ browser }, testInfo) => {
   test.setTimeout(150_000)
   const [bobName, cathyName] = [randomUsername(), randomUsername()]
   const alice = await signUp(browser, 'Alice', randomUsername())
@@ -149,7 +150,41 @@ test('backup restore keeps only local history and requires a fresh private chann
   await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toBeHidden()
   await expect(messages(restored)).toHaveText([/Included in Bob’s backup/])
 
-  await conversationAction(alice, 'Invite to private channel')
+  // The restored device's local history can be ready before the inviter's
+  // private channel has synchronized the parent device replacement.
+  const inviterChannel = alice.getByRole('region', { name: 'Conversation with Restore channel', exact: true })
+  const inviterComposer = inviterChannel.getByRole('textbox', { name: 'Message', exact: true })
+  const inviterMenu = inviterChannel.getByRole('menu', { name: 'Conversation menu', exact: true })
+  const inviteAction = inviterMenu.getByRole('menuitem', { name: 'Invite to private channel', exact: true })
+  let phase = 'close details'
+  try {
+    const details = conversationDetails(alice)
+    if (await details.isVisible()) {
+      await details.getByRole('button', { name: /^(Close details|Back to conversation)$/ }).click({ timeout: 10_000 })
+      await expect(details).toBeHidden()
+    }
+    phase = 'wait for inviter channel readiness'
+    await expect(inviterComposer, 'Inviter channel should resume after parent membership synchronizes').toBeVisible({ timeout: 30_000 })
+    phase = 'open inviter menu'
+    await inviterChannel.getByRole('button', { name: 'Conversation menu', exact: true }).click({ timeout: 10_000 })
+    phase = 'select private invite'
+    await inviteAction.click({ timeout: 20_000 })
+  } catch (error) {
+    // Playwright's default snapshot can come from another context in this test.
+    // Save only booleans from the failing page, not a raw DOM or account data.
+    try {
+      const state = {
+        phase,
+        channelVisible: await inviterChannel.isVisible(),
+        composerVisible: await inviterComposer.isVisible(),
+        membershipPaused: await inviterChannel.getByRole('status').filter({ hasText: 'Channel sending is paused' }).isVisible(),
+        menuVisible: await inviterMenu.isVisible(),
+        inviteVisible: await inviteAction.isVisible(),
+      }
+      await writeFile(testInfo.outputPath('inviter-channel-state.json'), JSON.stringify(state, null, 2))
+    } catch { /* Preserve the original action failure. */ }
+    throw error
+  }
   const invite = alice.getByRole('form', { name: 'Invite to private channel' })
   await invite.getByRole('checkbox', { name: new RegExp(bobName.replace('.', '\\.')) }).check()
   await invite.getByRole('button', { name: 'Invite members' }).click()
