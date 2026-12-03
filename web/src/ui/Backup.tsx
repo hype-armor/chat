@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { CoreClient } from '../core/client'
 
 /** Encrypted backup under a recovery key (FR-MSG-13, ADR-0022). */
@@ -15,8 +15,12 @@ export function Backup({
   const [saved, setSaved] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const running = useRef(false)
+  const summary = useRef<HTMLElement>(null)
 
   const run = async (action: () => Promise<void>) => {
+    if (running.current) return
+    running.current = true
     setBusy(true)
     setError(undefined)
     try {
@@ -24,13 +28,21 @@ export function Backup({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
+      running.current = false
       setBusy(false)
     }
   }
 
+  const turnOff = () => {
+    if (running.current || !backup) return
+    if (!window.confirm('Turn off backup?\n\nThis permanently deletes your account’s recovery copy. Your saved recovery key will stop working. Cancel to keep your backup.')) return
+    summary.current?.focus({ preventScroll: true })
+    void run(() => core.turnOffBackup())
+  }
+
   return (
     <details className="devices" open={recoveryKey !== undefined || undefined}>
-      <summary>
+      <summary ref={summary}>
         <span>Backup</span>
         <span className="setting-status">
           {backup?.lastAt ? `Last backup: ${new Date(backup.lastAt).toLocaleDateString()}` : backup ? 'No backup yet' : 'Off'}
@@ -81,7 +93,7 @@ export function Backup({
               type="button"
               className="link small danger"
               disabled={busy}
-              onClick={() => run(() => core.turnOffBackup())}
+              onClick={turnOff}
             >
               Turn off backup
             </button>
