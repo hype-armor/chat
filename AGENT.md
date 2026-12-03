@@ -39,6 +39,8 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 
 ## Ground rules
 
+- Project code is MIT (ADR-0053). Preserve separately licensed material and include the project `LICENSE` in distributed artifacts.
+
 - No hand-rolled cryptography; no plaintext or extra metadata on the server.
 - Message deletion follows ADR-0048: Me syncs verified suppression across own
   devices through authenticated private DeviceSync; unverified originals stay

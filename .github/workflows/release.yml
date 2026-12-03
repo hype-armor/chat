@@ -104,6 +104,7 @@ jobs:
           mkdir -p "release/$directory"
           install -m 0755 target/release/chat-server "release/$directory/chat-server"
           install -m 0755 target/release/chat-admin "release/$directory/chat-admin"
+          cp LICENSE "release/$directory/LICENSE"
           tar --create --gzip --file="release/$directory.tar.gz" --directory=release "$directory"
 
       - uses: pnpm/action-setup@v4
@@ -125,6 +126,7 @@ jobs:
           directory="chat-web-${{ steps.version.outputs.release }}"
           mkdir -p "release/$directory"
           cp -a web/dist/. "release/$directory/"
+          cp LICENSE "release/$directory/LICENSE"
           tar --create --gzip --file="release/$directory.tar.gz" --directory=release "$directory"
 
       - uses: azure/setup-helm@v4
@@ -133,7 +135,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          helm package deploy/helm/chat \
+          chart_stage=$(mktemp -d)
+          cp -R deploy/helm/chat "$chart_stage/chat"
+          cp LICENSE "$chart_stage/chat/LICENSE"
+          helm package "$chart_stage/chat" \
             --version "${{ steps.version.outputs.release }}" \
             --app-version "${{ steps.version.outputs.image }}" \
             --destination release
