@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Error, Result, envelope,
-    mls::{Conversation, Device, JoinPackage, Provider, Received},
+    mls::{Conversation, Device, IDENTITY_LEN, JoinPackage, Provider, Received},
 };
 
 const SNAPSHOT_VERSION: u32 = 1;
@@ -26,6 +26,15 @@ struct Snapshot {
     public_key: Vec<u8>,
     storage: Vec<(Vec<u8>, Vec<u8>)>,
     conversations: Vec<Vec<u8>>,
+}
+
+/// MLS checks bound by the verified invitation. The caller verifies the human
+/// approval, exact envelope digest and request lifetime before using this.
+pub struct RejoinProof {
+    pub epoch: u64,
+    pub package_hash: [u8; 32],
+    pub verifier: [u8; IDENTITY_LEN],
+    pub verifier_key_hash: [u8; 32],
 }
 
 /// A new conversation; deliver `welcome` to every invited device.
@@ -223,6 +232,54 @@ impl Client {
     /// against the device it asked for before staging anything (audit H1).
     pub fn key_package_identity(&self, key_package: &[u8]) -> Result<Vec<u8>> {
         self.device.key_package_identity(key_package)
+    }
+
+    pub fn public_signing_key(&self) -> &[u8] {
+        self.device.public_key()
+    }
+
+    pub fn key_package_signing_key(&self, key_package: &[u8]) -> Result<Vec<u8>> {
+        self.device.key_package_signing_key(key_package)
+    }
+
+    /// True only for an original, persisted, evicted ordinary MLS group.
+    pub fn is_rejoin_source(&self, conversation_id: &[u8]) -> bool {
+        self.conversation(conversation_id)
+            .is_ok_and(|conversation| conversation.is_rejoin_source(&self.device))
+    }
+
+    /// Validate and stage an invitation on a fresh copy of the complete client.
+    /// Call only after independent verification and explicit user approval of
+    /// this exact Welcome. This does not change or consume keys on `self`.
+    pub fn stage_verified_rejoin(
+        &self,
+        group: &[u8],
+        message_id: &[u8],
+        welcome: &Envelope,
+        proof: &RejoinProof,
+    ) -> Result<Self> {
+        if !self.is_rejoin_source(group)
+            || group.len() != 16
+            || message_id.len() != 16
+            || welcome.version != PROTOCOL_VERSION
+            || welcome.content_type != i32::from(ContentType::Welcome)
+            || welcome.conversation_id != group
+            || welcome.message_id != message_id
+            || welcome.epoch.checked_add(1) != Some(proof.epoch)
+        {
+            return Err(Error::Malformed("not a verified rejoin delivery"));
+        }
+        let mut draft = Self::restore(&self.snapshot()?)?;
+        let replacement = draft.conversation(group)?.replace_verified_on_detached(
+            &draft.device,
+            &welcome.ciphertext,
+            proof.epoch,
+            &proof.package_hash,
+            &proof.verifier,
+            &proof.verifier_key_hash,
+        )?;
+        draft.conversations.insert(group.to_vec(), replacement);
+        Ok(draft)
     }
 
     /// Members' identities and signature keys, including this device.
@@ -445,6 +502,21 @@ impl Client {
                 .is_some_and(|conv| conv.is_active() && conv.has_future_header(&env.ciphertext))
     }
 
+    /// Before the rejoin epoch, this device has no valid receiving ratchet.
+    /// The header is unauthenticated and can only justify deferral.
+    pub fn is_pre_rejoin_delivery(&self, delivered_id: &[u8], env: &Envelope, epoch: u64) -> bool {
+        env.version == PROTOCOL_VERSION
+            && env.conversation_id == delivered_id
+            && matches!(
+                ContentType::try_from(env.content_type),
+                Ok(ContentType::Application | ContentType::Handshake | ContentType::Proposal)
+            )
+            && self.conversations.get(delivered_id).is_some_and(|conv| {
+                conv.unauthenticated_header_epoch(&env.ciphertext)
+                    .is_some_and(|message_epoch| message_epoch < epoch)
+            })
+    }
+
     pub fn receive(&mut self, env: &Envelope) -> Result<Event> {
         if env.content_type == i32::from(ContentType::Welcome) {
             if self.conversations.contains_key(&env.conversation_id) {
@@ -475,16 +547,18 @@ impl Client {
                 if matches!(content.body, Some(content::Body::Presence(_))) {
                     return Ok(Event::Ignored);
                 }
-                // Recovery controls do not cross epochs, even when the sender is
-                // still a member. Discard the body, not the advanced ratchet.
+                // Recovery controls and explicit roles do not cross epochs.
+                // A delayed grant must not apply to a later membership. Discard
+                // the body, not the advanced ratchet.
                 if message_epoch != conv.epoch()
-                    && matches!(
-                        content.body,
+                    && match &content.body {
                         Some(
                             content::Body::GroupTopicRequest(_)
-                                | content::Body::GroupTopicAttestation(_)
-                        )
-                    )
+                            | content::Body::GroupTopicAttestation(_),
+                        ) => true,
+                        Some(content::Body::GroupInfo(info)) => !info.granted_admin.is_empty(),
+                        _ => false,
+                    }
                 {
                     return Ok(Event::Ignored);
                 }
@@ -594,6 +668,219 @@ mod tests {
                 body: body.to_owned(),
             })),
         }
+    }
+
+    #[test]
+    fn verified_rejoin_replaces_only_a_removed_group_after_restore() {
+        let alice_id = [1; 32];
+        let bob_id = [2; 32];
+        let carol_id = [3; 32];
+        let mut alice = Client::new(Device::new(&alice_id).unwrap());
+        let mut bob = Client::new(Device::new(&bob_id).unwrap());
+        let mut carol = Client::new(Device::new(&carol_id).unwrap());
+        let bob_key = bob.key_packages(1).unwrap().pop().unwrap();
+        let carol_key = carol.key_packages(1).unwrap().pop().unwrap();
+        let group = alice
+            .start_conversation(
+                &[
+                    JoinPackage {
+                        identity: &bob_id,
+                        key_package: &bob_key,
+                    },
+                    JoinPackage {
+                        identity: &carol_id,
+                        key_package: &carol_key,
+                    },
+                ],
+                vec![1; 16],
+            )
+            .unwrap();
+        bob.receive(&group.welcome).unwrap();
+        carol.receive(&group.welcome).unwrap();
+        let group = group.conversation_id;
+        let bob_key = bob.key_packages(1).unwrap().pop().unwrap();
+        let other = alice
+            .start_conversation(
+                &[JoinPackage {
+                    identity: &bob_id,
+                    key_package: &bob_key,
+                }],
+                vec![2; 16],
+            )
+            .unwrap();
+        bob.receive(&other.welcome).unwrap();
+        let other = other.conversation_id;
+        assert!(!bob.is_rejoin_source(&group));
+        let proposal = carol.leave(&group, vec![3; 16]).unwrap();
+        bob.receive(&proposal).unwrap();
+        assert!(bob.has_pending_proposals(&group).unwrap());
+        // Alice did not receive Carol's proposal. The authenticated commit
+        // removes Bob only, so Bob can have a stale proposal in storage.
+        let removal = alice
+            .remove_members(&group, &[&bob_id], vec![4; 16])
+            .unwrap();
+        alice.confirm_commit(&group).unwrap();
+        let active_before_removal = Client::restore(&bob.snapshot().unwrap()).unwrap();
+        bob.receive(&removal.commit).unwrap();
+        carol.receive(&removal.commit).unwrap();
+        let key = bob.key_packages(1).unwrap().pop().unwrap();
+        assert_eq!(
+            bob.public_signing_key(),
+            alice.key_package_signing_key(&key).unwrap()
+        );
+        bob = Client::restore(&bob.snapshot().unwrap()).unwrap();
+        assert!(bob.is_rejoin_source(&group));
+        assert!(!carol.is_rejoin_source(&group));
+        assert!(!bob.is_rejoin_source(&other));
+        let add = alice
+            .add_members(
+                &group,
+                &[JoinPackage {
+                    identity: &bob_id,
+                    key_package: &key,
+                }],
+                vec![5; 16],
+                vec![6; 16],
+            )
+            .unwrap();
+        alice.confirm_commit(&group).unwrap();
+        let proof = RejoinProof {
+            epoch: alice.epoch(&group).unwrap(),
+            package_hash: Sha256::digest(&key).into(),
+            verifier: alice_id,
+            verifier_key_hash: Sha256::digest(alice.public_signing_key()).into(),
+        };
+        let welcome = add.welcome;
+        let before: BTreeMap<_, _> = bob.device.provider().export().into_iter().collect();
+        assert!(
+            active_before_removal
+                .stage_verified_rejoin(&group, &[6; 16], &welcome, &proof)
+                .is_err()
+        );
+        assert!(
+            bob.stage_verified_rejoin(&other, &[6; 16], &welcome, &proof)
+                .is_err()
+        );
+        assert!(
+            bob.stage_verified_rejoin(&group, &[7; 16], &welcome, &proof)
+                .is_err()
+        );
+        for wrong in [
+            RejoinProof {
+                package_hash: [0; 32],
+                ..proof
+            },
+            RejoinProof {
+                verifier: carol_id,
+                ..proof
+            },
+            RejoinProof {
+                verifier_key_hash: [0; 32],
+                ..proof
+            },
+        ] {
+            assert!(
+                bob.stage_verified_rejoin(&group, &[6; 16], &welcome, &wrong)
+                    .is_err()
+            );
+        }
+        let replacement = bob
+            .stage_verified_rejoin(&group, &[6; 16], &welcome, &proof)
+            .unwrap();
+        assert_eq!(
+            bob.device
+                .provider()
+                .export()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            before
+        );
+        assert!(bob.is_rejoin_source(&group));
+        let mut joined = Client::restore(&replacement.snapshot().unwrap()).unwrap();
+        assert!(joined.is_active(&group).unwrap());
+        assert!(!joined.has_pending_proposals(&group).unwrap());
+        assert_eq!(joined.epoch(&group).unwrap(), proof.epoch);
+        assert!(
+            joined
+                .stage_verified_rejoin(&group, &[6; 16], &welcome, &proof)
+                .is_err()
+        );
+        assert!(matches!(
+            joined
+                .receive(&alice.send(&group, &text("new epoch"), vec![8; 16]).unwrap())
+                .unwrap(),
+            Event::Message { .. }
+        ));
+        let direct = alice
+            .send(&other, &text("unrelated group"), vec![9; 16])
+            .unwrap();
+        assert!(matches!(
+            joined.receive(&direct).unwrap(),
+            Event::Message { .. }
+        ));
+        assert!(matches!(
+            bob.receive(&direct).unwrap(),
+            Event::Message { .. }
+        ));
+    }
+
+    #[test]
+    fn rejoin_welcome_envelope_survives_canonical_transport_encoding() {
+        use chat_proto::v1::{ClientFrame, SendEnvelope, ServerFrame, client_frame, server_frame};
+        let mut alice = Client::new(Device::new(&[1; 32]).unwrap());
+        let bob = Client::new(Device::new(&[2; 32]).unwrap());
+        let existing = Device::new(&[3; 32]).unwrap();
+        let existing_package = existing.key_package().unwrap();
+        let group = alice
+            .start_conversation(
+                &[JoinPackage::of(&existing, &existing_package)],
+                vec![1; 16],
+            )
+            .unwrap()
+            .conversation_id;
+        let package = bob.key_packages(1).unwrap().pop().unwrap();
+        let add = alice
+            .add_members(
+                &group,
+                &[JoinPackage {
+                    identity: bob.identity(),
+                    key_package: &package,
+                }],
+                vec![2; 16],
+                vec![3; 16],
+            )
+            .unwrap();
+        let original = add.welcome.encode_to_vec();
+        let frame = ClientFrame {
+            request_id: 1,
+            body: Some(client_frame::Body::Send(SendEnvelope {
+                envelope: Some(add.commit),
+                welcome: Some(Envelope::decode(original.as_slice()).unwrap()),
+                ..Default::default()
+            })),
+        };
+        let Some(client_frame::Body::Send(send)) =
+            ClientFrame::decode(frame.encode_to_vec().as_slice())
+                .unwrap()
+                .body
+        else {
+            panic!("expected a send")
+        };
+        let queued = send.welcome.unwrap().encode_to_vec();
+        let delivery = ServerFrame {
+            request_id: 0,
+            body: Some(server_frame::Body::Deliver(
+                Envelope::decode(queued.as_slice()).unwrap(),
+            )),
+        };
+        let Some(server_frame::Body::Deliver(delivered)) =
+            ServerFrame::decode(delivery.encode_to_vec().as_slice())
+                .unwrap()
+                .body
+        else {
+            panic!("expected a delivery")
+        };
+        assert_eq!(delivered.encode_to_vec(), original);
     }
 
     #[test]

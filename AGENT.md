@@ -63,6 +63,10 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - No third-party scripts or origins in the web client (strict CSP; Trusted
   Types policy in `web/src/trusted-types.ts`).
 - Keys, storage and networking stay in the core worker, never on the UI thread.
+- Ordinary group rejoin follows proposed ADR-0052. Keep prior removal and
+  in-person verification mandatory. Use an exclusive storage owner, stage on a
+  detached provider, and commit app and MLS state together before ACK. A relay
+  roster or same group ID does not prove lineage. Never send old group ciphertext.
 - GIF attachments must keep their original bytes, not a canvas frame. Thumbnails
   are optional previews. Keep MIME allowlisting; a `.gif` extension alone does not
   permit inline rendering. Run `gif-fixture.spec.ts` with the isolated fixture config.

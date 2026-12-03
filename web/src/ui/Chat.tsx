@@ -5,6 +5,7 @@ import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, Member
 import { RestrictedChannelDeviceRecovery, RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
 import { SetupActions, SetupBanner, useSetup } from './Banners'
 import { Devices } from './Devices'
+import { VerifiedRejoin } from './VerifiedRejoin'
 import { ServerStorage } from './ServerStorage'
 import { Invite } from './Invite'
 import { Backup } from './Backup'
@@ -1108,10 +1109,10 @@ function GroupInfo({
                       },
                     },
                     ...(amAdmin && !channel.channelParentId ? [
-                      ...(!m.isAdmin ? [{
-                        label: 'Make admin',
+                      {
+                        label: m.isAdmin ? 'Send admin grant again' : 'Make admin',
                         onSelect: () => { if (!busy) void run(() => core.makeAdmin(id, m.account)) },
-                      }] : []),
+                      },
                       {
                         label: 'Remove',
                         danger: true,
@@ -1367,7 +1368,7 @@ function Conversation({
   sharingLocation: boolean
   onBack: () => void
 }) {
-  const [panel, updatePanel] = useState<'add' | 'info' | 'verify' | 'report'>()
+  const [panel, updatePanel] = useState<'add' | 'info' | 'verify' | 'report' | 'rejoin'>()
   const [detailsVersion, setDetailsVersion] = useState(0)
   const detailsHeadingId = useId()
   const recipientDescriptionId = useId()
@@ -1391,7 +1392,7 @@ function Conversation({
   const [reported, setReported] = useState(false)
   const active = status === 'active'
   const sendPaused = channel.channelSendPaused === true
-  const openPanel = (p: 'add' | 'info' | 'verify' | 'report', trigger?: HTMLElement) => {
+  const openPanel = (p: 'add' | 'info' | 'verify' | 'report' | 'rejoin', trigger?: HTMLElement) => {
     if (!panel) detailsTrigger.current = trigger ?? document.activeElement as HTMLElement | null
     setDetailsVersion((version) => version + 1)
     setPanel(p)
@@ -1532,6 +1533,7 @@ function Conversation({
       { label: isGroup ? 'Group video call' : 'Video call', onSelect: () => startCall(true) },
     ] : []),
     ...(isGroup ? [{ label: 'Group info', onSelect: () => openPanel('info') }] : []),
+    ...(channel.canVerifyRejoin ? [{ label: active ? 'Verify a returning device' : 'Rejoin with verification', onSelect: () => openPanel('rejoin') }] : []),
     ...(peer ? [{ label: 'Verify safety number', onSelect: () => openPanel('verify') }] : []),
     ...(active && (!channel.channelParentId || channel.canInviteToRestrictedChannel) ? [{ label: channel.channelParentId ? 'Invite to private channel' : 'Add people', onSelect: () => openPanel('add') }] : []),
     ...(peer ? [{ label: 'Report', onSelect: () => openPanel('report') }] : []),
@@ -1648,6 +1650,8 @@ function Conversation({
   const attach = async (file: File | undefined, recorded?: MediaInfo) => {
     if (picker.current) picker.current.value = ''
     if (sendPaused || !file) return
+    // Capture the displayed membership before the caption and media probe await.
+    const rejoinGeneration = channel.rejoinGeneration ?? ''
     if (replyTo) {
       setAttachError('Send or cancel your text reply before attaching a file.')
       return
@@ -1665,7 +1669,7 @@ function Conversation({
         const media = recorded ?? (await probeClip(file).catch(() => undefined))
         if (!drafts.isActive()) throw new Error('The account session changed.')
         scrollToBottom()
-        return core.sendFile(id, file, caption.text.trim(), media, revision)
+        return core.sendFile(id, file, caption.text.trim(), media, revision, rejoinGeneration)
       })
       if (accepted) scrollToBottom()
     } catch (e) {
@@ -2088,7 +2092,7 @@ function Conversation({
           <h2 id={detailsHeadingId}>Conversation details</h2>
         </header>
         <div className="details-content">
-          {isGroup ? (
+          {panel === 'rejoin' ? <VerifiedRejoin key={detailsVersion} core={core} id={id} title={title} active={active} storageRetry={channel.rejoinStorageRetry} /> : isGroup ? (
             <GroupInfo
               key={detailsVersion}
               core={core}

@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::{
     attachment::{Opener, Sealer},
-    client::{Client, Event},
+    client::{Client, Event, RejoinProof},
     mls::{Conversation, Device, IDENTITY_LEN, JoinPackage, PendingDevice, Received},
 };
 
@@ -285,6 +285,9 @@ pub struct EventView {
     /// Admin account ids from a `GroupInfo`, 16 bytes each, concatenated.
     #[wasm_bindgen(getter_with_clone, js_name = groupAdmins)]
     pub group_admins: Vec<u8>,
+    /// The account named in an explicit admin grant, if present.
+    #[wasm_bindgen(getter_with_clone, js_name = groupGrantedAdmin)]
+    pub group_granted_admin: Option<Vec<u8>>,
     /// `DeviceSync` state from one of the account's own devices.
     #[wasm_bindgen(getter_with_clone, js_name = deviceSync)]
     pub device_sync: Option<Vec<u8>>,
@@ -412,6 +415,7 @@ impl EventView {
             avatar: None,
             group_name: None,
             group_admins: Vec::new(),
+            group_granted_admin: None,
             device_sync: None,
             receipt_kind: None,
             receipt_ids: Vec::new(),
@@ -669,6 +673,85 @@ impl CoreClient {
         self.inner.key_package_identity(key_package).map_err(js_err)
     }
 
+    #[wasm_bindgen(js_name = publicSigningKey)]
+    pub fn public_signing_key(&self) -> Vec<u8> {
+        self.inner.public_signing_key().to_vec()
+    }
+
+    #[wasm_bindgen(js_name = keyPackageSigningKey)]
+    pub fn key_package_signing_key(&self, key_package: &[u8]) -> Result<Vec<u8>, JsError> {
+        self.inner
+            .key_package_signing_key(key_package)
+            .map_err(js_err)
+    }
+
+    #[wasm_bindgen(js_name = isRejoinSource)]
+    pub fn is_rejoin_source(&self, group: &[u8]) -> bool {
+        self.inner.is_rejoin_source(group)
+    }
+
+    /// Only for a worker that verified this exact invitation and obtained
+    /// the returning user's approval. The calling client is not changed.
+    #[wasm_bindgen(js_name = stageVerifiedRejoin)]
+    pub fn stage_verified_rejoin(
+        &self,
+        group: &[u8],
+        message_id: &[u8],
+        welcome: &[u8],
+        epoch: u64,
+        package_hash: &[u8],
+        verifier: &[u8],
+        verifier_key_hash: &[u8],
+    ) -> Result<CoreClient, JsError> {
+        let to_proof_field = |slice: &[u8]| -> Result<[u8; 32], JsError> {
+            slice
+                .try_into()
+                .map_err(|_| JsError::new("invalid rejoin proof field"))
+        };
+        let proof = RejoinProof {
+            epoch,
+            package_hash: to_proof_field(package_hash)?,
+            verifier: to_proof_field(verifier)?,
+            verifier_key_hash: to_proof_field(verifier_key_hash)?,
+        };
+        let env = Envelope::decode(welcome).map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(Self {
+            inner: self
+                .inner
+                .stage_verified_rejoin(group, message_id, &env, &proof)
+                .map_err(js_err)?,
+            last_sent_content_hash: None,
+        })
+    }
+
+    /// Install the copy that the worker has already committed to its storage.
+    /// Preserve the JavaScript client's identity for unrelated async work.
+    #[wasm_bindgen(js_name = installVerifiedRejoin)]
+    pub fn install_verified_rejoin(&mut self, staged: CoreClient) {
+        self.inner = staged.inner;
+        self.last_sent_content_hash = None;
+    }
+
+    #[wasm_bindgen(js_name = isDepartureEnvelope)]
+    pub fn is_departure_envelope(&self, group: &[u8], envelope: &[u8]) -> bool {
+        Envelope::decode(envelope).is_ok_and(|env| {
+            env.version == chat_proto::PROTOCOL_VERSION
+                && env.conversation_id == group
+                && env.content_type == i32::from(ContentType::Proposal)
+        })
+    }
+
+    #[wasm_bindgen(js_name = isPreRejoinDelivery)]
+    pub fn is_pre_rejoin_delivery(&self, group: &[u8], envelope: &[u8], epoch: u64) -> bool {
+        Envelope::decode(envelope)
+            .is_ok_and(|env| self.inner.is_pre_rejoin_delivery(group, &env, epoch))
+    }
+
+    #[wasm_bindgen(js_name = membershipEpoch)]
+    pub fn membership_epoch(&self, group: &[u8]) -> Result<u64, JsError> {
+        self.inner.epoch(group).map_err(js_err)
+    }
+
     #[wasm_bindgen(js_name = conversationIds)]
     pub fn conversation_ids(&self) -> Array {
         bytes_array(self.inner.conversation_ids())
@@ -751,12 +834,17 @@ impl CoreClient {
         admins: &Array,
         sent_at_ms: f64,
         message_id: Vec<u8>,
+        granted_admin: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, JsError> {
         let admins = array_bytes(admins);
         self.send(
             conversation_id,
             sent_at_ms,
-            content::Body::GroupInfo(GroupInfo { name, admins }),
+            content::Body::GroupInfo(GroupInfo {
+                name,
+                admins,
+                granted_admin: granted_admin.unwrap_or_default(),
+            }),
             message_id,
         )
     }
@@ -1428,6 +1516,9 @@ impl CoreClient {
                     Some(content::Body::GroupInfo(g)) => {
                         view.group_name = Some(g.name);
                         view.group_admins = g.admins.concat();
+                        if g.granted_admin.len() == 16 {
+                            view.group_granted_admin = Some(g.granted_admin);
+                        }
                     }
                     Some(content::Body::DeviceSync(d)) => view.device_sync = Some(d.state),
                     Some(content::Body::Attachment(a)) => view.attachment = Some(a.into()),
