@@ -14,9 +14,15 @@ with tempfile.TemporaryDirectory(prefix='chat-update-test-') as tmp:
         (root / directory).mkdir()
     (root / 'update.sh').write_text(script)
     (root / 'README.md').write_text('fixture')
-    (root / '.env').write_text('CHAT_VAPID_PRIVATE_KEY=synthetic\nCOMPOSE_PROFILES=echo\n')
+    (root / '.env').write_text('CHAT_VAPID_PRIVATE_KEY=synthetic\nCOMPOSE_PROFILES=echo\nCHAT_UPDATE_IRC=true\n')
     build = root / 'scripts/compose-build.sh'
-    build.write_text('#!/bin/sh\n[ "$*" = "server web" ] || exit 1\necho BUILD >> "$LOG"\n[ "${FAIL_BUILD:-0}" != 1 ]\n')
+    build.write_text('''#!/bin/sh
+case "$*" in "server web"|web) ;; *) exit 1 ;; esac
+echo BUILD >> "$LOG"
+printf 'BUILD_IRC %s\\nBUILD_SERVICES %s\\n' "${CHAT_UPDATE_IRC?}" "$*" >> "$LOG"
+[ "${CHANGE_CONFIG:-0}" != 1 ] || touch config-drift
+[ "${FAIL_BUILD:-0}" != 1 ]
+''')
     build.chmod(0o755)
     git = root / 'bin/git'
     git.write_text('''#!/usr/bin/env python3
@@ -32,30 +38,47 @@ else: raise SystemExit('unexpected git ' + str(args))
     docker = root / 'bin/docker'
     docker.write_text('''#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ['LOG'], 'a') as f: f.write('DOCKER ' + json.dumps(args) + '\\n')
 assert os.environ.get('COMPOSE_PROFILES') == '', 'inherited Compose profile'
 if 'config' in args:
- print(json.dumps({'name': 'chat', 'services': {s: {'build': {'context': '.'}, 'image': 'chat-' + s} for s in ['server', 'web']}}))
+ services = {s: {'build': {'context': '.'}, 'image': 'chat-' + s} for s in ['server', 'web']}
+ if 'deploy/compose/docker-compose.irc.yml' in args:
+  services['web']['build']['dockerfile'] = 'deploy/docker/web-irc.Dockerfile'
+  choice = 'false' if Path('config-drift').exists() else 'true'
+  services['web']['build']['args'] = {'VITE_EXPERIMENTAL_GROUP_TOPICS': choice}
+ print(json.dumps({'name': 'chat', 'services': services}))
 elif 'ps' in args:
  print('server\\nweb\\n' + ('https' if os.environ.get('HTTPS') == '1' else ''))
 elif args[:2] == ['image', 'inspect']: print('synthetic-image')
 ''')
     docker.chmod(0o755)
     sudo = root / 'bin/sudo'
-    sudo.write_text('#!/bin/sh\nexec "$@"\n')
+    sudo.write_text('#!/bin/sh\nunset CHAT_UPDATE_IRC\nexec "$@"\n')
     sudo.chmod(0o755)
     log = root / 'commands.log'
     env = {**os.environ, 'PATH': str(root / 'bin') + os.pathsep + os.environ['PATH'], 'LOG': str(log), 'COMPOSE_PROFILES': 'echo'}
+    env.pop('CHAT_UPDATE_IRC', None)
     # A deployment must not prune the shared builder, even with the old
     # retention override set. Other projects can use the same builder cache.
     env['CHAT_BUILD_CACHE_MAX_AGE'] = '1h'
-    for https in ('0', '1'):
+    irc_overlay = 'deploy/compose/docker-compose.irc.yml'
+    for https, irc in (('0', None), ('1', 'false'), ('1', 'true')):
         log.write_text('')
-        result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env={**env, 'HTTPS': https}, text=True, capture_output=True, timeout=15)
+        run_env = {**env, 'HTTPS': https}
+        if irc is not None:
+            run_env['CHAT_UPDATE_IRC'] = irc
+        result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env=run_env, text=True, capture_output=True, timeout=15)
         assert result.returncode == 0, (result.stdout, result.stderr)
         lines = log.read_text().splitlines()
         commands = [(i, json.loads(line[7:])) for i, line in enumerate(lines) if line.startswith('DOCKER ')]
+        assert f'BUILD_IRC {irc or "false"}' in lines, lines
+        for _, args in commands:
+            if args[0] == 'compose':
+                assert (irc_overlay in args) == (irc == 'true'), args
+                if irc_overlay in args:
+                    assert args.index(irc_overlay) > args.index('deploy/compose/docker-compose.yml'), args
         assert not any(args[:2] == ['buildx', 'prune'] for _, args in commands), commands
         down = [(i, args) for i, args in commands if 'down' in args]
         up = [(i, args) for i, args in commands if 'up' in args]
@@ -65,6 +88,24 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
         assert '--env-file' in down[0][1] and '--env-file' in up[0][1]
         assert ('https' in up[0][1]) == (https == '1'), up
         assert [i for i, args in commands if any('echo' in arg for arg in args)] == [down[0][0]], commands
+    # The last successful update used the opt-in build. Changing the switch
+    # must rebuild only web; retaining it can reuse the matching image.
+    for irc, rebuild in (('false', True), ('true', True), ('true', False), ('false', True)):
+        log.write_text('')
+        result = subprocess.run(['bash', str(root / 'update.sh')], env={**env, 'CHAT_UPDATE_IRC': irc}, text=True, capture_output=True, timeout=15)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        builds = [line for line in log.read_text().splitlines() if line.startswith('BUILD_SERVICES ')]
+        assert builds == (['BUILD_SERVICES web'] if rebuild else []), builds
+    for invalid in ('', 'TRUE', ' true'):
+        log.write_text('')
+        result = subprocess.run(['bash', str(root / 'update.sh')], env={**env, 'CHAT_UPDATE_IRC': invalid}, text=True, capture_output=True, timeout=15)
+        assert result.returncode == 2 and 'CHAT_UPDATE_IRC must be true or false' in result.stderr
+        assert log.read_text() == ''
+    log.write_text('')
+    result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env={**env, 'CHAT_UPDATE_IRC': 'true', 'CHANGE_CONFIG': '1'}, text=True, capture_output=True, timeout=15)
+    assert result.returncode != 0 and 'Build inputs changed' in result.stderr, (result.stdout, result.stderr)
+    assert not any('"down"' in line or '"up"' in line for line in log.read_text().splitlines())
+    (root / 'config-drift').unlink()
     log.write_text('')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--force'], env={**env, 'FAIL_BUILD': '1'}, text=True, capture_output=True, timeout=15)
     assert result.returncode != 0
@@ -114,4 +155,4 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--dry-run'], env=env, text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert not any('"down"' in line or '"up"' in line or '"prune"' in line for line in log.read_text().splitlines())
-print('PASS: build-before-down, echo excluded from build/start, HTTPS preservation, volume safety, failed build, build-only, inherited lock, durable maintenance gate, dry run')
+print('PASS: build-before-down, profiles, volume safety, failed build, build-only, locks, dry run, IRC opt-in and config drift')
