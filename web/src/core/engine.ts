@@ -2583,11 +2583,16 @@ export class Engine {
       if (!canSend()) throw new RestrictedAdmissionUnsent()
       await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
-    try { await attempt() } catch (error) {
-      if (!(error instanceof RestrictedAdmissionUnsent)) throw error
-      // A receipt or another application delivery can race the durable write.
-      // Apply queued deliveries, then retry once with the same unspent claims.
-      await attempt()
+    // Only a confirmed-unsent admission may reuse these claims. Each attempt
+    // releases the lock for queued deliveries and rechecks the entire plan.
+    for (let attempts = 0; ; attempts++) {
+      try {
+        await attempt()
+        break
+      } catch (error) {
+        if (!(error instanceof RestrictedAdmissionUnsent)) throw error
+        if (attempts >= 2) throw new Error('The channel is busy; try again after it synchronizes')
+      }
     }
     this.emitView()
     void this.flushOutbox()
@@ -2677,7 +2682,7 @@ export class Engine {
       const claimed = await api.claim(account.token, batch.map(({ device }) => uuid(device)))
       const keys = batch.map(({ device }) => {
         const encoded = claimed.key_packages[uuid(device)]
-        if (!encoded) throw new Error('A parent group device has no available keys; try again later')
+        if (!encoded) throw new Error('No key was available for a parent group device. Its keys may be unavailable, or this device may have reached its claim limit. Try again later.')
         return fromBase64(encoded)
       })
       this.checkIdentities(batch.map(({ account, device }) => makeIdentity(account, device)), keys)
