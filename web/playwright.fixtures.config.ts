@@ -10,6 +10,7 @@ export default defineConfig({
   testDir: 'e2e',
   testMatch: [
     ...devStorageSpecs,
+    'worker-failure.fixture.spec.ts',
     'reactions.spec.ts',
     'deletion.spec.ts',
     'quality-of-life.spec.ts',
