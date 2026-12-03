@@ -96,6 +96,8 @@ jobs:
           test "$(uname -m)" = arm64
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
+          xcrun simctl help launch
+          xcrun simctl help openurl
       - uses: actions/download-artifact@v4
         with:
           name: ios-hosted-web-assets

@@ -18,7 +18,10 @@ safari_gate() {
   xcrun simctl shutdown "$udid" || { safari_error shutdown; return 1; }
   xcrun simctl boot "$udid" || { safari_error boot; return 1; }
   xcrun simctl bootstatus "$udid" -b || { safari_error bootstatus; return 1; }
-  xcrun simctl openurl "$udid" "$origin$route/index.html?phase=trusted" || { safari_error openurl; return 1; }
+  # Verify that Simulator can launch Safari by its bundle identifier. Only the
+  # HTTPS/WSS markers prove that Safari loaded the page and reached the endpoint.
+  safari_simctl "$proof" launch "$udid" com.apple.mobilesafari || { safari_error launch; return 1; }
+  safari_simctl "$proof" openurl "$udid" "$origin$route/index.html?phase=trusted" || { safari_error openurl; return 1; }
   cutoff=$((SECONDS + 45))
   rc=1
   while (( SECONDS < cutoff )); do
@@ -37,3 +40,13 @@ safari_gate() {
 }
 
 safari_error() { printf 'safari.error=%s\n' "$1" >&2; }
+
+safari_simctl() {
+  local proof=$1 raw
+  shift
+  if raw=$(xcrun simctl "$@" 2>&1); then return 0; fi
+  # The raw message can contain the private URL. Never log it or write it to disk.
+  printf '%s' "$raw" | python3 "${BASH_SOURCE[0]%/*}/simctl-error.py" > "$proof/simctl-error.txt" 2>/dev/null ||
+    printf '%s\n' 'safari.simctl.error=unknown' > "$proof/simctl-error.txt"
+  return 1
+}

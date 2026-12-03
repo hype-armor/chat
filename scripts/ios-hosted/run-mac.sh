@@ -131,8 +131,12 @@ printf 'simulator.runtime=%s\n' "$runtime" >> "$evidence/stages.txt"
 # No app build or XcodeGen until this Safari gate passes.
 if ! safari_gate "$udid" "$origin" "$route" "$scratch/proof" "$scratch/ca.pem" "$scratch/leaf.pem" "$evidence/safari.txt" \
     > "$scratch/safari.log" 2>&1; then
-  grep -E '^safari\.error=(invalid-input|stale-proof|leaf-verification|root-conversion|simulator-import|shutdown|boot|bootstatus|openurl|trusted-probe-timeout|fingerprint)$' \
+  grep -E '^safari\.error=(invalid-input|stale-proof|leaf-verification|root-conversion|simulator-import|shutdown|boot|bootstatus|launch|openurl|trusted-probe-timeout|fingerprint)$' \
     "$scratch/safari.log" >> "$evidence/stages.txt" || true
+  if [[ -f "$scratch/proof/simctl-error.txt" ]]; then
+    grep -Ex 'safari\.simctl\.error=(unknown|[A-Za-z.]{1,64},-?[0-9]{1,10})' \
+      "$scratch/proof/simctl-error.txt" >> "$evidence/stages.txt" || true
+  fi
   echo 'Safari trusted HTTPS/WSS gate failed; app build not started' >&2
   exit 1
 fi

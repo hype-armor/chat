@@ -51,5 +51,25 @@ class ProbeTests(unittest.TestCase):
             self.assertTrue((Path(directory) / "passed").is_file())
 
 
+class SimctlErrorTests(unittest.TestCase):
+    def test_whitelisted_error_only(self):
+        sanitize = runpy.run_path(str(Path(__file__).with_name("simctl-error.py")))["sanitize"]
+        prefix = "An error was encountered processing the command"
+        raw = f"{prefix} (domain=NSOSStatusErrorDomain, code=-10814):"
+        detail = "https://localhost:9443/private-nonce"
+        for header in (raw, raw.rstrip(":")):
+            self.assertEqual(sanitize(f"{header}\r\n{detail}"), "safari.simctl.error=NSOSStatusErrorDomain,-10814")
+        for invalid in (
+            detail,
+            f"{raw} {detail}",
+            f"{raw}\n{raw}",
+            f"{prefix} (domain=PrivateNonce, code=1):",
+            f"{prefix} (domain=NSOSStatusErrorDomain, code=2147483648):",
+            f"{prefix} (domain=NSOSStatusErrorDomain, code=-1x):",
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(sanitize(invalid), "safari.simctl.error=unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
