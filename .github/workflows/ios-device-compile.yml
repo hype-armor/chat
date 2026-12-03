@@ -1,0 +1,59 @@
+name: Unsigned iPhone device compile
+
+on:
+  push:
+    branches: [work/ios-build-preflight]
+    paths:
+      - .github/workflows/ios-device-compile.yml
+      - ios/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-device-compile-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    # One authorized transition. Subsequent pushes and reruns do not build.
+    if: ${{ github.run_attempt == '1' && github.event.before == '5101ec0d2d96fdd8d7d93c42a9fc2ce52162d12a' && !github.event.forced }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
+      - run: python3 scripts/test-ci-graph.py
+      - run: python3 -B ios/test-origin.py
+      - run: shellcheck ios/compile-device.sh
+
+  device-compile:
+    needs: checks
+    if: ${{ github.run_attempt == '1' }}
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: ios
+      - name: Require Apple Silicon and an iPhoneOS SDK
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - run: brew install xcodegen
+      - name: Compile once for arm64 iPhoneOS, without signing or a live origin
+        run: bash ios/compile-device.sh https://chat.invalid
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: iphoneos-compile-evidence
+          path: ${{ runner.temp }}/chat-iphone-compile-evidence/
+          if-no-files-found: ignore
+          retention-days: 3

@@ -1,0 +1,9 @@
+{
+  "appId": "org.hypearmor.chat.iosdevice",
+  "appName": "Chat Device Development",
+  "webDir": "public",
+  "loggingBehavior": "none",
+  "ios": { "webContentsDebuggingEnabled": false, "handleApplicationNotifications": false },
+  "plugins": { "CapacitorHttp": { "enabled": false }, "CapacitorCookies": { "enabled": false } },
+  "packageClassList": []
+}

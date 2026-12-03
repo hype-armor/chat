@@ -1,0 +1,42 @@
+name: ChatIOSDevice
+options:
+  deploymentTarget:
+    iOS: '17.0'
+packages:
+  Capacitor:
+    url: https://github.com/ionic-team/capacitor-swift-pm.git
+    exactVersion: 8.6.3
+settings:
+  base:
+    SUPPORTED_PLATFORMS: iphoneos
+    SWIFT_VERSION: '5.0'
+targets:
+  ChatIOSDevice:
+    type: application
+    platform: iOS
+    sources:
+      - AppDelegate.swift
+      - HostedOrigin.swift
+      - path: ChatOrigin.plist
+        buildPhase: resources
+      - path: capacitor.config.json
+        buildPhase: resources
+      - path: public
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: Capacitor
+        products: [Capacitor, Cordova]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hypearmor.chat.iosdevice
+        GENERATE_INFOPLIST_FILE: 'YES'
+        INFOPLIST_KEY_UILaunchScreen_Generation: 'YES'
+        TARGETED_DEVICE_FAMILY: '1'
+        CURRENT_PROJECT_VERSION: '1'
+        MARKETING_VERSION: '0.1.0'
+schemes:
+  ChatIOSDevice:
+    build:
+      targets:
+        ChatIOSDevice: all

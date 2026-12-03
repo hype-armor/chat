@@ -4,11 +4,13 @@ name: Capacitor iOS simulator smoke
 on:
   push:
     branches: [work/ios-build-preflight]
-    # Hosted-only pushes must not repeat the historical simulator arms.
+    # Hosted-only and device-only pushes must not repeat the historical simulator arms.
     paths-ignore:
       - .github/workflows/ios-capacitor-smoke.yml
       - .github/workflows/ios-hosted-interoperability.yml
+      - .github/workflows/ios-device-compile.yml
       - scripts/ios-hosted/**
+      - ios/**
 
 permissions:
   contents: read
