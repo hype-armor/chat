@@ -27,6 +27,8 @@ mkdir -m 700 "$evidence"
 } > "$evidence/compile.txt"
 cp "$src"/{AppDelegate.swift,HostedOrigin.swift,capacitor.config.json,project.yml} "$scratch/"
 cp -R "$src/public" "$scratch/public"
+cp "$src/../LICENSE" "$scratch/LICENSE"
+cp -R "$src/ThirdPartyNotices" "$scratch/ThirdPartyNotices"
 python3 "$src/origin.py" "$1" "$scratch/ChatOrigin.plist"
 (cd "$scratch" && xcodegen generate)
 
@@ -41,6 +43,8 @@ app="$scratch/build/Build/Products/Debug-iphoneos/ChatIOSDevice.app"
 xcrun vtool -arch arm64 -show-build "$app/ChatIOSDevice" | grep -E 'platform[[:space:]]+IOS[[:space:]]*$' >/dev/null
 [[ ! -e "$app/_CodeSignature" && ! -e "$app/embedded.mobileprovision" && ! -e "$app/embedded.provisionprofile" ]]
 cmp "$src/public/index.html" "$app/public/index.html"
+cmp "$src/../LICENSE" "$app/LICENSE"
+diff -r "$src/ThirdPartyNotices" "$app/ThirdPartyNotices"
 cmp "$src/capacitor.config.json" "$app/capacitor.config.json"
 python3 - "$app/Info.plist" "$scratch/ChatOrigin.plist" "$app/ChatOrigin.plist" <<'PY'
 from pathlib import Path

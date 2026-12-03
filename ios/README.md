@@ -39,3 +39,23 @@ The Capacitor Swift package supplies binary frameworks. The compile reports any
 privacy manifests found in the app bundle; it does not verify distribution SDK
 signatures, privacy completeness, or App Store Connect acceptance. A future
 authorized archive must check those separately.
+
+## License notices
+
+Stage the repository `LICENSE` next to `project.yml` before generating the
+Xcode project in a scratch directory. Copy `ThirdPartyNotices/` beside it.
+The compile script performs both steps and compares them with the resources
+in the resulting `.app`. If you create a separate archive pipeline, preserve
+these checks against the actual signed archive.
+
+The notice directory contains the [Capacitor iOS license][cap] and the
+[Capacitor Swift package license][spm] for 8.6.3. It also includes the [Apache
+Cordova license and notice][cordova] for Apache-derived code in Capacitor's
+Cordova compatibility framework. Check these notices when changing package
+versions. This is not a complete inventory for a future release with added
+plugins or a bundled web client. The hosted web client has its own release
+license notice and third-party obligations.
+
+[cap]: https://github.com/ionic-team/capacitor/blob/8.6.3/ios/LICENSE
+[spm]: https://github.com/ionic-team/capacitor-swift-pm/blob/8.6.3/LICENSE.md
+[cordova]: https://github.com/apache/cordova-ios/tree/a6277f77042c40eeef11ff439a4459a27c4ea681
