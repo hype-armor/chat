@@ -1,0 +1,44 @@
+name: ChatIOSHosted
+options:
+  deploymentTarget:
+    iOS: '17.0'
+settings:
+  base:
+    SUPPORTED_PLATFORMS: iphonesimulator
+    SWIFT_VERSION: '5.0'
+targets:
+  ChatIOSHosted:
+    type: application
+    platform: iOS
+    sources:
+      - HostedApp.swift
+      - path: ChatProbe.js
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hypearmor.chat.ioshosted
+        GENERATE_INFOPLIST_FILE: 'YES'
+        INFOPLIST_KEY_UILaunchScreen_Generation: 'YES'
+        TARGETED_DEVICE_FAMILY: '1'
+        CURRENT_PROJECT_VERSION: '1'
+        MARKETING_VERSION: '0.1.0'
+  ChatIOSHostedTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - HostedTests.swift
+    dependencies:
+      - target: ChatIOSHosted
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.hypearmor.chat.ioshosted.tests
+        GENERATE_INFOPLIST_FILE: 'YES'
+        TEST_TARGET_NAME: ChatIOSHosted
+schemes:
+  ChatIOSHosted:
+    build:
+      targets:
+        ChatIOSHosted: all
+    test:
+      targets:
+        - ChatIOSHostedTests

@@ -1,0 +1,121 @@
+name: Signed iOS hosted interoperability
+
+on:
+  push:
+    branches: [work/ios-build-preflight]
+    paths:
+      - .github/workflows/ios-hosted-interoperability.yml
+      - scripts/ios-hosted/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-hosted-interoperability-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3 websockets==15.0.1
+      - run: python3 scripts/test-ci-graph.py
+      - run: python3 scripts/ios-hosted/test-preflight.py
+      - run: shellcheck -x scripts/ios-hosted/*.sh && bash scripts/ios-hosted/test-safari-gate.sh
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Check hosted automation syntax and web types
+        run: |
+          node -e 'new (Object.getPrototypeOf(async function () {}).constructor)("step", require("node:fs").readFileSync("scripts/ios-hosted/ChatProbe.js", "utf8"))'
+          mkdir -p web/src/core/pkg
+          cp scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/
+          pnpm typecheck
+      - run: pnpm --filter web exec vitest run src/core/client.test.ts src/core/storage.test.ts src/pwa.test.ts --maxWorkers=2
+
+  web-assets:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VITE_EXPERIMENTAL_GROUP_TOPICS: 'false'
+      VITE_EXPERIMENTAL_RESTRICTED_CHANNELS: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build ordinary web assets once on case-sensitive storage
+        run: |
+          export CARGO_BUILD_JOBS="$(nproc)"
+          cargo install wasm-bindgen-cli --locked --version "$(scripts/wasm-bindgen-version.sh)"
+          scripts/build-wasm.sh release --audited-release
+          diff -u scripts/ci/wasm-types/chat_core.d.ts web/src/core/pkg/chat_core.d.ts
+          pnpm build
+          test -s web/dist/index.html
+          find web/dist -type f -name '*.wasm' -size +0c -print | grep '\.wasm$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-hosted-web-assets
+          path: web/dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  simulator:
+    needs: web-assets
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            crates
+            deploy/docker
+            scripts/ios-hosted
+      - name: Require Apple Silicon and simulator tooling
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+      - uses: actions/download-artifact@v4
+        with:
+          name: ios-hosted-web-assets
+          path: web/dist
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install local test tools without starting services or changing trust
+        run: |
+          brew install postgresql@18 caddy openssl@3 xcodegen
+          python3 -m pip install --disable-pip-version-check websockets==15.0.1
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the disposable native relay once
+        run: cargo build --locked -j "$(sysctl -n hw.logicalcpu)" -p chat-server --bin chat-server
+      - name: Gate the single signed app build on trusted Safari HTTPS and WSS
+        run: bash scripts/ios-hosted/run-mac.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: ios-hosted-sanitized-evidence
+          path: ${{ runner.temp }}/chat-ios-hosted-evidence/
+          if-no-files-found: ignore
+          retention-days: 3
