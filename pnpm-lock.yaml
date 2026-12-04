@@ -20,8 +20,8 @@ importers:
         specifier: ^6.19.0
         version: 6.19.0(@types/react@19.3.0)(react@19.3.1)
       marked:
-        specifier: 17.0.1
-        version: 17.0.1
+        specifier: 18.3.0
+        version: 18.3.0
       pmtiles:
         specifier: ^4.5.0
         version: 4.5.0
@@ -1774,8 +1774,8 @@ packages:
     resolution: {integrity: sha512-3bOrnfddggUYudLGJFsYFvqulUyvSxy4iQzd/uURI7ZhgYEZifdSrECujRSghaCpc+v/ZsFI0Y6ZsGSilEtE+w==}
     engines: {node: '>=16.14.0', npm: '>=8.1.0'}
 
-  marked@17.0.1:
-    resolution: {integrity: sha512-boeBdiS0ghpWcSwoNm/jJBwdpFaMnZWRzjA6SkUMYb40SVaN1x7mmfGKp0jvexGcx+7y2La5zRZsYFZI6Qpypg==}
+  marked@18.3.0:
+    resolution: {integrity: sha512-ed8zmPXlBb3UfGXN5iHMQyMhFpdqLgoV5umUXx/Q1R+FW3q8VpqpyoKUwlENL9appo2UMvNLURDVaT3AMOryGA==}
     engines: {node: '>= 20'}
     hasBin: true
 
@@ -4123,7 +4123,7 @@ snapshots:
       - react
       - use-sync-external-store
 
-  marked@17.0.1: {}
+  marked@18.3.0: {}
 
   math-intrinsics@1.1.0: {}
 
