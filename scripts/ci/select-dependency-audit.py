@@ -22,7 +22,7 @@ EXCEPTION_SCOPES = {"pr-validation", "main-images", "main-prerelease"}
 CARGO_BUILD_FILES = {
     "Cargo.toml": "11a66fbe5ea92e9ed75023af47d60c12a580b4b5f944f78616f3a5521a7f7036",
     "crates/chat-bot/Cargo.toml": "770550f6f120cbd771f977999930eb1e97df6326776b37d2cc0228fc587b021f",
-    "crates/chat-core/Cargo.toml": "b5d800dd24396920ac273b4257f2bf4e41de9cccde6f6f1af880f9cee61f765c",
+    "crates/chat-core/Cargo.toml": "c3743bd357407dba31ab3d0ca117937f42b18dc1de4e33a588c1ab2510ee9055",
     "crates/chat-echo/Cargo.toml": "572c425b682de648b41302cb35cb4190f2f683084b7b19de8f9610ebd19a5637",
     "crates/chat-proto/Cargo.toml": "d81c270c0eb12f97f325e48f3fae0e566bea643d0d2dd798b7e3bdddb7540859",
     "crates/chat-proto/build.rs": "bd1a60120e2a7199871f836d33be631dd5c8a2f43582cf49cd1560b6863a81c5",
