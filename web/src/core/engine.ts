@@ -1051,12 +1051,18 @@ export class Engine {
     const { account } = this.ready()
     const recovery = parseRecoveryKey(text)
     if (!recovery) throw new Error('Enter the recovery key you saved for this setup.')
+    if (this.authRejected) throw new CredentialRejectedError()
+    const credential = credentialGeneration(account.token)
     const operation = new AbortController()
     this.backupSetupOperation = operation
-    const current = () => {
+    const currentSession = () => {
       this.assertDeletionSession(session)
       operation.signal.throwIfAborted()
       if (this.backupSetupOperation !== operation || this.state.backup) throw new Error('This backup setup has ended.')
+    }
+    const current = () => {
+      currentSession()
+      if (credentialGeneration(account.token) !== credential) throw new CredentialRejectedError()
     }
     try {
       const keys = await deriveBackupKeys(recovery)
@@ -1097,7 +1103,9 @@ export class Engine {
         current()
         const backup = { lastAt: payload.createdAt }
         await this.persist({ markBackupDirty: false, write: { kind: 'activateBackup', key: keys.encryption, backup, signal: operation.signal } })
-        current()
+        // Sync memory with an atomic local commit. It had an acknowledged
+        // first upload and passed the transport fence before it started.
+        currentSession()
         this.state.backup = backup
         this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
       })
@@ -1151,21 +1159,29 @@ export class Engine {
     const session = this.deletionSession()
     const generation = this.deletionGeneration
     const { account } = this.ready()
+    const credential = credentialGeneration(account.token)
+    const startedRejected = this.authRejected
+    const current = () => {
+      this.assertDeletionSession(session)
+      if (startedRejected || credentialGeneration(account.token) !== credential) throw new CredentialRejectedError()
+    }
     const key = await this.store.getKey('backup')
     this.assertDeletionSession(session)
     if (!key || !this.state.backup) return
+    current()
     const { payload, backupGeneration } = await this.exclusive(async () => {
-      this.assertDeletionSession(session)
+      current()
       return this.captureBackup(account)
     })
+    current()
     const sealed = await sealBackup(key, payload)
-    this.assertDeletionSession(session)
+    current()
     if (generation !== this.deletionGeneration) return
     await api.uploadBackup(account.token, sealed)
-    this.assertDeletionSession(session)
+    current()
     if (generation !== this.deletionGeneration) return
     await this.exclusive(async () => {
-      this.assertDeletionSession(session)
+      current()
       if (generation !== this.deletionGeneration || !this.state.backup) return
       this.state.backup.lastAt = payload.createdAt
       // Writing the upload status is not a change to the backup payload.

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine } from './engine'
 import { acceptCredential, api, CredentialRejectedError } from './api'
+import { deriveBackupKeys, newRecoveryKey } from './backup'
 import { BACKUP_SETUP_INTENT } from './storage'
 
 // No MLS operations execute in these tests. Backup sealing uses real WebCrypto.
@@ -27,6 +28,17 @@ function relay() {
     first: vi.spyOn(api, 'uploadFirstBackup').mockResolvedValue(undefined),
     legacy: vi.spyOn(api, 'uploadBackup').mockResolvedValue(new Uint8Array()),
   }
+}
+
+function rejectSignIn(engine: Engine) {
+  engine['onFrame']({ kind: 'error', requestId: 17, errorCode: 401 } as Parameters<Engine['onFrame']>[0], () => true, 17)
+}
+
+function completeRetry(engine: Engine) {
+  // Model the credential transition from the matching successful auth reply.
+  // The socket suite tests which replies can cause this transition.
+  acceptCredential('synthetic')
+  engine['authRejected'] = false
 }
 
 afterEach(() => {
@@ -167,7 +179,7 @@ describe('account backup setup guard', () => {
     await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
     const intent = records.get(BACKUP_SETUP_INTENT)
     expect(intent).toEqual([{ accountId: '11'.repeat(16), deviceId: '22'.repeat(16), verifier: expect.any(String) }])
-    engine['onFrame']({ kind: 'error', requestId: 17, errorCode: 401 } as Parameters<Engine['onFrame']>[0], () => true, 17)
+    rejectSignIn(engine)
     expect(fetch.mock.calls.at(-1)?.[1]?.signal?.aborted).toBe(true)
     finish(new Response(null, { status: 204 }))
     await expect(pending).rejects.toBeInstanceOf(CredentialRejectedError)
@@ -181,6 +193,50 @@ describe('account backup setup guard', () => {
     await expect(engine.resumeBackupSetup(key)).rejects.toBeInstanceOf(CredentialRejectedError)
     expect(fetch).toHaveBeenCalledTimes(calls)
     expect(records.get(BACKUP_SETUP_INTENT)).toEqual(intent)
+  })
+
+  it('does not upload a snapshot that was sealing across rejection and retry', async () => {
+    const { engine } = linkedDevice()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    vi.spyOn(engine['store'], 'getKey').mockResolvedValue(encryption)
+    engine['state'].backup = { lastAt: 1 }
+    const upload = vi.spyOn(api, 'uploadBackup').mockResolvedValue(new Uint8Array())
+    let finish!: (data: ArrayBuffer) => void
+    vi.spyOn(crypto.subtle, 'encrypt').mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const pending = engine.backupNow()
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    rejectSignIn(engine)
+    completeRetry(engine)
+    finish(new ArrayBuffer(32))
+    await expect(pending).rejects.toBeInstanceOf(CredentialRejectedError)
+    expect(upload).not.toHaveBeenCalled()
+    expect(engine['state'].backup?.lastAt).toBe(1)
+  })
+
+  it('keeps the saved intent if confirmed first upload awaits activation across rejection and retry', async () => {
+    const { engine, records, activateBackup } = linkedDevice()
+    const { first } = relay()
+    let finish!: () => void
+    first.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const key = await engine.setupBackup()
+    const setup = engine.confirmBackupSetup(key)
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    let release!: () => void
+    const holder = engine['exclusive'](() => new Promise<void>((resolve) => { release = resolve }))
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'))
+    try {
+      finish()
+      await Promise.resolve()
+      rejectSignIn(engine)
+      completeRetry(engine)
+    } finally {
+      release()
+      await holder
+    }
+    await expect(setup).rejects.toBeInstanceOf(CredentialRejectedError)
+    expect(activateBackup).not.toHaveBeenCalled()
+    expect(records.has(BACKUP_SETUP_INTENT)).toBe(true)
+    expect(engine['state'].backup).toBeUndefined()
   })
 
   it('keeps backup inactive when the local transaction aborts after confirmed upload', async () => {
