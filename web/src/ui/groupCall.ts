@@ -93,13 +93,15 @@ export class GroupCallController {
   private readonly callIds = new CallIds()
   private generation = 0
   private disposed = false
+  private authBlocked = false
   private actions = new Map<string, object>()
   private tracks = new Set<LocalTrack>()
   /** Another call (1:1) is running here. */
   otherBusy: () => boolean = () => false
 
-  constructor(private readonly core: CoreClient, options: { deferActivation?: boolean } = {}) {
+  constructor(private readonly core: CoreClient, options: { deferActivation?: boolean; authBlocked?: boolean } = {}) {
     this.disposed = options.deferActivation === true
+    this.authBlocked = options.authBlocked === true
     if (!options.deferActivation) this.activate()
   }
 
@@ -108,7 +110,11 @@ export class GroupCallController {
     if (this.unsubscribe) return
     this.disposed = false
     this.unsubscribe = this.core.subscribe((e) => {
-      if (e.type === 'call' && e.signal.group) this.onStarted(e.signal)
+      if (e.type === 'view' && e.view.phase === 'ready') {
+        if (e.view.connection === 'auth-rejected' || e.view.connection === 'auth-retrying') this.rejectAuthentication()
+        else if (e.view.connection === 'online') this.authBlocked = false
+      }
+      if (e.type === 'call' && e.signal.group && !this.authBlocked) this.onStarted(e.signal)
     })
   }
 
@@ -116,6 +122,12 @@ export class GroupCallController {
     this.disposed = true
     this.unsubscribe?.()
     this.unsubscribe = undefined
+    this.cleanUp()
+    this.set(undefined)
+  }
+
+  rejectAuthentication() {
+    this.authBlocked = true
     this.cleanUp()
     this.set(undefined)
   }
@@ -139,6 +151,7 @@ export class GroupCallController {
 
   /** Starts a call in a group: tells the members, then joins its room. */
   async start(conversationId: string, title: string, video: boolean) {
+    if (this.authBlocked) throw new Error('Retry sign-in before starting a call')
     if (this.busy || this.otherBusy()) throw new Error("You're already in a call")
     if (this.disposed) return
     const generation = ++this.generation
@@ -157,6 +170,7 @@ export class GroupCallController {
 
   /** Joins a call already going in a group. */
   async join(conversationId: string, offered: string, title: string, video: boolean) {
+    if (this.authBlocked) throw new Error('Retry sign-in before joining a call')
     if (this.busy || this.otherBusy()) throw new Error("You're already in a call")
     if (this.disposed) return
     const generation = ++this.generation

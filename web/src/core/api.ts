@@ -1,5 +1,66 @@
 // REST calls to the chat server (docs/11-api.md).
 
+// One worker owns one engine. A rejected token stays blocked until the same
+// session authenticates again. This also stops multipart retries between awaits.
+const rejectedTokens = new Set<string>()
+const credentialGenerations = new Map<string, number>()
+const activeRequests = new Map<string, Set<AbortController>>()
+
+export class CredentialRejectedError extends Error {
+  constructor() { super('This device was not accepted. Retry sign-in before using the network.') }
+}
+
+export function rejectCredential(token: string): void {
+  rejectedTokens.add(token)
+  credentialGenerations.set(token, credentialGeneration(token) + 1)
+  for (const controller of activeRequests.get(token) ?? []) controller.abort()
+}
+
+export function acceptCredential(token: string): void {
+  rejectedTokens.delete(token)
+}
+
+/** A generation changes on rejection, including when a retry later succeeds. */
+export function credentialGeneration(token: string): number {
+  return credentialGenerations.get(token) ?? 0
+}
+
+/** Keep the credential fence until the response body has been consumed. */
+export async function withAuthenticatedResponse<T>(
+  path: string, token: string | undefined, init: RequestInit | undefined, consume: (response: Response) => Promise<T>,
+): Promise<T> {
+  if (!token) return consume(await fetch(path, init))
+  if (rejectedTokens.has(token)) throw new CredentialRejectedError()
+  const generation = credentialGeneration(token)
+  const controller = new AbortController()
+  const caller = init?.signal
+  const abortFromCaller = () => controller.abort(caller?.reason)
+  const assertCurrent = () => {
+    if (credentialGeneration(token) !== generation) throw new CredentialRejectedError()
+    controller.signal.throwIfAborted()
+  }
+  const requests = activeRequests.get(token) ?? new Set<AbortController>()
+  requests.add(controller)
+  activeRequests.set(token, requests)
+  if (caller?.aborted) abortFromCaller()
+  else caller?.addEventListener('abort', abortFromCaller, { once: true })
+  try {
+    assertCurrent()
+    const response = await fetch(path, { ...init, signal: controller.signal })
+    assertCurrent()
+    const result = await consume(response)
+    assertCurrent()
+    return result
+  } catch (error) {
+    assertCurrent()
+    throw error
+  } finally {
+    caller?.removeEventListener('abort', abortFromCaller)
+    requests.delete(controller)
+    if (requests.size === 0) activeRequests.delete(token)
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -10,20 +71,22 @@ export class ApiError extends Error {
 }
 
 async function get<T>(path: string, token?: string): Promise<T> {
-  const res = await fetch(path, token ? { headers: { authorization: `Bearer ${token}` } } : undefined)
-  const json = await res.json().catch(() => undefined)
-  if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
-  return json as T
+  return withAuthenticatedResponse(path, token, token ? { headers: { authorization: `Bearer ${token}` } } : undefined, async (res) => {
+    const json = await res.json().catch(() => undefined)
+    if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
+    return json as T
+  })
 }
 
 async function post<T>(path: string, body: unknown, token?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (token) headers.authorization = `Bearer ${token}`
-  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal })
-  const text = await res.text()
-  const json = text ? JSON.parse(text) : undefined
-  if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
-  return json as T
+  return withAuthenticatedResponse(path, token, { method: 'POST', headers, body: JSON.stringify(body), signal }, async (res) => {
+    const text = await res.text()
+    const json = text ? JSON.parse(text) : undefined
+    if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
+    return json as T
+  })
 }
 
 async function postWithTimeout<T>(path: string, body: unknown, ms: number, token?: string): Promise<T> {
@@ -39,49 +102,53 @@ async function postWithTimeout<T>(path: string, body: unknown, ms: number, token
 async function bytes(method: 'GET' | 'PUT', path: string, token: string, body?: Uint8Array): Promise<Uint8Array> {
   const headers: Record<string, string> = { authorization: `Bearer ${token}` }
   if (body) headers['content-type'] = 'application/octet-stream'
-  const res = await fetch(path, { method, headers, body: body as BodyInit | undefined })
-  if (!res.ok) {
-    const json = await res.json().catch(() => undefined)
-    throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
-  }
-  return new Uint8Array(await res.arrayBuffer())
+  return withAuthenticatedResponse(path, token, { method, headers, body: body as BodyInit | undefined }, async (res) => {
+    if (!res.ok) {
+      const json = await res.json().catch(() => undefined)
+      throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
+    }
+    return new Uint8Array(await res.arrayBuffer())
+  })
 }
 
 /** Uploads a sealed attachment; the browser sends its Content-Length. */
 async function uploadBlob(token: string, body: Blob): Promise<{ blob_id: string; expires_in_days: number }> {
-  const res = await fetch('/v1/blobs', {
+  return withAuthenticatedResponse('/v1/blobs', token, {
     method: 'PUT',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
     body,
+  }, async (res) => {
+    const json = await res.json().catch(() => undefined)
+    if (!res.ok) throw new ApiError(res.status, json?.error ?? `upload failed (${res.status})`)
+    return json
   })
-  const json = await res.json().catch(() => undefined)
-  if (!res.ok) throw new ApiError(res.status, json?.error ?? `upload failed (${res.status})`)
-  return json
 }
 
 /** One byte range of a blob (resumable downloads, ADR-0025). */
 async function downloadBlobRange(token: string, id: string, from: number, to: number): Promise<Blob> {
-  const res = await fetch(`/v1/blobs/${id}`, {
+  return withAuthenticatedResponse(`/v1/blobs/${id}`, token, {
     headers: { authorization: `Bearer ${token}`, range: `bytes=${from}-${to - 1}` },
+  }, async (res) => {
+    if (res.status === 404) throw new ApiError(404, 'This file has expired (files are kept 30 days)')
+    if (!res.ok) {
+      const json = await res.json().catch(() => undefined)
+      throw new ApiError(res.status, json?.error ?? `download failed (${res.status})`)
+    }
+    return res.blob()
   })
-  if (res.status === 404) throw new ApiError(404, 'This file has expired (files are kept 30 days)')
-  if (!res.ok) {
-    const json = await res.json().catch(() => undefined)
-    throw new ApiError(res.status, json?.error ?? `download failed (${res.status})`)
-  }
-  return res.blob()
 }
 
 async function uploadPart(token: string, id: string, part: number, body: Blob): Promise<void> {
-  const res = await fetch(`/v1/blobs/uploads/${id}/${part}`, {
+  return withAuthenticatedResponse(`/v1/blobs/uploads/${id}/${part}`, token, {
     method: 'PUT',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream' },
     body,
+  }, async (res) => {
+    if (!res.ok) {
+      const json = await res.json().catch(() => undefined)
+      throw new ApiError(res.status, json?.error ?? `upload failed (${res.status})`)
+    }
   })
-  if (!res.ok) {
-    const json = await res.json().catch(() => undefined)
-    throw new ApiError(res.status, json?.error ?? `upload failed (${res.status})`)
-  }
 }
 
 async function setupBackupRequest(
@@ -94,17 +161,18 @@ async function setupBackupRequest(
   const headers: Record<string, string> = { authorization: `Bearer ${token}` }
   headers['content-type'] = sealed ? 'application/octet-stream' : 'application/json'
   if (sealed) headers['x-backup-verifier'] = verifier
-  const res = await fetch(path, {
+  return withAuthenticatedResponse(path, token, {
     method: sealed ? 'PUT' : 'POST',
     headers,
     body: sealed ? sealed as BodyInit : JSON.stringify({ auth_hash: verifier }),
     signal,
     redirect: 'error',
+  }, async (res) => {
+    if (res.status !== 204) {
+      const json = await res.json().catch(() => undefined)
+      throw new ApiError(res.status, json?.error ?? `Could not confirm backup setup (${res.status}). Check the connection or server version.`)
+    }
   })
-  if (res.status !== 204) {
-    const json = await res.json().catch(() => undefined)
-    throw new ApiError(res.status, json?.error ?? `Could not confirm backup setup (${res.status}). Check the connection or server version.`)
-  }
 }
 
 export type Registered = { account_id: string; device_id: string; token: string; username: string }

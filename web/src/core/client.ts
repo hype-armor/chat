@@ -110,6 +110,10 @@ export class CoreClient {
     return expect(await this.call({ type: 'view' }), 'view').view
   }
 
+  async retryAuthentication(): Promise<void> {
+    expect(await this.call({ type: 'retryAuthentication' }), 'ok')
+  }
+
   async signUp(username: string, displayName: string, invite?: string) {
     expect(await this.call({ type: 'signUp', username, displayName, invite }), 'ok')
   }

@@ -61,6 +61,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   leaving onboarding as cancellation. Store the linked identity atomically before
   publishing key packages or activating the session on reconnect. Clear an
   unconfirmed key upload warning only after confirmation and a durable save.
+- A generic credential rejection does not prove device removal or account deletion. Stop the
+  rejected transport, preserve local data, and offer retry. Clear only after confirmed explicit
+  deletion; keep cross-tab compare-and-clear (#206) and snapshot fencing (#220) separate.
 - Profile refresh must retain current-socket and account-lifecycle fences after async waits.
   Coalescing must never replace an in-flight send or bypass reaction/deletion acceptance gates.
 - Storage writes must reserve ciphertext bytes in the shared quota ledger before object-store I/O
