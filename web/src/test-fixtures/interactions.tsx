@@ -239,6 +239,9 @@ const core = {
   // A display placeholder only. This fixture does not verify cryptographic keys.
   safetyNumber: async () => ({ digits: '0'.repeat(60), qrSize: 1, qrModules: [0] }),
   pushStatus: async () => ({ enabled: false }),
+  // Settings reads backup state even when the Backup section is closed.
+  backupStatus: async () => ({ configured: false, snapshotRecorded: false }),
+  backupSetupPending: async () => false,
   mapInfo: () => new Promise((_resolve, reject) => {
     rejectMapInfo = reject
     document.documentElement.dataset.mapStylePending = 'true'
