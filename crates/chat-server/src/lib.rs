@@ -188,6 +188,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/link/approve", post(devices::approve))
         .route("/v1/link/status", post(devices::status))
         .route("/v1/link/complete", post(devices::complete))
+        .route("/v1/link/cancel", post(devices::cancel))
         .route("/v1/devices", get(devices::list))
         .route("/v1/storage", get(storage::usage))
         .route("/v1/devices/remove", post(devices::remove))

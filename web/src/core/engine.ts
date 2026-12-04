@@ -110,6 +110,7 @@ import type {
   DeviceInfo,
   StorageUsage,
   InviteOffer,
+  LinkCancelOutcome,
   LinkOffer,
   LocationInfo,
   LocalityInfo,
@@ -156,12 +157,25 @@ const TOPIC_RECOVERY_WAIT_MS = 15_000
 const TOPIC_RECOVERY_MAX_SKEW_MS = 60_000
 const MAX_DISPLAY_NAME_LENGTH = 64
 /** Envelopes held for conversations not yet joined (see `onDeliver`). */
+interface LinkAttempt {
+  code?: string
+  cancelRequested?: boolean
+  outcomeUnknown?: boolean
+  cancellation?: Promise<LinkCancelOutcome>
+  flight?: Promise<unknown>
+  setupError?: 'retryable' | 'incomplete'
+  packages?: string[]
+  committed?: boolean
+  signedIn?: boolean
+}
+
 const MAX_EARLY = 200
-/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_POLL_MS = 2_000
+/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_TTL_MS = 10 * 60_000
 /** How long the approving device waits for the new one to register. */
 const LINK_APPROVAL_WAIT_MS = 2 * 60_000
+const LINK_KEY_SETUP_ALERT = 'link-key-packages'
 
 /** Ordered MLS membership bound to the conversation object before a directory query. */
 type SyncRoster = { conversation: Conversation; members: string[] }
@@ -509,8 +523,7 @@ export class Engine {
   private syncTimer?: ReturnType<typeof setTimeout>
   /** Sync runs, one after another (a caller may need the next one to finish). */
   private syncChain: Promise<void> = Promise.resolve()
-  /** The link code this (signed-out) device is waiting on. */
-  private linkCode?: string
+  private linkAttempt?: LinkAttempt
   private notice?: string
   /** Receipts to send, per conversation, batched (see `queueReceipt`). */
   private receipts = new Map<string, { delivered: string[]; read: string[] }>()
@@ -578,7 +591,7 @@ export class Engine {
     this.starting = true
     // Back on the network: reconnect now rather than after the back-off.
     self.addEventListener('online', () => {
-      if (this.starting || this.ws || !this.account) return
+      if (this.starting || this.ws || !this.account || this.linkActivationPending()) return
       clearTimeout(this.reconnectTimer)
       this.reconnectMs = 1000
       this.syncUsername()
@@ -616,7 +629,14 @@ export class Engine {
 
   view(): AppView {
     if (!this.store) return { phase: 'loading' }
-    if (!this.account) return { phase: 'signed-out', notice: this.notice }
+    const attempt = this.linkAttempt
+    if (!this.account || this.linkActivationPending()) {
+      return {
+        phase: 'signed-out', notice: this.notice,
+        ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}),
+        ...(attempt?.outcomeUnknown ? { linkOutcomeUnknown: true as const } : {}),
+      }
+    }
     const conversations = Object.values(this.state.conversations)
       .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
@@ -651,7 +671,7 @@ export class Engine {
       },
       connection: this.connection,
       conversations,
-      alerts: this.state.alerts,
+      alerts: this.state.alerts.map((alert) => alert.id === LINK_KEY_SETUP_ALERT ? { ...alert, dismissible: false as const } : alert),
       readReceipts: this.state.readReceipts,
       typingIndicators: this.state.typingIndicators !== false,
       relayCalls: this.state.relayCalls ?? false,
@@ -896,6 +916,7 @@ export class Engine {
 
   /** Creates the account with this device as its first (ADR-0021). */
   async signUp(username: string, displayName: string, invite?: string) {
+    this.assertCanOnboard()
     const name = validDisplayName(displayName)
     this.pending ??= new PendingClient()
     const reg = await api.register(username.trim(), invite?.trim() || undefined, toBase64(this.pending.publicKey()))
@@ -913,7 +934,7 @@ export class Engine {
   }
 
   /** `prepare` runs after the new identity exists and before connecting. */
-  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>) {
+  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>, link?: LinkAttempt) {
     await this.exclusive(async () => {
       this.draftEpoch++
       this.pendingTopicViews.clear()
@@ -941,14 +962,20 @@ export class Engine {
         token: reg.token,
       }
       this.state = emptyState()
-      const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
-      await this.persist()
-      await this.store.putJson('account', this.account)
-      await api.uploadKeyPackages(reg.token, packages.map(toBase64))
-      await prepare?.()
+      if (link) {
+        await this.persistLinkedIdentity(link)
+      } else {
+        const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
+        await this.persist()
+        await this.store.putJson('account', this.account)
+        await api.uploadKeyPackages(reg.token, packages.map(toBase64))
+        await prepare?.()
+      }
     })
-    this.connect()
-    this.emitView()
+    if (!link) {
+      this.connect()
+      this.emitView()
+    }
   }
 
   // ---- backup and restore (ADR-0022) -----------------------------------------
@@ -1064,7 +1091,7 @@ export class Engine {
       await this.exclusive(async () => {
         current()
         const backup = { lastAt: payload.createdAt }
-        await this.persist(false, { key: keys.encryption, backup, signal: operation.signal })
+        await this.persist({ markBackupDirty: false, write: { kind: 'activateBackup', key: keys.encryption, backup, signal: operation.signal } })
         current()
         this.state.backup = backup
         this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
@@ -1137,7 +1164,7 @@ export class Engine {
       if (generation !== this.deletionGeneration || !this.state.backup) return
       this.state.backup.lastAt = payload.createdAt
       // Writing the upload status is not a change to the backup payload.
-      await this.persist(false)
+      await this.persist({ markBackupDirty: false })
       this.assertDeletionSession(session)
       this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
     })
@@ -1150,7 +1177,7 @@ export class Engine {
    * this device back (ADR-0022).
    */
   async restore(username: string, recoveryText: string) {
-    if (this.account) throw new Error('Already signed in')
+    this.assertCanOnboard()
     const recovery = parseRecoveryKey(recoveryText)
     if (!recovery) throw new Error('A recovery key is 26 letters and digits, like ABCD-EFGH-…')
     const keys = await deriveBackupKeys(recovery)
@@ -1192,43 +1219,182 @@ export class Engine {
 
   // ---- linked devices (ADR-0019) ---------------------------------------------
 
-  /**
-   * On a new device: gets a link code to show, then waits in the background
-   * until a signed-in device approves it and registers this device.
-   */
-  async startLink(): Promise<LinkOffer> {
+  /** Account and core exist in memory before linked sign-in is safe to activate. */
+  private linkActivationPending(): boolean {
+    return this.linkAttempt?.committed === true && !this.linkAttempt.signedIn
+  }
+
+  private assertCanOnboard() {
     if (this.account) throw new Error('Already signed in')
-    const { code } = await api.linkStart()
-    this.pending ??= new PendingClient()
-    this.linkCode = code
-    void this.awaitLink(code, Date.now() + LINK_TTL_MS)
-    const qr = encodeQr(linkText(code))
-    const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
-    qr.free()
-    return offer
+    if (this.linkAttempt) throw new Error('Check or cancel the current device link first')
   }
 
-  cancelLink() {
-    this.linkCode = undefined
+  /** Gets a code, then polls in the background until the link completes. */
+  async startLink(): Promise<LinkOffer> {
+    this.assertCanOnboard()
+    const attempt: LinkAttempt = {}
+    this.linkAttempt = attempt
+    try {
+      const { code } = await api.linkStart()
+      if (this.linkAttempt !== attempt) throw new Error('Device link cancelled')
+      this.pending ??= new PendingClient()
+      const qr = encodeQr(linkText(code))
+      const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
+      qr.free()
+      attempt.code = code
+      void this.awaitLink(attempt, code, Date.now() + LINK_TTL_MS)
+      return offer
+    } catch (e) {
+      if (this.linkAttempt === attempt) this.linkAttempt = undefined
+      throw e
+    }
   }
 
-  private async awaitLink(code: string, until: number) {
-    while (this.linkCode === code && Date.now() < until) {
+  async cancelLink(): Promise<LinkCancelOutcome> {
+    const attempt = this.linkAttempt
+    if (!attempt?.code) {
+      // Code creation can still be in flight, but it cannot start polling.
+      this.linkAttempt = undefined
+      return 'cancelled'
+    }
+    attempt.cancelRequested = true
+    if (attempt.committed) {
+      this.publishLinkRace(attempt)
+      return 'completed'
+    }
+    if (attempt.cancellation) return attempt.cancellation
+    const cancellation = this.cancelLinkAtRelay(attempt, attempt.code)
+    attempt.cancellation = cancellation
+    try {
+      return await cancellation
+    } finally {
+      attempt.cancellation = undefined
+    }
+  }
+
+  private async cancelLinkAtRelay(attempt: LinkAttempt, code: string): Promise<LinkCancelOutcome> {
+    const outcome = await api.linkCancel(code).catch(() => undefined)
+    if (outcome === 'completed' || attempt.committed) {
+      attempt.committed = true
+      return 'completed'
+    }
+    if (outcome === 'cancelled') {
+      if (this.linkAttempt === attempt) {
+        this.linkAttempt = undefined
+        if (attempt.outcomeUnknown) this.emitView()
+      }
+      return 'cancelled'
+    }
+    return 'checking'
+  }
+
+  private publishLinkRace(attempt: LinkAttempt) {
+    const id = 'link-completed-during-cancel'
+    if (this.linkAttempt !== attempt || !attempt.cancelRequested || !attempt.signedIn || this.state.alerts.some((a) => a.id === id)) return
+    this.state.alerts.push({ id, text: 'This device finished linking before cancellation. If you did not intend to link it, remove it from Linked devices on another signed-in device. Removal does not undo earlier access.' })
+    this.emitView()
+  }
+
+  /** Leave onboarding without claiming cancellation or discarding a usable local session. */
+  async leaveLink(): Promise<boolean> {
+    const attempt = this.linkAttempt
+    if (!attempt || (!attempt.cancelRequested && !attempt.outcomeUnknown && !attempt.setupError)) return false
+    await attempt.flight
+    if (this.linkAttempt !== attempt || attempt.signedIn) return false
+    if (attempt.flight || attempt.cancellation) throw new Error('The device link is still being checked')
+    // The identity was never stored or its atomic storage transaction failed.
+    // Do not reuse it for a different account, or revoke the relay device.
+    this.pending = undefined
+    this.core = undefined
+    this.account = undefined
+    this.state = emptyState()
+    this.linkAttempt = undefined
+    this.notice = attempt.committed
+      ? 'The server linked a device. Leaving did not cancel the link. Check Linked devices on the approving device.'
+      : 'The link outcome is unknown. Leaving did not cancel the link. Check Linked devices on the approving device.'
+    this.emitView()
+    return true
+  }
+
+  async retryLinkSetup() {
+    const attempt = this.linkAttempt
+    if (attempt?.setupError !== 'retryable' || attempt.flight) throw new Error('Device sign-in cannot retry now')
+    await this.trackLinkFlight(attempt, this.finishLinkSetup(attempt, () =>
+      this.exclusive(() => this.persistLinkedIdentity(attempt))))
+  }
+
+  private async trackLinkFlight<T>(attempt: LinkAttempt, flight: Promise<T>): Promise<T> {
+    attempt.flight = flight
+    try {
+      return await flight
+    } finally {
+      attempt.flight = undefined
+    }
+  }
+
+  private async awaitLink(attempt: LinkAttempt, code: string, until: number) {
+    const current = () => this.linkAttempt === attempt && !attempt.cancelRequested
+    while (current() && Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS))
-      if (this.linkCode !== code || !this.pending) return
+      if (!current() || !this.pending) return
+      if (Date.now() >= until) break
+      const identity = toBase64(this.pending.publicKey())
+      if (!await this.trackLinkFlight(attempt, this.pollLinkCompletion(attempt, code, identity))) return
+    }
+    this.markLinkOutcomeUnknown(attempt)
+  }
+
+  private markLinkOutcomeUnknown(attempt: LinkAttempt) {
+    if (this.linkAttempt !== attempt || attempt.cancelRequested || attempt.committed || attempt.outcomeUnknown) return
+    attempt.outcomeUnknown = true
+    this.emitView()
+  }
+
+  private async pollLinkCompletion(attempt: LinkAttempt, code: string, identity: string): Promise<boolean> {
+    let reg: Registered
+    try {
+      reg = await api.linkComplete(code, identity)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) return true
+      // A missing offer may have expired or been used before a completion reply was lost.
+      this.markLinkOutcomeUnknown(attempt)
+      return false
+    }
+    if (this.linkAttempt !== attempt) return false
+    attempt.committed = true
+    // No name until the first DeviceSync from another device brings it.
+    await this.finishLinkSetup(attempt, () => this.register(reg, '', undefined, attempt))
+    return false
+  }
+
+  /** Store credentials, core and app state together before offering any public keys. */
+  private async persistLinkedIdentity(attempt: LinkAttempt) {
+    attempt.packages ??= (this.core!.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]).map(toBase64)
+    await this.persist({ write: { kind: 'linkedIdentity' } })
+  }
+
+  private async finishLinkSetup(attempt: LinkAttempt, setup: () => Promise<void>) {
+    try {
+      await setup()
+    } catch {
+      attempt.setupError = this.account && this.core ? 'retryable' : 'incomplete'
+      this.emitView()
+      return
+    }
+    // The session is durable. A failed upload must not erase it or leave onboarding waiting.
+    if (attempt.packages) {
       try {
-        const reg = await api.linkComplete(code, toBase64(this.pending.publicKey()))
-        this.linkCode = undefined
-        // No name until the first DeviceSync from another device brings it;
-        // until then this device introduces itself to no one.
-        await this.register(reg, '')
-        return
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 409) continue // not approved yet
-        if (e instanceof ApiError && e.status === 404) return // expired
-        console.warn('link polling failed', e)
+        await api.uploadKeyPackages(this.account!.token, attempt.packages, 10_000)
+      } catch {
+        this.state.alerts.push({ id: LINK_KEY_SETUP_ALERT, text: 'This device is linked. Key upload was not confirmed. The app checks key availability when it connects.' })
       }
     }
+    attempt.packages = undefined
+    attempt.setupError = undefined
+    attempt.signedIn = true
+    this.publishLinkRace(attempt)
+    this.connect()
+    this.emitView()
   }
 
   /**
@@ -1289,7 +1455,7 @@ export class Engine {
 
   /** Retry uncertain changes and refresh other devices' changes in the background. */
   private syncUsername(): void {
-    if (!this.account || this.usernameBackgroundSync) return
+    if (!this.account || this.usernameBackgroundSync || this.linkActivationPending()) return
     const account = this.account
     const epoch = this.draftEpoch
     const pending = account.pendingUsername
@@ -1539,6 +1705,7 @@ export class Engine {
       this.headerLocalities.clear()
       this.account = undefined
       this.core = undefined
+      this.linkAttempt = undefined
       this.state = emptyState()
       this.acceptingDirectChats.clear()
       this.draftChanges.clear()
@@ -1923,24 +2090,37 @@ export class Engine {
    * lead to a chat, and expire after 30 days.
    */
   private async replenishKeyPackages(known?: number, currentSocket: () => boolean = () => true) {
-    if (this.replenishing || !this.account || this.endingSession || !currentSocket()) return
+    if (this.replenishing || !this.account || this.endingSession || this.linkActivationPending() || !currentSocket()) return
     const session = this.draftSession()
-    const current = () => currentSocket() && !this.endingSession &&
+    const sameSession = () => !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
+    const current = () => currentSocket() && sameSession()
     this.replenishing = true
     try {
       const token = this.account.token
       const available = known ?? (await api.keyCount(token)).available
+      if (!current() || !Number.isSafeInteger(available) || available < 0) return
       const count = keyPackagesToUpload(available)
-      if (count === 0 || !current()) return
-      const packages = await this.exclusive(async () => {
-        if (!current()) return []
-        const fresh = this.core!.keyPackages(count) as Uint8Array[]
-        // Their private keys must be stored before anyone can use them.
-        await this.persist()
-        return fresh
+      if (count > 0) {
+        const packages = await this.exclusive(async () => {
+          if (!current()) return []
+          const fresh = this.core!.keyPackages(count) as Uint8Array[]
+          // Their private keys must be stored before anyone can use them.
+          await this.persist()
+          return fresh
+        })
+        if (!current() || packages.length === 0) return
+        await api.uploadKeyPackages(token, packages.map(toBase64))
+      }
+      if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+      await this.exclusive(async () => {
+        if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+        // Keep the warning visible and eligible for the next retry until the save commits.
+        await this.persist({ write: { kind: 'omitAlert', id: LINK_KEY_SETUP_ALERT } })
+        if (!sameSession()) return
+        this.state.alerts = this.state.alerts.filter(({ id }) => id !== LINK_KEY_SETUP_ALERT)
+        this.emitView()
       })
-      if (current() && packages.length > 0) await api.uploadKeyPackages(token, packages.map(toBase64))
     } catch (e) {
       console.warn('key package top-up failed', e)
     } finally {
@@ -2231,6 +2411,8 @@ export class Engine {
   }
 
   async dismissAlert(id: string) {
+    // This warning can clear only after key availability is confirmed and saved.
+    if (id === LINK_KEY_SETUP_ALERT) return
     await this.exclusive(async () => {
       this.state.alerts = this.state.alerts.filter((a) => a.id !== id)
       await this.persist()
@@ -5454,7 +5636,7 @@ export class Engine {
   // ---- WebSocket -------------------------------------------------------------
 
   private connect() {
-    if (!this.account || this.ws || this.endingSession || this.deliveryFenced) return
+    if (!this.account || this.ws || this.endingSession || this.deliveryFenced || this.linkActivationPending()) return
     const session = this.draftSession()
     const url = new URL('/v1/ws', self.location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -7059,7 +7241,12 @@ export class Engine {
     }, BACKUP_INTERVAL_MS)
   }
 
-  private async persist(markBackupDirty = true, activation?: { key: CryptoKey; backup: NonNullable<State['backup']>; signal: AbortSignal }) {
+  private async persist({ markBackupDirty = true, write }: {
+    markBackupDirty?: boolean
+    write?: { kind: 'activateBackup'; key: CryptoKey; backup: NonNullable<State['backup']>; signal: AbortSignal }
+      | { kind: 'linkedIdentity' }
+      | { kind: 'omitAlert'; id: string }
+  } = {}) {
     if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
     if (markBackupDirty) this.markBackupDirty()
     this.state.seen = this.recent.toJSON()
@@ -7067,11 +7254,19 @@ export class Engine {
     // If both ledger and app writes fail, replay must not lose the only normalized input.
     if (this.state.pendingMeDeletions) await this.store.putJson('me-deletion-inbox:' + this.ready().account.accountId, this.state.pendingMeDeletions)
     this.state.localityTimeFloor = Math.floor(this.localityClock.now())
-    // Capture both values before encryption yields.
+    // Capture the core and app snapshots before encryption yields.
     const core = this.core!.snapshot()
-    const app = new TextEncoder().encode(JSON.stringify(activation ? { ...this.state, backup: activation.backup } : this.state))
-    if (activation) await this.store.activateBackup(core, app, activation.key, activation.signal)
-    else await this.store.putBatch([['core', core], ['app', app]])
+    const appState = write?.kind === 'activateBackup' ? { ...this.state, backup: write.backup }
+      : write?.kind === 'omitAlert' ? { ...this.state, alerts: this.state.alerts.filter(({ id }) => id !== write.id) }
+      : this.state
+    const app = new TextEncoder().encode(JSON.stringify(appState))
+    if (write?.kind === 'activateBackup') {
+      await this.store.activateBackup(core, app, write.key, write.signal)
+    } else {
+      const entries: [string, Uint8Array][] = [['core', core], ['app', app]]
+      if (write?.kind === 'linkedIdentity') entries.push(['account', new TextEncoder().encode(JSON.stringify(this.ready().account))])
+      await this.store.putBatch(entries)
+    }
     this.pendingTopicViews.clear()
     this.acceptingMeDeletionSync.clear()
     for (const [conversationId, draft] of this.draftChanges) this.emit({ type: 'draft', conversationId, draft })

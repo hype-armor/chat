@@ -16,14 +16,24 @@ async function get<T>(path: string, token?: string): Promise<T> {
   return json as T
 }
 
-async function post<T>(path: string, body: unknown, token?: string): Promise<T> {
+async function post<T>(path: string, body: unknown, token?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (token) headers.authorization = `Bearer ${token}`
-  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body) })
+  const res = await fetch(path, { method: 'POST', headers, body: JSON.stringify(body), signal })
   const text = await res.text()
   const json = text ? JSON.parse(text) : undefined
   if (!res.ok) throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
   return json as T
+}
+
+async function postWithTimeout<T>(path: string, body: unknown, ms: number, token?: string): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ms)
+  try {
+    return await post<T>(path, body, token, controller.signal)
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 async function bytes(method: 'GET' | 'PUT', path: string, token: string, body?: Uint8Array): Promise<Uint8Array> {
@@ -133,8 +143,10 @@ export const api = {
   restore: (username: string, auth: string, identityKey: string) =>
     post<Registered>('/v1/backup/restore', { username, auth, identity_key: identityKey }),
   createInvite: (token: string) => post<{ code: string; expires_in_days: number }>('/v1/invites', {}, token),
-  uploadKeyPackages: (token: string, keyPackages: string[]) =>
-    post<void>('/v1/keys', { key_packages: keyPackages }, token),
+  uploadKeyPackages: (token: string, keyPackages: string[], timeoutMs?: number) =>
+    timeoutMs === undefined
+      ? post<void>('/v1/keys', { key_packages: keyPackages }, token)
+      : postWithTimeout<void>('/v1/keys', { key_packages: keyPackages }, timeoutMs, token),
   lookup: (token: string, username: string) =>
     post<{ account_id: string; device_ids: string[] }>('/v1/lookup', { username }, token),
   pushKey: () => get<{ public_key: string }>('/v1/push/key'),
@@ -159,7 +171,9 @@ export const api = {
   linkApprove: (token: string, code: string) => post<void>('/v1/link/approve', { code }, token),
   linkStatus: (token: string, code: string) => post<{ device_id: string | null }>('/v1/link/status', { code }, token),
   linkComplete: (code: string, identityKey: string) =>
-    post<Registered>('/v1/link/complete', { code, identity_key: identityKey }),
+    postWithTimeout<Registered>('/v1/link/complete', { code, identity_key: identityKey }, 15_000),
+  linkCancel: (code: string) =>
+    postWithTimeout<'cancelled' | 'completed' | 'unknown'>('/v1/link/cancel', { code }, 10_000),
   currentAccount: (token: string) => get<{ account_id: string; username: string }>('/v1/account', token),
   renameAccount: (token: string, username: string, requestId: string) =>
     post<{ account_id: string; username: string }>('/v1/account/username', { username, request_id: requestId }, token),

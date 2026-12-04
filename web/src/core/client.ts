@@ -244,7 +244,15 @@ export class CoreClient {
   }
 
   async cancelLink() {
-    expect(await this.call({ type: 'cancelLink' }), 'ok')
+    return expect(await this.call({ type: 'cancelLink' }), 'linkCancelled').outcome
+  }
+
+  async leaveLink() {
+    return expect(await this.call({ type: 'leaveLink' }), 'linkLeft').left
+  }
+
+  async retryLinkSetup() {
+    expect(await this.call({ type: 'retryLinkSetup' }), 'ok')
   }
 
   /** Signed-in device: approves a scanned or typed code and adds the device. */

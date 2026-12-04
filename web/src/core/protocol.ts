@@ -57,6 +57,8 @@ export type AppView =
       phase: 'signed-out'
       /** Why the last session ended, e.g. this device was removed. */
       notice?: string
+      linkSetupError?: 'retryable' | 'incomplete'
+      linkOutcomeUnknown?: true
     }
   | {
       phase: 'ready'
@@ -64,7 +66,7 @@ export type AppView =
       connection: ConnectionState
       conversations: ConversationSummary[]
       /** New devices on this account that nobody here approved (ADR-0020). */
-      alerts: { id: string; text: string }[]
+      alerts: { id: string; text: string; dismissible?: false }[]
       /** Whether this user sends read receipts (FR-MSG-5). */
       readReceipts: boolean
       /** Whether this device sends and shows encrypted typing indicators. */
@@ -104,6 +106,7 @@ export type RejoinCode = { qrSize: number; qrModules: number[]; expires: number;
 
 /** A link code to show on a new device: text for typing, QR modules for scanning. */
 export type LinkOffer = { code: string; qrSize: number; qrModules: number[] }
+export type LinkCancelOutcome = 'cancelled' | 'completed' | 'checking'
 
 export type Verification = 'unverified' | 'verified' | 'changed'
 
@@ -332,6 +335,8 @@ export type CoreRequest =
   | { type: 'openAttachment'; conversationId: string; messageId: string }
   | { type: 'startLink' }
   | { type: 'cancelLink' }
+  | { type: 'leaveLink' }
+  | { type: 'retryLinkSetup' }
   | { type: 'approveLink'; text: string }
   | { type: 'storageUsage' }
   | { type: 'devices' }
@@ -396,6 +401,8 @@ export type CoreResponseBody =
   | { type: 'members'; members: MemberInfo[] }
   | { type: 'pushKey'; key: string }
   | { type: 'link'; offer: LinkOffer }
+  | { type: 'linkCancelled'; outcome: LinkCancelOutcome }
+  | { type: 'linkLeft'; left: boolean }
   | { type: 'invite'; offer: InviteOffer }
   | { type: 'rejoinCode'; code: RejoinCode }
   | { type: 'recoveryKey'; key: string }
