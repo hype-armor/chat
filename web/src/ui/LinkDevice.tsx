@@ -21,11 +21,12 @@ export function QrCode({ size, modules, label }: { size: number; modules: number
 }
 
 /** New device: shows a link code until a signed-in device approves it. */
-export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
+export function LinkThisDevice({ core, onCancel, onExit, setupError, outcomeUnknown = false }: {
   core: CoreClient
   onCancel: () => void
   onExit: () => void
   setupError?: 'retryable' | 'incomplete'
+  outcomeUnknown?: boolean
 }) {
   const [offer, setOffer] = useState<LinkOffer>()
   const [expired, setExpired] = useState(false)
@@ -103,8 +104,9 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
     }
   }
 
-  const showOffer = !outcome && !setupError
-  const canLeave = !!setupError || (!!outcome && !checking)
+  const showOffer = !outcome && !setupError && !outcomeUnknown && !expired
+  const showUnknown = !outcome && !setupError && (outcomeUnknown || expired)
+  const canLeave = !!setupError || (!checking && (!!outcome || outcomeUnknown))
   return (
     <section className="link-device" aria-label="Link this device">
       <h2>Link this device</h2>
@@ -114,7 +116,7 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
           <strong>Link a new device</strong> and scan this code.
         </p>
       )}
-      {offer && !expired && showOffer && (
+      {offer && showOffer && (
         <>
           <QrCode size={offer.qrSize} modules={offer.qrModules} label="Link code" />
           <p className="muted small">
@@ -129,13 +131,14 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
           </p>
         </>
       )}
-      {expired && showOffer && (
-        <p>
-          This code expired.{' '}
-          <button type="button" className="link" onClick={() => void cancel(true)}>
-            Show a new code
+      {showUnknown && (
+        <>
+          <p role="status">The link outcome is unknown. A device may have been added. Check Linked devices on the approving device.</p>
+          <button type="button" disabled={!!action} onClick={() => void cancel(true)}>
+            Check and show a new code only if cancelled
           </button>
-        </p>
+          <p>This check cancels the link if it is still pending.</p>
+        </>
       )}
       {error && (
         <p role="alert" className="error">

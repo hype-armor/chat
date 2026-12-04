@@ -103,6 +103,48 @@ for (const outcome of ['completed', 'unknown'] as const) {
   })
 }
 
+test('shows an unknown link outcome before the user requests cancellation', async ({ page }) => {
+  const context = page.context()
+  const received = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let completions = 0
+  let cancels = 0
+  await context.route('**/v1/link/start', (route) =>
+    route.fulfill({ json: { code: 'AAAAAAAAAAAAAAAAAAAAAA' } }),
+  )
+  await context.route('**/v1/link/complete', async (route) => {
+    if (++completions === 1) {
+      received.resolve()
+      await release.promise
+      await route.abort('failed')
+    } else {
+      await route.fulfill({ status: 404, json: { error: 'link code not found' } })
+    }
+  })
+  await context.route('**/v1/link/cancel', (route) => {
+    cancels++
+    return route.fulfill({ json: 'completed' })
+  })
+  try {
+    await page.goto('/')
+    await page.getByRole('button', { name: /Link this one/ }).click()
+    await expect(page.getByTestId('link-code')).toBeVisible()
+    await received.promise
+    release.resolve()
+    const link = page.getByRole('region', { name: 'Link this device' })
+    await expect(link.getByRole('status')).toContainText('The link outcome is unknown.')
+    await expect(link.getByTestId('link-code')).toHaveCount(0)
+    await expect(link.getByRole('button', { name: 'Check and show a new code only if cancelled' })).toBeVisible()
+    expect(cancels).toBe(0)
+    await link.getByRole('button', { name: 'Leave linking and return to sign-up' }).click()
+    await expect(page.getByRole('form', { name: 'Sign up' })).toBeVisible()
+    await expect(page.getByText('The link outcome is unknown. Leaving did not cancel the link.', { exact: false })).toBeVisible()
+    expect(cancels).toBe(0)
+  } finally {
+    release.resolve()
+  }
+})
+
 test('keeps unknown failures at form level and clears them when changing flows', async ({ page }) => {
   await page.context().route('**/v1/register', (route) =>
     route.fulfill({ status: 503, json: { error: 'service temporarily unavailable' } }),

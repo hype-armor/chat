@@ -58,6 +58,7 @@ export type AppView =
       /** Why the last session ended, e.g. this device was removed. */
       notice?: string
       linkSetupError?: 'retryable' | 'incomplete'
+      linkOutcomeUnknown?: true
     }
   | {
       phase: 'ready'
@@ -65,7 +66,7 @@ export type AppView =
       connection: ConnectionState
       conversations: ConversationSummary[]
       /** New devices on this account that nobody here approved (ADR-0020). */
-      alerts: { id: string; text: string }[]
+      alerts: { id: string; text: string; dismissible?: false }[]
       /** Whether this user sends read receipts (FR-MSG-5). */
       readReceipts: boolean
       /** Whether this device sends and shows encrypted typing indicators. */

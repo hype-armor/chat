@@ -160,6 +160,7 @@ const MAX_DISPLAY_NAME_LENGTH = 64
 interface LinkAttempt {
   code?: string
   cancelRequested?: boolean
+  outcomeUnknown?: boolean
   cancellation?: Promise<LinkCancelOutcome>
   flight?: Promise<unknown>
   setupError?: 'retryable' | 'incomplete'
@@ -630,7 +631,11 @@ export class Engine {
     if (!this.store) return { phase: 'loading' }
     const attempt = this.linkAttempt
     if (!this.account || this.linkActivationPending()) {
-      return { phase: 'signed-out', notice: this.notice, ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}) }
+      return {
+        phase: 'signed-out', notice: this.notice,
+        ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}),
+        ...(attempt?.outcomeUnknown ? { linkOutcomeUnknown: true as const } : {}),
+      }
     }
     const conversations = Object.values(this.state.conversations)
       .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
@@ -666,7 +671,7 @@ export class Engine {
       },
       connection: this.connection,
       conversations,
-      alerts: this.state.alerts,
+      alerts: this.state.alerts.map((alert) => alert.id === LINK_KEY_SETUP_ALERT ? { ...alert, dismissible: false as const } : alert),
       readReceipts: this.state.readReceipts,
       typingIndicators: this.state.typingIndicators !== false,
       relayCalls: this.state.relayCalls ?? false,
@@ -1274,7 +1279,10 @@ export class Engine {
       return 'completed'
     }
     if (outcome === 'cancelled') {
-      if (this.linkAttempt === attempt) this.linkAttempt = undefined
+      if (this.linkAttempt === attempt) {
+        this.linkAttempt = undefined
+        if (attempt.outcomeUnknown) this.emitView()
+      }
       return 'cancelled'
     }
     return 'checking'
@@ -1283,14 +1291,14 @@ export class Engine {
   private publishLinkRace(attempt: LinkAttempt) {
     const id = 'link-completed-during-cancel'
     if (this.linkAttempt !== attempt || !attempt.cancelRequested || !attempt.signedIn || this.state.alerts.some((a) => a.id === id)) return
-    this.state.alerts.push({ id, text: 'This device finished linking before cancellation. To undo it, remove it from Linked devices on another signed-in device.' })
+    this.state.alerts.push({ id, text: 'This device finished linking before cancellation. If you did not intend to link it, remove it from Linked devices on another signed-in device. Removal does not undo earlier access.' })
     this.emitView()
   }
 
   /** Leave onboarding without claiming cancellation or discarding a usable local session. */
   async leaveLink(): Promise<boolean> {
     const attempt = this.linkAttempt
-    if (!attempt || (!attempt.cancelRequested && !attempt.setupError)) return false
+    if (!attempt || (!attempt.cancelRequested && !attempt.outcomeUnknown && !attempt.setupError)) return false
     await attempt.flight
     if (this.linkAttempt !== attempt || attempt.signedIn) return false
     if (attempt.flight || attempt.cancellation) throw new Error('The device link is still being checked')
@@ -1325,13 +1333,21 @@ export class Engine {
   }
 
   private async awaitLink(attempt: LinkAttempt, code: string, until: number) {
-    const canPoll = () => this.linkAttempt === attempt && !attempt.cancelRequested && Date.now() < until
-    while (canPoll()) {
+    const current = () => this.linkAttempt === attempt && !attempt.cancelRequested
+    while (current() && Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS))
-      if (!canPoll() || !this.pending) return
+      if (!current() || !this.pending) return
+      if (Date.now() >= until) break
       const identity = toBase64(this.pending.publicKey())
       if (!await this.trackLinkFlight(attempt, this.pollLinkCompletion(attempt, code, identity))) return
     }
+    this.markLinkOutcomeUnknown(attempt)
+  }
+
+  private markLinkOutcomeUnknown(attempt: LinkAttempt) {
+    if (this.linkAttempt !== attempt || attempt.cancelRequested || attempt.committed || attempt.outcomeUnknown) return
+    attempt.outcomeUnknown = true
+    this.emitView()
   }
 
   private async pollLinkCompletion(attempt: LinkAttempt, code: string, identity: string): Promise<boolean> {
@@ -1339,8 +1355,10 @@ export class Engine {
     try {
       reg = await api.linkComplete(code, identity)
     } catch (e) {
-      // Unknown, expired or used. A used code can mean an earlier reply was lost.
-      return !(e instanceof ApiError && e.status === 404)
+      if (!(e instanceof ApiError && e.status === 404)) return true
+      // A missing offer may have expired or been used before a completion reply was lost.
+      this.markLinkOutcomeUnknown(attempt)
+      return false
     }
     if (this.linkAttempt !== attempt) return false
     attempt.committed = true
@@ -1368,7 +1386,7 @@ export class Engine {
       try {
         await api.uploadKeyPackages(this.account!.token, attempt.packages, 10_000)
       } catch {
-        this.state.alerts.push({ id: LINK_KEY_SETUP_ALERT, text: 'This device is linked. Key setup was interrupted and will retry when connected.' })
+        this.state.alerts.push({ id: LINK_KEY_SETUP_ALERT, text: 'This device is linked. Key upload was not confirmed. The app checks key availability when it connects.' })
       }
     }
     attempt.packages = undefined
@@ -2393,6 +2411,8 @@ export class Engine {
   }
 
   async dismissAlert(id: string) {
+    // This warning can clear only after key availability is confirmed and saved.
+    if (id === LINK_KEY_SETUP_ALERT) return
     await this.exclusive(async () => {
       this.state.alerts = this.state.alerts.filter((a) => a.id !== id)
       await this.persist()

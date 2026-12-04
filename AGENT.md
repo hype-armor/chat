@@ -59,7 +59,8 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Device-link cancellation must serialize with relay completion, including old
   relays. Retain and disclose a committed link. Never treat an ambiguous reply or
   leaving onboarding as cancellation. Store the linked identity atomically before
-  publishing key packages or activating the session on reconnect.
+  publishing key packages or activating the session on reconnect. Clear an
+  unconfirmed key upload warning only after confirmation and a durable save.
 - Profile refresh must retain current-socket and account-lifecycle fences after async waits.
   Coalescing must never replace an in-flight send or bypass reaction/deletion acceptance gates.
 - Storage writes must reserve ciphertext bytes in the shared quota ledger before object-store I/O

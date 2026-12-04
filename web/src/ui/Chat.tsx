@@ -207,9 +207,11 @@ export function Chat({
           {view.alerts.map((a) => (
             <div key={a.id} className="alert" role="alert">
               <p>{a.text}</p>
-              <button type="button" className="link small" onClick={() => void core.dismissAlert(a.id)}>
-                Dismiss
-              </button>
+              {a.dismissible !== false && (
+                <button type="button" className="link small" onClick={() => void core.dismissAlert(a.id)}>
+                  Dismiss
+                </button>
+              )}
             </div>
           ))}
           {panel === 'settings' ? (

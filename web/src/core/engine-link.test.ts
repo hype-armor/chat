@@ -172,6 +172,47 @@ describe('device link cancellation', () => {
     await expect(engine.startLink()).resolves.toMatchObject({ code })
   })
 
+  it('exposes unknown after a lost completion reply and a later 404, without auto-cancelling', async () => {
+    const { engine, poll, complete, cancelRequest, register } = worker()
+    await engine.startLink()
+    await vi.advanceTimersByTimeAsync(2_000)
+    poll.mockRejectedValueOnce(new ApiError(404, 'link code not found'))
+    complete.reject(new TypeError('completion reply lost'))
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(poll).toHaveBeenCalledTimes(2)
+    expect(engine.view()).toMatchObject({ phase: 'signed-out', linkOutcomeUnknown: true })
+    expect(cancelRequest).not.toHaveBeenCalled()
+    await expect(engine.leaveLink()).resolves.toBe(true)
+    expect(engine.view()).toMatchObject({ phase: 'signed-out', notice: expect.stringContaining('outcome is unknown') })
+    expect(engine.view()).not.toHaveProperty('linkOutcomeUnknown')
+    expect(register).not.toHaveBeenCalled()
+    expect(cancelRequest).not.toHaveBeenCalled()
+  })
+
+  it('checks a missing offer only on request and clears unknown after confirmed cancellation', async () => {
+    const { engine, complete, cancel, cancelRequest } = worker()
+    await engine.startLink()
+    await vi.advanceTimersByTimeAsync(2_000)
+    complete.reject(new ApiError(404, 'link code not found'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(engine.view()).toHaveProperty('linkOutcomeUnknown', true)
+    const check = engine.cancelLink()
+    expect(cancelRequest).toHaveBeenCalledOnce()
+    cancel.resolve('cancelled')
+    await expect(check).resolves.toBe('cancelled')
+    expect(engine.view()).not.toHaveProperty('linkOutcomeUnknown')
+  })
+
+  it('reports an unknown relay outcome when polling reaches the local deadline', async () => {
+    const { engine, poll, cancelRequest } = worker()
+    poll.mockRejectedValue(new ApiError(409, 'not yet approved'))
+    await engine.startLink()
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(engine.view()).toMatchObject({ phase: 'signed-out', linkOutcomeUnknown: true })
+    expect(cancelRequest).not.toHaveBeenCalled()
+    await expect(engine.leaveLink()).resolves.toBe(true)
+  })
+
   it('can leave an expired link with no outcome record without asserting cancellation', async () => {
     const { engine, cancel } = worker()
     await engine.startLink()
@@ -273,10 +314,18 @@ describe('device link cancellation', () => {
     expect(putBatch).toHaveBeenCalledOnce()
     expect(connect).toHaveBeenCalledOnce()
     expect(emit).toHaveBeenCalledWith({ type: 'view', view: expect.objectContaining({
-      phase: 'ready', alerts: [expect.objectContaining({ text: expect.stringContaining('Key setup was interrupted') })],
+      phase: 'ready', alerts: [expect.objectContaining({ text: expect.stringContaining('Key upload was not confirmed'), dismissible: false })],
     }) })
     await expect(engine.cancelLink()).resolves.toBe('completed')
     await expect(engine.leaveLink()).resolves.toBe(false)
+  })
+
+  it('does not let manual dismissal clear the key warning or write a new snapshot', async () => {
+    const { engine, putBatch } = await linkedWithKeyWarning()
+    const writes = putBatch.mock.calls.length
+    await engine.dismissAlert('link-key-packages')
+    expect(putBatch).toHaveBeenCalledTimes(writes)
+    expect(engine.view()).toMatchObject({ phase: 'ready', alerts: [{ id: 'link-key-packages', dismissible: false }] })
   })
 
   it.each(['confirmed count', 'successful upload'] as const)('clears and saves the key warning after a %s', async (confirmation) => {
