@@ -18,7 +18,7 @@ revisited; do it with a new ADR that supersedes the old one.
 | [0009](0009-federation-later.md) | No federation in v1; self-hosting supported | Accepted |
 | [0010](0010-backup-recovery-key.md) | Encrypted backup with user-held recovery key | Accepted |
 | [0011](0011-identity-phone-number.md) | Account identity: phone number | Superseded by 0021 |
-| [0012](0012-licence.md) | Licence: AGPL-3.0-or-later (code), CC BY 4.0 (spec) | Accepted |
+| [0012](0012-licence.md) | Licence: AGPL-3.0-or-later (code), CC BY 4.0 (spec) | Superseded by [0053](0053-mit-code-licence.md) |
 | [0013](0013-native-wrappers.md) | Native wrappers: Capacitor (mobile), Tauri (desktop) | Accepted |
 | [0014](0014-kubernetes-us-hosting.md) | Run on Kubernetes, hosted in the United States | Accepted |
 | [0015](0015-self-hosted-k3s.md) | Self-host on single-node k3s | Accepted |
@@ -58,3 +58,5 @@ revisited; do it with a new ADR that supersedes the old one.
 | [0049](0049-recoverable-blob-upload-creation.md) | Device-scoped recoverable multipart upload creation | Accepted |
 | [0050](0050-username-changes-and-account-deletion.md) | Username retirement and account deletion authorization | Accepted |
 | [0051](0051-invite-only-groups-and-presence.md) | Invite-only group features and presence | Proposed |
+| [0052](0052-verified-group-rejoin.md) | Verify an ordinary group rejoin in person | Proposed |
+| [0053](0053-mit-code-licence.md) | MIT for project code; retain CC BY 4.0 for the protocol specification | Accepted |

@@ -84,15 +84,26 @@ async function uploadPart(token: string, id: string, part: number, body: Blob): 
   }
 }
 
-async function putJson(path: string, body: unknown, token: string): Promise<void> {
+async function setupBackupRequest(
+  path: '/v1/backup/setup' | '/v1/backup/first',
+  token: string,
+  verifier: string,
+  signal: AbortSignal,
+  sealed?: Uint8Array,
+): Promise<void> {
+  const headers: Record<string, string> = { authorization: `Bearer ${token}` }
+  headers['content-type'] = sealed ? 'application/octet-stream' : 'application/json'
+  if (sealed) headers['x-backup-verifier'] = verifier
   const res = await fetch(path, {
-    method: 'PUT',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-    body: JSON.stringify(body),
+    method: sealed ? 'PUT' : 'POST',
+    headers,
+    body: sealed ? sealed as BodyInit : JSON.stringify({ auth_hash: verifier }),
+    signal,
+    redirect: 'error',
   })
-  if (!res.ok) {
+  if (res.status !== 204) {
     const json = await res.json().catch(() => undefined)
-    throw new ApiError(res.status, json?.error ?? `request failed (${res.status})`)
+    throw new ApiError(res.status, json?.error ?? `Could not confirm backup setup (${res.status}). Check the connection or server version.`)
   }
 }
 
@@ -113,7 +124,10 @@ export type ServerDevice = { device_id: string; added_on: string; last_seen_on: 
 export const api = {
   register: (username: string, invite: string | undefined, identityKey: string) =>
     post<Registered>('/v1/register', { username, invite, identity_key: identityKey }),
-  setBackupKey: (token: string, authHash: string) => putJson('/v1/backup/key', { auth_hash: authHash }, token),
+  backupStatus: (token: string) => get<{ configured: boolean; snapshot_recorded: boolean }>('/v1/backup/key', token),
+  createBackupKey: (token: string, verifier: string, signal: AbortSignal) => setupBackupRequest('/v1/backup/setup', token, verifier, signal),
+  uploadFirstBackup: (token: string, verifier: string, sealed: Uint8Array, signal: AbortSignal) =>
+    setupBackupRequest('/v1/backup/first', token, verifier, signal, sealed),
   uploadBackup: (token: string, sealed: Uint8Array) => bytes('PUT', '/v1/backup', token, sealed),
   downloadBackup: (token: string) => bytes('GET', '/v1/backup', token),
   uploadBlob,

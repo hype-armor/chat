@@ -128,3 +128,40 @@ authorized membership-mirroring transaction (ADR-0035).
   - the object is gone after a key change, after turning backups off and
     after deleting the account;
   - backups left in PostgreSQL move to the blob store.
+
+## Addendum (2026-12-04): save first and protect existing backups
+
+This section supersedes the removal of a snapshot on key registration described above.
+Ordinary setup cannot replace an existing verifier or snapshot, including when an
+older client sends a registration request. All writing relays need this guard to
+protect existing backups. Turning off backup and account deletion are unchanged.
+Account backup status does not grant a device the ability to upload or prove
+that a recorded snapshot can be restored.
+
+The worker shows a newly generated key before it registers anything. After the
+user confirms saving it, the worker stores an encrypted local intent with the
+account, device and verifier only. It uses a distinct fresh-setup route. An
+interrupted attempt can resume only after the user re-enters the same saved key.
+Resume never sends registration. If there is no registration, the user must
+start fresh and save a new key. An earlier create can still commit after a
+status read reports no registration. Keep each confirmed verifier until one
+setup completes; do not discard an older verifier when starting again. If the
+local intent limit is reached, stop rather than discarding an unresolved key.
+The current schema matches the verifier but
+cannot distinguish historical rows if a legacy caller recreates the identical
+verifier after deletion. The new setup flow never recreates that verifier.
+
+The first upload has its own write route and matches the current registration.
+The relay rechecks device authorization and that neither snapshot field is set
+before it attaches the new object. If an upload reply is lost and a snapshot
+exists, the device cannot prove which attempt published it. It preserves the
+snapshot and stays inactive. There is no blind retry or fallback to an older
+replacement route. The worker activates only after a confirmed first upload
+and an atomic local commit of the key and active state. The same transaction
+clears the intents. New setup requires the existing lifetime Web Lock. This does
+not change established backup uploads or ordinary chat without that lock.
+Restore with a matching key but no recorded downloadable object must fail before
+it revokes any device. A recorded object is not proof that storage can serve or
+that the client can decrypt it. Legacy replacement upload still does not bind a
+stale device's ciphertext to its local key. That ordering and deliberate atomic
+replacement require separate work (#267).

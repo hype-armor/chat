@@ -9,7 +9,7 @@ We need E2EE for 1:1 and groups of up to 50, running in browsers, with keys we c
 
 ## Options considered
 1. **MLS / OpenMLS**: IETF standard, MIT licence, compiles to WASM, exporter secrets for calls, strong group post-compromise security. Needs commits ordered by a server.
-2. **Signal Protocol / libsignal**: excellent and AGPL is now acceptable, but there is no supported WASM/browser build, and Sender Keys has weaker group PCS.
+2. **Signal Protocol / libsignal**: excellent, but there is no supported WASM/browser build, and Sender Keys has weaker group PCS. Its AGPL terms also require separate review under ADR-0053.
 3. **Olm/Megolm / vodozemac**: WASM available, but weaker group security, and Matrix itself is moving to MLS.
 
 ## Decision

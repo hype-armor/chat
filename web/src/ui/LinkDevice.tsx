@@ -56,6 +56,7 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError }: {
     return () => {
       live = false
       clearTimeout(timer)
+      // Only explicit user actions cancel a link; StrictMode also runs cleanup.
     }
   }, [core, attempt, recovering])
 

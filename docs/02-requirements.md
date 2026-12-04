@@ -217,7 +217,7 @@ Old exports, old backups, older clients, and uncooperative recipients can retain
 | NFR-LEG-2 | Browser permission best practice (ask in context); app-store policy compliance once native wrappers ship. | M |
 | NFR-LEG-5 | ~~SMS-pumping protection~~: no longer applies (no SMS since ADR-0021). | — |
 | NFR-LEG-3 | Export-control review for cryptography (e.g., US EAR self-classification). | M |
-| NFR-LEG-4 | Dependency licences compatible with our distribution model (note: AGPL libraries). | M |
+| NFR-LEG-4 | Dependency licences compatible with each target distribution channel. | M |
 
 ### 2.7 Operability (OPS)
 

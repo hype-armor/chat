@@ -39,7 +39,13 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 
 ## Ground rules
 
+- Project code is MIT (ADR-0053). Preserve separately licensed material and include the project `LICENSE` in distributed artifacts.
+
 - No hand-rolled cryptography; no plaintext or extra metadata on the server.
+- Backup setup follows ADR-0022: confirm the key is saved before registration,
+  never replace a recorded snapshot on first upload, and activate only after
+  the key and local state commit together. Restore must not revoke devices
+  before a downloadable backup object is recorded.
 - Message deletion follows ADR-0048: Me syncs verified suppression across own
   devices through authenticated private DeviceSync; unverified originals stay
   device-only. Everyone requires an authentic own original and a request within
@@ -67,6 +73,10 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - No third-party scripts or origins in the web client (strict CSP; Trusted
   Types policy in `web/src/trusted-types.ts`).
 - Keys, storage and networking stay in the core worker, never on the UI thread.
+- Ordinary group rejoin follows proposed ADR-0052. Keep prior removal and
+  in-person verification mandatory. Use an exclusive storage owner, stage on a
+  detached provider, and commit app and MLS state together before ACK. A relay
+  roster or same group ID does not prove lineage. Never send old group ciphertext.
 - GIF attachments must keep their original bytes, not a canvas frame. Thumbnails
   are optional previews. Keep MIME allowlisting; a `.gif` extension alone does not
   permit inline rendering. Run `gif-fixture.spec.ts` with the isolated fixture config.

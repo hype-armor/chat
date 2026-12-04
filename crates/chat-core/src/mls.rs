@@ -2,10 +2,14 @@
 //! MLS group. Inputs and outputs are TLS-serialized MLS messages so they can
 //! cross the WASM boundary and any transport unchanged.
 
-use openmls::prelude::{tls_codec::*, *};
+use openmls::{
+    ciphersuite::hash_ref::ProposalRef,
+    prelude::{tls_codec::*, *},
+};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::{MemoryStorage, RustCrypto};
-use openmls_traits::OpenMlsProvider;
+use openmls_traits::{OpenMlsProvider, storage::StorageProvider as _};
+use sha2::{Digest, Sha256};
 
 use crate::{Error, Result, mls_err};
 
@@ -225,6 +229,11 @@ impl Device {
         Ok(credential_identity(package.leaf_node().credential()).to_vec())
     }
 
+    pub(crate) fn key_package_signing_key(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let package = self.parse_key_package(bytes)?;
+        Ok(package.leaf_node().signature_key().as_slice().to_vec())
+    }
+
     /// Parses a package and refuses it unless it carries `join.identity`
     /// (audit H1: the package owner chooses the identity bytes).
     fn accept_key_package(&self, join: &JoinPackage<'_>) -> Result<KeyPackage> {
@@ -384,6 +393,104 @@ impl Conversation {
             .map_err(mls_err)?
             .into_group(&device.provider)
             .map_err(mls_err)?;
+        Ok(Self { group })
+    }
+
+    pub(crate) fn is_rejoin_source(&self, device: &Device) -> bool {
+        // Under the pinned OpenMLS release `Inactive` is persisted only on a
+        // commit whose staged public state records self-removal. This is the
+        // original device's encrypted local state, not a relay or app flag.
+        !self.is_active()
+            && matches!(self.is_restricted_channel(), Ok(false))
+            && !self.has_pending_commit()
+            && !self.group.members().any(|member| {
+                credential_identity(&member.credential) == device.identity()
+                    || member.signature_key == device.public_key()
+            })
+    }
+
+    /// Stage a previously user-verified Welcome on an owned, detached client only.
+    /// This consumes its KeyPackage and can change storage even on error. The caller
+    /// must discard this whole client on failure, and persist it before publishing.
+    pub(crate) fn replace_verified_on_detached(
+        &self,
+        detached: &Device,
+        welcome: &[u8],
+        epoch: u64,
+        package_hash: &[u8; 32],
+        verifier: &[u8; IDENTITY_LEN],
+        verifier_key_hash: &[u8; 32],
+    ) -> Result<Self> {
+        if !self.is_rejoin_source(detached) || self.epoch() >= epoch {
+            return Err(Error::Malformed("no eligible prior MLS removal"));
+        }
+        if welcome.len() < MIN_WELCOME_BYTES {
+            return Err(Error::Malformed("welcome too short"));
+        }
+        let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact(welcome)
+            .map_err(mls_err)?
+            .extract()
+        else {
+            return Err(Error::Malformed("expected a welcome message"));
+        };
+        let [secret] = welcome.secrets() else {
+            return Err(Error::Malformed("expected a single rejoin recipient"));
+        };
+        let reference = secret.new_member();
+        let bundle: KeyPackageBundle = detached
+            .provider
+            .storage()
+            .key_package(&reference)
+            .map_err(mls_err)?
+            .ok_or(Error::Malformed("rejoin key package unavailable"))?;
+        let package = bundle.key_package();
+        let leaf = package.leaf_node();
+        if package.last_resort()
+            || package
+                .hash_ref(detached.provider.crypto())
+                .map_err(mls_err)?
+                != reference
+            || Sha256::digest(package.tls_serialize_detached().map_err(mls_err)?).as_slice()
+                != package_hash
+            || credential_identity(leaf.credential()) != detached.identity()
+            || leaf.signature_key().as_slice() != detached.public_key()
+        {
+            return Err(Error::Malformed("rejoin key package mismatch"));
+        }
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(MAX_PAST_EPOCHS)
+            .build();
+        let staged = StagedWelcome::build_from_welcome(&detached.provider, &config, welcome)
+            .map_err(mls_err)?
+            .replace_old_group()
+            .build()
+            .map_err(mls_err)?;
+        let context = staged.group_context();
+        let sender = staged.welcome_sender().map_err(mls_err)?;
+        if context.group_id() != self.group.group_id()
+            || context.epoch().as_u64() != epoch
+            || restricted_channel(context.extensions())?
+            || credential_identity(sender.credential()) != verifier
+            || Sha256::digest(sender.signature_key().as_slice()).as_slice() != verifier_key_hash
+            || staged
+                .members()
+                .filter(|member| credential_identity(&member.credential) == detached.identity())
+                .map(|member| member.signature_key)
+                .collect::<Vec<_>>()
+                .as_slice()
+                != [detached.public_key().to_vec()]
+        {
+            return Err(Error::Malformed("verified welcome does not match"));
+        }
+        // On self-removal OpenMLS can retain old cached proposals. Loading a
+        // replacement would load that same queue unless we clear it in the copy.
+        detached
+            .provider
+            .storage()
+            .clear_proposal_queue::<GroupId, ProposalRef>(self.group.group_id())
+            .map_err(mls_err)?;
+        let group = staged.into_group(&detached.provider).map_err(mls_err)?;
         Ok(Self { group })
     }
 
@@ -577,13 +684,16 @@ impl Conversation {
     /// Read the unauthenticated MLS header only to decide whether to defer.
     /// A match does not authorize processing, persistence or acknowledgement.
     pub(crate) fn has_future_header(&self, bytes: &[u8]) -> bool {
-        let Ok(message) = MlsMessageIn::tls_deserialize_exact(bytes) else {
-            return false;
-        };
-        let Ok(message) = message.try_into_protocol_message() else {
-            return false;
-        };
-        message.group_id() == self.group.group_id() && message.epoch().as_u64() > self.epoch()
+        self.unauthenticated_header_epoch(bytes)
+            .is_some_and(|epoch| epoch > self.epoch())
+    }
+
+    pub(crate) fn unauthenticated_header_epoch(&self, bytes: &[u8]) -> Option<u64> {
+        let message = MlsMessageIn::tls_deserialize_exact(bytes)
+            .ok()?
+            .try_into_protocol_message()
+            .ok()?;
+        (message.group_id() == self.group.group_id()).then(|| message.epoch().as_u64())
     }
 
     /// Epoch of the successfully authenticated MLS message, not relay metadata.

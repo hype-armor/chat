@@ -106,6 +106,11 @@ async fn restore_removes_old_device_leases_but_keeps_account_grant(pool: PgPool)
             .0,
         204
     );
+    // Restore must not revoke the only device before a snapshot is recorded.
+    assert_eq!(
+        server.raw("PUT", "/v1/backup", &old_token, vec![1]).await.0,
+        204
+    );
     let (status, restored) = server.post("/v1/backup/restore", None, json!({
         "username": "presence_restore.42", "auth": STANDARD.encode(secret), "identity_key": STANDARD.encode(b"new")
     })).await;

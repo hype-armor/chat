@@ -8,6 +8,7 @@ import { plain } from './ids'
 
 const DB_NAME = 'chat'
 const STORES = ['kv', 'keys', 'files'] as const
+export const BACKUP_SETUP_INTENT = 'backup-setup-intent'
 
 function request<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -174,6 +175,38 @@ export class SecureStore {
       try { tx.abort() } catch { /* The transaction already finished or aborted. */ }
       await done.catch(() => undefined)
       throw error
+    }
+  }
+
+  /** Publish first-setup activation with its app/core state, or none of them. */
+  async activateBackup(core: Uint8Array, app: Uint8Array, key: CryptoKey, signal: AbortSignal): Promise<void> {
+    const [sealedCore, sealedApp] = await Promise.all([this.seal(core), this.seal(app)])
+    signal.throwIfAborted()
+    const tx = await this.transaction(['kv', 'keys'], 'readwrite')
+    const done = committed(tx)
+    const abort = () => { try { tx.abort() } catch { /* Transaction already ended. */ } }
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      signal.throwIfAborted()
+      const kv = tx.objectStore('kv')
+      // Attach handlers immediately: an IDB call can throw after an earlier write was queued.
+      const writes = [done]
+      const queue = <T>(operation: IDBRequest<T>) => {
+        const write = request(operation).then(() => undefined)
+        void write.catch(() => undefined)
+        writes.push(write)
+      }
+      queue(kv.put(sealedCore, 'core'))
+      queue(kv.put(sealedApp, 'app'))
+      queue(tx.objectStore('keys').put(key, 'backup'))
+      queue(kv.delete(BACKUP_SETUP_INTENT))
+      await Promise.all(writes)
+    } catch (error) {
+      abort()
+      await done.catch(() => undefined)
+      throw error
+    } finally {
+      signal.removeEventListener('abort', abort)
     }
   }
 
