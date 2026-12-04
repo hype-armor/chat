@@ -17,7 +17,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -138,11 +138,14 @@ fn secret(raw: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 async fn account_of(db: &sqlx::PgPool, device: Uuid) -> Result<Uuid, ApiError> {
-    let (account,): (Uuid,) = sqlx::query_as("SELECT account_id FROM devices WHERE device_id = $1")
-        .bind(device)
-        .fetch_one(db)
-        .await?;
-    Ok(account)
+    let account: Option<(Uuid,)> =
+        sqlx::query_as("SELECT account_id FROM devices WHERE device_id = $1")
+            .bind(device)
+            .fetch_optional(db)
+            .await?;
+    account
+        .map(|(id,)| id)
+        .ok_or(ApiError::Unauthorized("device is no longer signed in"))
 }
 
 #[derive(Deserialize)]
@@ -151,34 +154,119 @@ pub struct SetKey {
     auth_hash: String,
 }
 
-/// `PUT /v1/backup/key`: turns backups on, or switches to a new recovery
-/// key; any backup made under the old key is deleted.
+#[derive(Serialize)]
+pub struct BackupStatus {
+    configured: bool,
+    snapshot_recorded: bool,
+}
+
+/// Shows whether the account has a recovery key, without exposing its secret.
+pub async fn status(
+    State(state): State<AppState>,
+    AuthDevice(device): AuthDevice,
+) -> Result<impl IntoResponse, ApiError> {
+    let db = db(&state)?;
+    let account = account_of(db, device).await?;
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT object_key IS NOT NULL OR blob IS NOT NULL FROM backups WHERE account_id = $1",
+    )
+    .bind(account)
+    .fetch_optional(db)
+    .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(BackupStatus {
+            configured: row.is_some(),
+            snapshot_recorded: row.unwrap_or((false,)).0,
+        }),
+    ))
+}
+
+// Keep the same account-then-device lock order as restore. Recheck the
+// authenticated device after waiting, before changing the backup row.
+async fn lock_backup_device(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    device: Uuid,
+) -> Result<bool, ApiError> {
+    let exists: Option<(Uuid,)> =
+        sqlx::query_as("SELECT account_id FROM accounts WHERE account_id = $1 FOR NO KEY UPDATE")
+            .bind(account)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(exists.is_some()
+        && devices::lock_account_devices(tx, account)
+            .await?
+            .contains(&device))
+}
+
+/// `PUT /v1/backup/key`: creates the recovery key only if none exists.
 pub async fn set_key(
     State(state): State<AppState>,
     AuthDevice(device): AuthDevice,
     ApiJson(req): ApiJson<SetKey>,
 ) -> Result<StatusCode, ApiError> {
+    register_key(state, device, req, true).await
+}
+
+/// `POST /v1/backup/setup`: fresh setup only, never used for resumption.
+/// A separate route prevents a server without this protocol treating a
+/// setup request as an older client's replacement request.
+pub async fn create_key(
+    State(state): State<AppState>,
+    AuthDevice(device): AuthDevice,
+    ApiJson(req): ApiJson<SetKey>,
+) -> Result<StatusCode, ApiError> {
+    register_key(state, device, req, false).await
+}
+
+async fn register_key(
+    state: AppState,
+    device: Uuid,
+    req: SetKey,
+    accept_identical: bool,
+) -> Result<StatusCode, ApiError> {
     let db = db(&state)?;
-    let store = blobs::store(&state)?;
+    let _store = blobs::store(&state)?;
     let account = account_of(db, device).await?;
     let auth_hash = secret(&req.auth_hash)?;
     let mut tx = db.begin().await?;
-    let old: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT object_key FROM backups WHERE account_id = $1 FOR UPDATE")
-            .bind(account)
-            .fetch_optional(&mut *tx)
-            .await?;
-    sqlx::query(
+    if !lock_backup_device(&mut tx, account, device).await? {
+        return Err(ApiError::Unauthorized("device is no longer signed in"));
+    }
+    // The unique constraint makes competing first setups atomic. Never clear an
+    // existing key or object, even when an older client requests replacement.
+    let inserted = sqlx::query(
         "INSERT INTO backups (account_id, auth_hash) VALUES ($1, $2)
-         ON CONFLICT (account_id) DO UPDATE
-         SET auth_hash = $2, blob = NULL, object_key = NULL, size_bytes = NULL, updated_at = now()",
+         ON CONFLICT (account_id) DO NOTHING",
     )
     .bind(account)
-    .bind(auth_hash)
+    .bind(&auth_hash)
     .execute(&mut *tx)
     .await?;
+    if inserted.rows_affected() == 0 {
+        if !accept_identical {
+            return Err(ApiError::Conflict(
+                "This account already has a recovery key. Existing backups were not changed.",
+            ));
+        }
+        let existing: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT auth_hash FROM backups WHERE account_id = $1 FOR UPDATE")
+                .bind(account)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((hash,)) = existing else {
+            return Err(ApiError::Conflict(
+                "Backup status changed. Check status and retry.",
+            ));
+        };
+        if !bool::from(hash.as_slice().ct_eq(auth_hash.as_slice())) {
+            return Err(ApiError::Conflict(
+                "This account already has a backup key. Existing backups were not changed.",
+            ));
+        }
+    }
     tx.commit().await?;
-    forget_counted(store, db, old.and_then(|(k,)| k)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -189,6 +277,50 @@ pub async fn upload(
     AuthDevice(device): AuthDevice,
     headers: HeaderMap,
     body: Body,
+) -> Result<StatusCode, ApiError> {
+    store_upload(state, device, headers, body, None).await
+}
+
+/// `PUT /v1/backup/first`: only publishes against an empty row with the
+/// submitted verifier. It never creates a key or replaces a snapshot.
+pub async fn upload_first(
+    State(state): State<AppState>,
+    AuthDevice(device): AuthDevice,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<StatusCode, ApiError> {
+    let hash = headers
+        .get("x-backup-verifier")
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError::BadRequest("a recovery key verifier is required"))?;
+    let verifier = secret(hash)?;
+    store_upload(state, device, headers, body, Some(verifier)).await
+}
+
+fn check_first_upload(
+    verifier: &[u8],
+    stored_hash: &[u8],
+    snapshot_recorded: bool,
+) -> Result<(), ApiError> {
+    if !bool::from(stored_hash.ct_eq(verifier)) {
+        return Err(ApiError::Conflict(
+            "The saved key does not match this account's recovery key.",
+        ));
+    }
+    if snapshot_recorded {
+        return Err(ApiError::Conflict(
+            "A backup is already recorded. It was not changed; setup could not confirm this device's first upload.",
+        ));
+    }
+    Ok(())
+}
+
+async fn store_upload(
+    state: AppState,
+    device: Uuid,
+    headers: HeaderMap,
+    body: Body,
+    first_verifier: Option<Vec<u8>>,
 ) -> Result<StatusCode, ApiError> {
     let declared: u64 = headers
         .get(header::CONTENT_LENGTH)
@@ -219,14 +351,24 @@ pub async fn upload(
         limits::DAY,
     )
     .await?;
-    let has_key: Option<(Vec<u8>,)> =
-        sqlx::query_as("SELECT auth_hash FROM backups WHERE account_id = $1")
-            .bind(account)
-            .fetch_optional(db)
-            .await?;
-    let Some((upload_auth_hash,)) = has_key else {
-        return Err(ApiError::Conflict("set up a recovery key first"));
+    let has_key: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT auth_hash, object_key IS NOT NULL OR blob IS NOT NULL
+         FROM backups WHERE account_id = $1",
+    )
+    .bind(account)
+    .fetch_optional(db)
+    .await?;
+    let absent = if first_verifier.is_some() {
+        "No recovery key is registered. Start a new backup setup explicitly."
+    } else {
+        "set up a recovery key first"
     };
+    let Some((upload_auth_hash, snapshot_recorded)) = has_key else {
+        return Err(ApiError::Conflict(absent));
+    };
+    if let Some(verifier) = &first_verifier {
+        check_first_upload(verifier, &upload_auth_hash, snapshot_recorded)?;
+    }
     let key = new_object(account);
     // The old backup remains charged until its physical object is deleted.
     storage::reserve(db, account, &[(key.clone(), declared as i64)]).await?;
@@ -234,19 +376,34 @@ pub async fn upload(
     storage::mark_ready(db, &key).await?;
     // Point the row at the new object, then drop the one it replaced.
     let mut tx = db.begin().await?;
-    let old: Option<(Option<String>, Vec<u8>)> = sqlx::query_as(
-        "SELECT object_key, auth_hash FROM backups WHERE account_id = $1 FOR UPDATE",
-    )
-    .bind(account)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let old = match old {
-        Some((old, auth_hash)) if auth_hash == upload_auth_hash => old,
-        _ => {
-            // The write has finished, so deleting this unused object is safe.
+    let current =
+        if first_verifier.is_some() && !lock_backup_device(&mut tx, account, device).await? {
+            Err(ApiError::Unauthorized("device is no longer signed in"))
+        } else {
+            let row: Option<(Option<String>, Vec<u8>, bool)> = sqlx::query_as(
+                "SELECT object_key, auth_hash, object_key IS NOT NULL OR blob IS NOT NULL
+             FROM backups WHERE account_id = $1 FOR UPDATE",
+            )
+            .bind(account)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match (row, &first_verifier) {
+                (Some((old, hash, recorded)), Some(verifier)) => {
+                    check_first_upload(verifier, &hash, recorded).map(|()| old)
+                }
+                (None, Some(_)) => Err(ApiError::Conflict(absent)),
+                (Some((old, hash, _)), None) if hash == upload_auth_hash => Ok(old),
+                _ => Err(ApiError::Conflict("recovery key changed during upload")),
+            }
+        };
+    let old = match current {
+        Ok(old) => old,
+        Err(error) => {
+            // No snapshot pointer was written. Only the unused new object
+            // can be collected. Never collect after an uncertain commit.
             tx.rollback().await?;
             forget_counted(store, db, Some(key)).await;
-            return Err(ApiError::Conflict("recovery key changed during upload"));
+            return Err(error);
         }
     };
     sqlx::query(
@@ -344,7 +501,7 @@ pub async fn restore(
     let mut tx = db.begin().await?;
     let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT a.account_id, b.auth_hash FROM accounts a JOIN backups b USING (account_id)
-         WHERE a.username = $1 FOR UPDATE OF a",
+         WHERE a.username = $1 FOR NO KEY UPDATE OF a",
     )
     .bind(&username)
     .fetch_optional(&mut *tx)
@@ -366,6 +523,28 @@ pub async fn restore(
         .await?;
         return Err(refused);
     }
+    let old = devices::lock_account_devices(&mut tx, account).await?;
+    // The user can save a key before any history is uploaded. Do not revoke
+    // the only devices with chats in that state. Lock the snapshot row after
+    // the devices so a concurrent delete cannot remove it before commit.
+    let snapshot: Option<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT auth_hash, object_key IS NOT NULL AND size_bytes IS NOT NULL
+         FROM backups WHERE account_id = $1 FOR UPDATE",
+    )
+    .bind(account)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((current_hash, recorded)) = snapshot else {
+        return Err(refused);
+    };
+    if !bool::from(current_hash.as_slice().ct_eq(auth_hash.as_slice())) {
+        return Err(refused);
+    }
+    if !recorded {
+        return Err(ApiError::Conflict(
+            "No downloadable backup is recorded. Finish the first backup on a signed-in device.",
+        ));
+    }
     limits::tx_take(
         &mut tx,
         &format!("restore-account:{account}"),
@@ -374,9 +553,7 @@ pub async fn restore(
         limits::DAY,
     )
     .await?;
-    // Who to tell, worked out before the old devices (and their
-    // memberships) go.
-    let old = devices::lock_account_devices(&mut tx, account).await?;
+    // Who to tell, worked out before the old devices (and their memberships) go.
     let watchers = devices::watchers(&mut tx, account).await?;
     sqlx::query("DELETE FROM devices WHERE account_id = $1")
         .bind(account)

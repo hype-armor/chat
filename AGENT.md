@@ -42,6 +42,10 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Project code is MIT (ADR-0053). Preserve separately licensed material and include the project `LICENSE` in distributed artifacts.
 
 - No hand-rolled cryptography; no plaintext or extra metadata on the server.
+- Backup setup follows ADR-0022: confirm the key is saved before registration,
+  never replace a recorded snapshot on first upload, and activate only after
+  the key and local state commit together. Restore must not revoke devices
+  before a downloadable backup object is recorded.
 - Message deletion follows ADR-0048: Me syncs verified suppression across own
   devices through authenticated private DeviceSync; unverified originals stay
   device-only. Everyone requires an authentic own original and a request within

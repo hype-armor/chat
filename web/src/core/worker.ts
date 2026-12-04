@@ -221,8 +221,21 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'setRelayCalls':
       await engine.setRelayCalls(request.on)
       return { type: 'ok' }
+    case 'backupStatus':
+      return { type: 'backupStatus', ...(await engine.backupStatus()) }
     case 'setupBackup':
       return { type: 'recoveryKey', key: await engine.setupBackup() }
+    case 'confirmBackupSetup':
+      await engine.confirmBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'cancelBackupSetup':
+      engine.cancelBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'resumeBackupSetup':
+      await engine.resumeBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'backupSetupPending':
+      return { type: 'backupSetupPending', pending: await engine.backupSetupPending() }
     case 'backupNow':
       await engine.backupNow()
       return { type: 'ok' }

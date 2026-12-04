@@ -69,11 +69,14 @@ day (see *Abuse limits*).
 
 | Method & path | Auth | Body → Response |
 |---------------|------|-----------------|
-| `PUT /v1/backup/key` | ✓ | `{auth_hash}` (base64 SHA-256 of the auth secret derived from the recovery key) → `204`. Turns backups on, or switches keys: an older backup is deleted |
-| `PUT /v1/backup` | ✓ | raw encrypted bytes, `Content-Length` required (≤ 100 MB), kept in the blob store → `204`; `409` without a key |
+| `GET /v1/backup/key` | ✓ | → `{configured, snapshot_recorded}`. The status describes the account, not this device. A recorded snapshot is not proof that it can be restored. Responses must not be cached. |
+| `PUT /v1/backup/key` | ✓ | Legacy registration. `{auth_hash}` (base64 SHA-256 of the auth secret derived from the recovery key) → `204` for a new key or an identical retry; `409` for a different existing key or a concurrent status change. It never replaces an existing key or backup. |
+| `POST /v1/backup/setup` | ✓ | Fresh registration after save confirmation. `{auth_hash}` as above → `204` only for a new key; `409` if any key exists. Never use this request to resume interrupted setup. |
+| `PUT /v1/backup/first` | ✓ | First upload only. Raw encrypted bytes, `Content-Length` required (≤ 100 MB), `X-Backup-Verifier` is the same base64 `auth_hash`. → `204` if the current registration matches and has neither a legacy blob nor a current object; `409` otherwise. The server rechecks the verifier, both snapshot fields, and device authorization before publication. The request never registers a key or replaces a snapshot. |
+| `PUT /v1/backup` | ✓ | Established-device upload: raw encrypted bytes, `Content-Length` required (≤ 100 MB), kept in the blob store → `204`; `409` without a key |
 | `GET /v1/backup` | ✓ | → the account's backup (raw bytes) or `404` |
 | `POST /v1/backup/delete` | ✓ | → `204`: backups off |
-| `POST /v1/backup/restore` | — | `{username, auth, identity_key}` → `{account_id, device_id, token, username}`. With the right auth secret: deletes the account's devices, registers this one and tells members' open sessions (`DevicesChanged`). `401` for a wrong username or key alike |
+| `POST /v1/backup/restore` | — | `{username, auth, identity_key}` → `{account_id, device_id, token, username}`. With the right auth secret and a recorded downloadable object: deletes the account's devices, registers this one and tells members' open sessions (`DevicesChanged`). `401` for a wrong username or key alike. `409` when the key is correct but no downloadable object is recorded; existing devices stay signed in. |
 
 The server never sees the recovery key, the encryption key or anything
 readable in a backup. The web client derives keys with HKDF-SHA256 and seals
@@ -236,7 +239,7 @@ Upload attempt and bandwidth budgets can remain charged when later work fails.
 | `POST /v1/backup/restore` | 10 per day | account |
 | `POST /v1/backup/restore` | 100 wrong recovery secrets per day | account |
 | `PUT /v1/blobs`, blob uploads | 2048 MiB per day | device |
-| `PUT /v1/backup` attempts | 288 per day | account |
+| `PUT /v1/backup` and `PUT /v1/backup/first` attempts (shared) | 288 per day | account |
 | Backup upload ciphertext | 2048 MiB per day (`CHAT_LIMIT_BLOB_MB_PER_DAY`) | account |
 | Ciphertext object storage, including backups and pending uploads | 2048 MiB default; individual overrides | account |
 | Ciphertext object storage across the service | unlimited until the operator sets a cap | server |

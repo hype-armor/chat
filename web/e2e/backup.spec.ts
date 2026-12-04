@@ -33,7 +33,7 @@ test('restoring a backup on a wiped browser; contacts add the device back (ADR-0
   await alice.getByRole('button', { name: 'Done' }).click()
   await expect(alice.getByTestId('backup-status')).toContainText('Last backup')
   const backup = await openSetting(alice, 'Backup')
-  await expect(backup.locator('summary')).toContainText('Last backup:')
+  await expect(backup.locator('summary')).toContainText('Account backup recorded')
   const turnOff = backup.getByRole('button', { name: 'Turn off backup' })
   for (const colorScheme of ['light', 'dark'] as const) {
     await alice.emulateMedia({ colorScheme })

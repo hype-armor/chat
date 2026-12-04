@@ -392,9 +392,31 @@ export class CoreClient {
     expect(await this.call({ type: 'setRelayCalls', on }), 'ok')
   }
 
-  /** Turns backups on; returns the recovery key to show once (ADR-0022). */
+  /** Account configuration is independent of this device's upload capability. */
+  async backupStatus(): Promise<{ configured: boolean; snapshotRecorded: boolean }> {
+    const status = expect(await this.call({ type: 'backupStatus' }), 'backupStatus')
+    return { configured: status.configured, snapshotRecorded: status.snapshot_recorded }
+  }
+
+  /** Generate a recovery key for the save prompt. This does not register it. */
   async setupBackup(): Promise<string> {
     return expect(await this.call({ type: 'setupBackup' }), 'recoveryKey').key
+  }
+
+  async confirmBackupSetup(key: string) {
+    expect(await this.call({ type: 'confirmBackupSetup', key }), 'ok')
+  }
+
+  async cancelBackupSetup(key: string) {
+    expect(await this.call({ type: 'cancelBackupSetup', key }), 'ok')
+  }
+
+  async resumeBackupSetup(key: string) {
+    expect(await this.call({ type: 'resumeBackupSetup', key }), 'ok')
+  }
+
+  async backupSetupPending(): Promise<boolean> {
+    return expect(await this.call({ type: 'backupSetupPending' }), 'backupSetupPending').pending
   }
 
   async backupNow() {
