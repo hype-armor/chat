@@ -35,6 +35,7 @@ export default defineConfig({
     'location-preview.fixture.spec.ts',
     'location-preview.fixture.spec.ts',
     'call-lifecycle.fixture.spec.ts',
+    'group-call-status.fixture.spec.ts',
     'maps.fixture.spec.ts',
   ],
   workers: 1,

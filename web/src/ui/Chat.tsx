@@ -23,6 +23,7 @@ import { CallScreen, useCall } from './Call'
 import { CallController } from './calls'
 import { GroupCallScreen, useGroupCall } from './GroupCall'
 import { GroupCallController } from './groupCall'
+import { groupCallStatusPoller } from './groupCallStatus'
 import { probeClip } from './media'
 import type { MediaInfo } from '../core/protocol'
 import { BlockedList, DeleteAccount, RenameUsername, ReportForm } from './Safety'
@@ -449,17 +450,13 @@ function OngoingCall({
   const [call, setCall] = useState<GroupCallStatus>()
   const inCall = useGroupCall(groupCalls)
   useEffect(() => {
-    let live = true
-    const check = () =>
-      core
-        .groupCallStatus(id)
-        .then((c) => live && setCall(c))
-        .catch(() => live && setCall(undefined))
+    setCall(undefined)
+    const { check, stop } = groupCallStatusPoller(() => core.groupCallStatus(id), setCall)
     void check()
     const timer = setInterval(check, 15_000)
     const unsubscribe = core.subscribe((e) => e.type === 'messages' && e.conversationId === id && void check())
     return () => {
-      live = false
+      stop()
       clearInterval(timer)
       unsubscribe()
     }
