@@ -60,3 +60,4 @@ revisited; do it with a new ADR that supersedes the old one.
 | [0051](0051-invite-only-groups-and-presence.md) | Invite-only group features and presence | Proposed |
 | [0052](0052-verified-group-rejoin.md) | Verify an ordinary group rejoin in person | Proposed |
 | [0053](0053-mit-code-licence.md) | MIT for project code; retain CC BY 4.0 for the protocol specification | Accepted |
+| [0054](0054-account-owned-presence-replay-fences.md) | Account-owned presence replay fences across device recovery | Proposed |
