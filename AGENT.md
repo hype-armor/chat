@@ -185,6 +185,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Presence stays disabled. Do not expose presence operations on the ordinary
   chat MLS ratchet or put leases into history, backup, push, or the durable queue.
   See `docs/presence-mls-ratchet-blocker.md` for the test-only isolation model.
+  ADR-0054 is a documentation-only account-recovery proposal. Do not infer missing
+  legacy sender ownership or reset replay fences on recovery. Review the transition
+  design before adding runtime code.
 - Migration maintenance must fence PostgreSQL and SeaweedFS writers together.
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership

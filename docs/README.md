@@ -35,6 +35,8 @@ Architecture Decision Records (ADRs) under [`adr/`](adr/).
 Invite-only group features, presence, and username changes are proposed in
 [ADR-0051](adr/0051-invite-only-groups-and-presence.md). Its privacy and security
 questions must be resolved before stronger group moderation ships.
+The draft [presence account-registry transition](presence-account-registry-transition.md)
+compares recovery-safe replay ownership and legacy normalization. It does not enable presence.
 
 Message reactions use [ADR-0047](adr/0047-encrypted-message-reactions.md): verified
 original bindings, encrypted durable updates, deterministic account ordering, and removal tombstones.
