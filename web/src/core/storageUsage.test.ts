@@ -9,7 +9,7 @@ describe('account storage API', () => {
     const fetch = vi.fn(async () => new Response(JSON.stringify({ used_bytes: 12, reserved_bytes: 3, limit_bytes: 100 })))
     vi.stubGlobal('fetch', fetch)
     expect(parseStorageUsage(await api.storageUsage('worker-token'))).toEqual({ usedBytes: 12, reservedBytes: 3, limitBytes: 100 })
-    expect(fetch).toHaveBeenCalledWith('/v1/storage', { headers: { authorization: 'Bearer worker-token' } })
+    expect(fetch).toHaveBeenCalledWith('/v1/storage', { headers: { authorization: 'Bearer worker-token' }, signal: expect.any(AbortSignal) })
   })
   it('propagates server errors', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"unavailable"}', { status: 503 })))

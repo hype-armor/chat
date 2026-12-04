@@ -41,7 +41,13 @@ Option 3.
   pieces and keeps each in IndexedDB; a retry starts from the first missing
   piece. Pieces are joined, checked and decrypted as before (ADR-0024).
 - **Across reloads:** uploads and downloads in progress are recorded in the
-  client's sealed state and resume on the next connection.
+  client's sealed state and resume on the next connection. If a legacy upload
+  session returns `404`, the client probes the blob with the same ID before
+  starting over. A probe uses the server's minimum download charge. A blob
+  `404` can also mean an object-store error, so the client retains the old ID
+  and asks for a later retry instead of creating a duplicate automatically. If
+  the upload expired, attaching the file to a new message starts a new upload;
+  this can duplicate an upload that actually completed.
 - **Auto-download** (per device; Media settings):
   - photos, and voice notes and audio, by default always;
   - videos only when not on mobile data;

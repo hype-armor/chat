@@ -53,6 +53,9 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
   switch (request.type) {
     case 'view':
       return { type: 'view', view: engine.view() }
+    case 'retryAuthentication':
+      engine.retryAuthentication()
+      return { type: 'ok' }
     case 'signUp':
       await engine.signUp(request.username, request.displayName, request.invite)
       return { type: 'ok' }

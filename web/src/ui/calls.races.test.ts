@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreClient } from '../core/client'
 import { canEncryptCalls } from '../core/client'
-import type { IncomingCallSignal } from '../core/protocol'
+import type { CoreEvent, IncomingCallSignal } from '../core/protocol'
 import { CallController, type CallState } from './calls'
 
 vi.mock('../core/client', () => ({ canEncryptCalls: vi.fn(() => true), useEncodedStreams: () => false }))
@@ -105,6 +105,100 @@ describe('direct-call lifecycle activation', () => {
     expect(f.controller.current()?.ended).toContain("can't encrypt call media")
     f.controller.dispose()
     expect(f.unsubscribe).toHaveBeenCalledTimes(2)
+  })
+
+  it('handles an offer immediately after the online event', () => {
+    const f = fixture()
+    const listener = f.core.subscribe.mock.calls[0][0] as unknown as (event: CoreEvent) => void
+    const view = (connection: 'auth-rejected' | 'online') => ({ type: 'view', view: { phase: 'ready', connection } }) as CoreEvent
+    const offer = { type: 'call', signal: { kind: 'offer', sdp: 'synthetic', callId: 'call', conversationId: 'chat', title: 'Contact', fromDevice: 'device' } } as CoreEvent
+    listener(view('auth-rejected'))
+    listener(offer)
+    expect(f.controller.current()).toBeUndefined()
+    listener(view('online'))
+    listener(offer)
+    expect(f.controller.current()?.phase).toBe('incoming')
+    f.controller.dispose()
+  })
+
+  it('does not restore a glare offer after rejection and recovery during hangup', async () => {
+    const f = activeFixture()
+    Object.assign(f.controller, { state: { ...f.state, callId: 'zz', phase: 'calling' } })
+    const hangup = deferred<void>()
+    f.core.callSignal.mockReturnValue(hangup.promise)
+    const listener = f.core.subscribe.mock.calls[0][0] as unknown as (event: CoreEvent) => void
+    listener({ type: 'call', signal: { kind: 'offer', sdp: 'synthetic', callId: 'aa', conversationId: 'chat', title: 'Contact', fromDevice: 'device' } })
+    const view = (connection: 'auth-rejected' | 'online') => ({ type: 'view', view: { phase: 'ready', connection } }) as CoreEvent
+    listener(view('auth-rejected'))
+    listener(view('online'))
+    hangup.resolve()
+    await settle()
+    expect(f.controller.current()).toMatchObject({ callId: 'zz', phase: 'ended', ended: 'Sign-in rejected' })
+    f.controller.dispose()
+  })
+
+  it('does not restore a connecting call after a delayed answer crosses rejection', async () => {
+    const f = activeFixture()
+    Object.assign(f.controller, { state: { ...f.state, phase: 'calling' } })
+    const remote = deferred<void>()
+    Object.assign(f.pc, { setRemoteDescription: vi.fn(() => remote.promise) })
+    const listener = f.core.subscribe.mock.calls[0][0] as unknown as (event: CoreEvent) => void
+    listener({ type: 'call', signal: { kind: 'answer', sdp: 'synthetic', callId: 'call', conversationId: 'chat', title: 'Contact', fromDevice: 'device' } })
+    const view = (connection: 'auth-rejected' | 'online') => ({ type: 'view', view: { phase: 'ready', connection } }) as CoreEvent
+    listener(view('auth-rejected'))
+    listener(view('online'))
+    remote.resolve()
+    await settle()
+    expect(f.controller.current()).toMatchObject({ phase: 'ended', ended: 'Sign-in rejected' })
+    f.controller.dispose()
+  })
+
+  it('does not send an ICE restart after rejection and recovery during gathering', async () => {
+    const f = activeFixture()
+    Object.assign(f.controller, { peerDevice: 'peer' })
+    Object.assign(f.pc, {
+      restartIce: vi.fn(), createOffer: vi.fn(async () => ({ type: 'offer', sdp: 'synthetic' })),
+      setLocalDescription: vi.fn(async () => {}), iceGatheringState: 'gathering', localDescription: { sdp: 'synthetic' },
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    })
+    const restart = f.controller['restartIce']()
+    await settle()
+    const listener = f.core.subscribe.mock.calls[0][0] as unknown as (event: CoreEvent) => void
+    const view = (connection: 'auth-rejected' | 'online') => ({ type: 'view', view: { phase: 'ready', connection } }) as CoreEvent
+    listener(view('auth-rejected'))
+    listener(view('online'))
+    await vi.advanceTimersByTimeAsync(2_000)
+    await restart
+    expect(f.core.callSignal).not.toHaveBeenCalled()
+    f.controller.dispose()
+  })
+
+  it('never applies queued candidates to a replacement connection', async () => {
+    const f = activeFixture()
+    const first = deferred<void>()
+    const oldAdd = vi.fn(() => first.promise)
+    Object.assign(f.pc, { addIceCandidate: oldAdd })
+    Object.assign(f.controller, { theirCandidates: [{ candidate: 'first' }, { candidate: 'second' }] })
+    const pending = f.controller['applyTheirCandidates'](f.pc as unknown as RTCPeerConnection)
+    const replacement = { addIceCandidate: vi.fn(), getSenders: () => [], close: vi.fn() }
+    Object.assign(f.controller, { pc: replacement })
+    first.resolve()
+    await pending
+    expect(oldAdd).toHaveBeenCalledOnce()
+    expect(replacement.addIceCandidate).not.toHaveBeenCalled()
+    f.controller.dispose()
+  })
+
+  it('stops rejected-session media without sending a call signal', () => {
+    const f = activeFixture()
+    f.controller.rejectAuthentication()
+    expect(f.camera.stop).toHaveBeenCalledOnce()
+    expect(f.pc.close).toHaveBeenCalledOnce()
+    expect(f.core.callSignal).not.toHaveBeenCalled()
+    expect(f.controller.current()).toMatchObject({ phase: 'ended', ended: 'Sign-in rejected' })
+    f.controller.activate()
+    expect(f.controller.busy).toBe(false)
+    f.controller.dispose()
   })
 
   it('stops active capture immediately during deactivation', () => {

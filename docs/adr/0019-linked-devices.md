@@ -97,6 +97,29 @@ Until those commits land, the server drops deleted devices from a send's
 recipients instead of refusing the send (ADR-0017 still refuses existing
 non-members).
 
+### Rejected credentials and local data (2026-11-30)
+
+A socket close and `401 invalid token` do not identify why the token is
+missing. They do not prove device removal or account deletion. On rejection,
+the client closes the unauthenticated socket, stops requests with that token,
+and keeps local keys, messages, and account state. It shows a sign-in failure
+and offers an explicit retry. Restart also tries the saved credential again.
+Only a successful authenticated retry resumes network work. A transient error
+uses the normal reconnect policy unless a previous rejection is unresolved.
+
+The server still revokes a removed device and stops its network access. The
+current protocol gives that device no separate, reliable removal or deletion
+reason. Therefore the client does not automatically erase its local data for
+either case. A successful explicit account-deletion response on this device
+retains the existing local-clear policy; an uncertain response does not.
+Backup restore on a separate browser is an existing recovery option only when a
+backup and recovery key exist. It revokes the other devices and restores only
+the last backup (ADR-0022). It does not preserve newer local-only messages.
+
+This policy does not solve cross-tab storage races. Confirmed destructive clears
+still need the session-aware atomic fence in #206. Snapshot writer ownership
+and revision checks remain #220. No storage migration is introduced here.
+
 ## Consequences
 - The server decides which devices belong to an account. A malicious
   server could add a device to someone's account and read their future

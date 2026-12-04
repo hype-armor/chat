@@ -5,6 +5,7 @@
 // - otherwise the server's on-demand tiles, which it downloads by area the
 //   first time a location there is shared or shown.
 import { PMTiles } from 'pmtiles'
+import { credentialGeneration, withAuthenticatedResponse } from './api'
 
 /** Where the server (nginx) serves an operator's basemap, if there is one. */
 export const BASEMAP_URL = '/tiles/basemap.pmtiles'
@@ -18,8 +19,8 @@ export type MapInfo = { available: false } | { available: true; minZoom: number;
 type Source = { kind: 'basemap'; info: MapInfo } | { kind: 'server'; info: MapInfo } | { kind: 'none'; info: MapInfo }
 
 let archive: PMTiles | undefined
-const prepared = new Set<string>()
-let source: Promise<Source> | undefined
+const prepared = new Map<string, { token: string; generation: number }>()
+let source: { token?: string; generation?: number; promise: Promise<Source> } | undefined
 
 function basemap(): PMTiles {
   archive ??= new PMTiles(new URL(BASEMAP_URL, self.location.href).href)
@@ -27,27 +28,31 @@ function basemap(): PMTiles {
 }
 
 async function find(token: string | undefined): Promise<Source> {
+  const generation = token === undefined ? undefined : credentialGeneration(token)
   try {
     const h = await basemap().getHeader()
     return { kind: 'basemap', info: { available: true, minZoom: h.minZoom, maxZoom: h.maxZoom } }
   } catch {
     archive = undefined
   }
-  if (token) {
-    const res = await fetch('/v1/tiles/info', { headers: { authorization: `Bearer ${token}` } }).catch(() => undefined)
-    const body = res?.ok ? ((await res.json()) as { on_demand: boolean; max_zoom: number }) : undefined
-    if (body?.on_demand) return { kind: 'server', info: { available: true, minZoom: 0, maxZoom: body.max_zoom } }
+  if (token && credentialGeneration(token) === generation) {
+    const body = await withAuthenticatedResponse('/v1/tiles/info', token, { headers: { authorization: `Bearer ${token}` } }, async (res) =>
+      res.ok ? (await res.json()) as { on_demand: boolean; max_zoom: number } : undefined).catch(() => undefined)
+    if (credentialGeneration(token) === generation && body?.on_demand) return { kind: 'server', info: { available: true, minZoom: 0, maxZoom: body.max_zoom } }
   }
   return { kind: 'none', info: { available: false } }
 }
 
 function current(token: string | undefined): Promise<Source> {
-  source ??= find(token).then((s) => {
-    // Nothing yet: look again next time (a file may be added later).
-    if (s.kind === 'none') source = undefined
+  const generation = token === undefined ? undefined : credentialGeneration(token)
+  if (source && source.token === token && source.generation === generation) return source.promise
+  const next: NonNullable<typeof source> = { token, generation, promise: find(token).then((s) => {
+    // A stale discovery must not clear or replace a newer credential's probe.
+    if (s.kind === 'none' && source === next) source = undefined
     return s
-  })
-  return source
+  }) }
+  source = next
+  return next.promise
 }
 
 /** Whether maps can be drawn here, and their zoom range. */
@@ -57,6 +62,7 @@ export async function mapInfo(token?: string): Promise<MapInfo> {
 
 /** One vector tile, decompressed, or undefined where the map has none. */
 export async function tile(z: number, x: number, y: number, token?: string): Promise<Uint8Array | undefined> {
+  const generation = token === undefined ? undefined : credentialGeneration(token)
   const s = await current(token)
   if (s.kind === 'basemap') {
     const data = await basemap().getZxy(z, x, y)
@@ -65,12 +71,16 @@ export async function tile(z: number, x: number, y: number, token?: string): Pro
   if (s.kind !== 'server' || !token) return undefined
   const until = Date.now() + AREA_WAIT_MS
   for (;;) {
-    const res = await fetch(`/v1/tiles/${z}/${x}/${y}`, { headers: { authorization: `Bearer ${token}` } })
-    if (res.status === 200) return new Uint8Array(await res.arrayBuffer())
+    if (credentialGeneration(token) !== generation) return undefined
+    const result = await withAuthenticatedResponse(`/v1/tiles/${z}/${x}/${y}`, token, { headers: { authorization: `Bearer ${token}` } }, async (res) => ({
+      status: res.status, after: Number(res.headers.get('retry-after') ?? '3'),
+      data: res.status === 200 ? new Uint8Array(await res.arrayBuffer()) : undefined,
+    }))
+    if (credentialGeneration(token) !== generation) return undefined
+    if (result.status === 200) return result.data
     // The area is downloading: wait and ask again.
-    if (res.status !== 202 || Date.now() > until) return undefined
-    const after = Number(res.headers.get('retry-after') ?? '3')
-    await new Promise((r) => setTimeout(r, Math.min(10, Math.max(1, after)) * 1000))
+    if (result.status !== 202 || Date.now() > until) return undefined
+    await new Promise((r) => setTimeout(r, Math.min(10, Math.max(1, result.after)) * 1000))
   }
 }
 
@@ -89,14 +99,21 @@ export function tileAt(latitude: number, longitude: number, z: number): { x: num
  * with on-demand tiles; never waits.
  */
 export function prepareArea(latitude: number, longitude: number, token: string | undefined) {
+  if (!token) return
   const { x, y } = tileAt(latitude, longitude, AREA_ZOOM)
-  // Once per area: live locations would otherwise ask on every move.
-  if (prepared.has(`${x}/${y}`)) return
-  prepared.add(`${x}/${y}`)
+  const key = `${x}/${y}`
+  const generation = credentialGeneration(token)
+  const alreadyPrepared = () => { const entry = prepared.get(key); return entry?.token === token && entry.generation === generation }
+  // Once per area and credential: live locations otherwise ask on every move.
+  if (alreadyPrepared()) return
   void current(token).then((s) => {
-    if (s.kind !== 'server' || !token) return
-    void fetch(`/v1/tiles/${AREA_ZOOM}/${x}/${y}`, { headers: { authorization: `Bearer ${token}` } }).catch(() => undefined)
-  })
+    if (s.kind !== 'server' || credentialGeneration(token) !== generation || alreadyPrepared()) return
+    const entry = { token, generation }
+    prepared.set(key, entry)
+    void withAuthenticatedResponse(`/v1/tiles/${AREA_ZOOM}/${x}/${y}`, token, { headers: { authorization: `Bearer ${token}` } }, async (res) => res.ok).then((accepted) => {
+      if ((!accepted || credentialGeneration(token) !== generation) && prepared.get(key) === entry) prepared.delete(key)
+    }, () => { if (prepared.get(key) === entry) prepared.delete(key) })
+  }).catch(() => undefined)
 }
 
 /** A location from a message, if its numbers make sense. */

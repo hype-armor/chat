@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine } from './engine'
-import { api } from './api'
+import { acceptCredential, api, CredentialRejectedError } from './api'
 import { BACKUP_SETUP_INTENT } from './storage'
 
 // No MLS operations execute in these tests. Backup sealing uses real WebCrypto.
@@ -29,7 +29,11 @@ function relay() {
   }
 }
 
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  acceptCredential('synthetic')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 describe('account backup setup guard', () => {
   it('does not register, upload or persist a key before confirmation, including after cancel', async () => {
@@ -148,6 +152,35 @@ describe('account backup setup guard', () => {
     expect(reloaded.activateBackup).not.toHaveBeenCalled()
     expect(legacy).not.toHaveBeenCalled()
     expect(reloaded.engine['state'].backup).toBeUndefined()
+  })
+
+  it.each(['/v1/backup/setup', '/v1/backup/first'] as const)('keeps setup intent when authentication is rejected during %s', async (interruptedPath) => {
+    const { engine, records, activateBackup, clear } = linkedDevice()
+    vi.spyOn(api, 'backupStatus').mockResolvedValue({ configured: false, snapshot_recorded: false })
+    let finish!: (response: Response) => void
+    const fetch = vi.fn(async (path: string, _init?: RequestInit) => path === interruptedPath
+      ? new Promise<Response>((resolve) => { finish = resolve })
+      : new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    const key = await engine.setupBackup()
+    const pending = engine.confirmBackupSetup(key)
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    const intent = records.get(BACKUP_SETUP_INTENT)
+    expect(intent).toEqual([{ accountId: '11'.repeat(16), deviceId: '22'.repeat(16), verifier: expect.any(String) }])
+    engine['onFrame']({ kind: 'error', requestId: 17, errorCode: 401 } as Parameters<Engine['onFrame']>[0], () => true, 17)
+    expect(fetch.mock.calls.at(-1)?.[1]?.signal?.aborted).toBe(true)
+    finish(new Response(null, { status: 204 }))
+    await expect(pending).rejects.toBeInstanceOf(CredentialRejectedError)
+    expect(engine['connection']).toBe('auth-rejected')
+    expect(engine['account']?.token).toBe('synthetic')
+    expect(engine['state'].backup).toBeUndefined()
+    expect(clear).not.toHaveBeenCalled()
+    expect(activateBackup).not.toHaveBeenCalled()
+    expect(records.get(BACKUP_SETUP_INTENT)).toEqual(intent)
+    const calls = fetch.mock.calls.length
+    await expect(engine.resumeBackupSetup(key)).rejects.toBeInstanceOf(CredentialRejectedError)
+    expect(fetch).toHaveBeenCalledTimes(calls)
+    expect(records.get(BACKUP_SETUP_INTENT)).toEqual(intent)
   })
 
   it('keeps backup inactive when the local transaction aborts after confirmed upload', async () => {

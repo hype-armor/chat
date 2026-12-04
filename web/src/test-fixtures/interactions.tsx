@@ -100,6 +100,7 @@ const receive = (data: { type: string; message?: ChatMessage; active?: boolean; 
 }
 channel.onmessage = ({ data }) => receive(data)
 const core = {
+  retryAuthentication: async () => { view.connection = 'auth-retrying'; renderFixture() },
   subscribe: (listener: (event: unknown) => void) => { subscribers.add(listener); return () => subscribers.delete(listener) },
   messages: async (id: string) => {
     qualityActivity.historyLoads++
@@ -385,7 +386,7 @@ Object.assign(window, {
         file: { name: filename, mime: 'text/plain', size: 19 } })
       refresh()
     },
-    connection(value: 'online' | 'offline' | 'connecting') { view.connection = value; renderFixture() },
+    connection(value: 'online' | 'offline' | 'connecting' | 'auth-rejected' | 'auth-retrying') { view.connection = value; renderFixture() },
     incomingCall(group: boolean) {
       emit({ type: 'call', signal: {
         conversationId: 'chat', callId: crypto.randomUUID().replaceAll('-', ''),
