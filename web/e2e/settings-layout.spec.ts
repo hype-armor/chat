@@ -21,26 +21,30 @@ async function expectChoicesFit(panel: Locator, count: number) {
   for (const choice of await choices.all()) {
     const input = choice.locator('input')
     await expect(input).toBeVisible()
-    const control = (await input.boundingBox())!
-    expect(control.width).toBeGreaterThan(0)
-    expect(control.width).toBeLessThanOrEqual(24)
-    const lines = await choice.evaluate((el) => {
+    // Sample relative geometry together. The panel can scroll or reflow between Playwright calls.
+    const { control, lines, labelRight } = await choice.evaluate((el) => {
+      const input = el.querySelector('input')
+      if (!el.isConnected || !input) throw new Error('Expected a connected choice with an input')
+      const { width, height, right, top } = input.getBoundingClientRect()
       const range = el.ownerDocument.createRange()
-      return [...el.childNodes].filter((node) => node.nodeType === 3 && node.textContent?.trim()).flatMap((node) => {
+      const lines = [...el.childNodes].filter((node) => node.nodeType === 3 && node.textContent?.trim()).flatMap((node) => {
         range.selectNodeContents(node)
         return [...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => ({
           left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom,
         }))
       })
+      return { control: { width, height, right, top }, lines, labelRight: el.getBoundingClientRect().right }
     })
+    expect(control.width).toBeGreaterThan(0)
+    expect(control.width).toBeLessThanOrEqual(24)
+    expect(control.height).toBeGreaterThan(0)
     expect(lines.length).toBeGreaterThan(0)
-    const label = (await choice.boundingBox())!
     for (const line of lines) {
-      expect(line.left).toBeGreaterThanOrEqual(control.x + control.width)
-      expect(line.right).toBeLessThanOrEqual(label.x + label.width + 1)
+      expect(line.left).toBeGreaterThanOrEqual(control.right)
+      expect(line.right).toBeLessThanOrEqual(labelRight + 1)
     }
-    expect(control.y).toBeGreaterThanOrEqual(lines[0].top - 1)
-    expect(control.y).toBeLessThan(lines[0].bottom)
+    expect(control.top).toBeGreaterThanOrEqual(lines[0].top - 1)
+    expect(control.top).toBeLessThan(lines[0].bottom)
   }
 }
 

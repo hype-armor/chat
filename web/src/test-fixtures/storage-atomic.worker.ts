@@ -1,4 +1,4 @@
-import { SecureStore } from '../core/storage'
+import { BACKUP_SETUP_INTENT, SecureStore } from '../core/storage'
 
 self.onmessage = async () => {
   try {
@@ -89,6 +89,41 @@ self.onmessage = async () => {
       kv: new TextDecoder().decode(await reopened.getBytes('record')),
       file: await (await reopened.getFile('attachment'))?.text(),
     }
-    self.postMessage({ crossReads, serializedKey, invalid, initial, statuses: contenders.map(result => result.status), rejected, winner, abortInjected, abortError, afterAbort, completedOnReturn, durable })
+    // A late session end aborts the activation after a native app write
+    // succeeds. The pending intent must still exist after a new open.
+    const intent = { verifier: 'synthetic' }
+    await first.putJson(BACKUP_SETUP_INTENT, intent)
+    await first.putJson('app', { before: true })
+    const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
+    const operation = new AbortController()
+    let activationAbortInjected = false
+    IDBObjectStore.prototype.put = function (...args: Parameters<IDBObjectStore['put']>) {
+      const req = originalPut.apply(this, args)
+      if (this.name === 'kv' && args[1] === 'app') {
+        req.addEventListener('success', () => { activationAbortInjected = true; operation.abort() }, { once: true })
+      }
+      return req
+    }
+    const app = bytes(JSON.stringify({ backup: { lastAt: 42 } }))
+    let activationRejected = false
+    try { await first.activateBackup(bytes('core'), app, key, operation.signal) }
+    catch { activationRejected = true }
+    finally { IDBObjectStore.prototype.put = originalPut }
+    const afterActivationAbort = await SecureStore.open()
+    const activationRollback = {
+      app: await afterActivationAbort.getJson('app'),
+      intent: await afterActivationAbort.getJson(BACKUP_SETUP_INTENT),
+      hasKey: !!(await afterActivationAbort.getKey('backup')),
+      hasCore: !!(await afterActivationAbort.getBytes('core')),
+    }
+    await second.activateBackup(bytes('core'), app, key, new AbortController().signal)
+    const afterActivationCommit = await SecureStore.open()
+    const activationDurable = {
+      app: await afterActivationCommit.getJson('app'),
+      hasIntent: !!(await afterActivationCommit.getJson(BACKUP_SETUP_INTENT)),
+      hasNonExtractableKey: (await afterActivationCommit.getKey('backup'))?.extractable === false,
+      core: new TextDecoder().decode(await afterActivationCommit.getBytes('core')),
+    }
+    self.postMessage({ crossReads, serializedKey, invalid, initial, statuses: contenders.map(result => result.status), rejected, winner, abortInjected, abortError, afterAbort, completedOnReturn, durable, activationAbortInjected, activationRejected, activationRollback, activationDurable })
   } catch (error) { self.postMessage({ error: String(error) }) }
 }

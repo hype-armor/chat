@@ -344,7 +344,12 @@ export type CoreRequest =
   | { type: 'acceptRequest'; conversationId: string }
   | { type: 'deleteAccount'; username: string }
   | { type: 'renameUsername'; username: string }
+  | { type: 'backupStatus' }
   | { type: 'setupBackup' }
+  | { type: 'confirmBackupSetup'; key: string }
+  | { type: 'cancelBackupSetup'; key: string }
+  | { type: 'resumeBackupSetup'; key: string }
+  | { type: 'backupSetupPending' }
   | { type: 'backupNow' }
   | { type: 'turnOffBackup' }
   | { type: 'restore'; username: string; recoveryKey: string }
@@ -394,6 +399,8 @@ export type CoreResponseBody =
   | { type: 'invite'; offer: InviteOffer }
   | { type: 'rejoinCode'; code: RejoinCode }
   | { type: 'recoveryKey'; key: string }
+  | { type: 'backupStatus'; configured: boolean; snapshot_recorded: boolean }
+  | { type: 'backupSetupPending'; pending: boolean }
   | { type: 'storageUsage'; usage: StorageUsage }
   | { type: 'devices'; devices: DeviceInfo[] }
   | { type: 'qr'; text?: string }

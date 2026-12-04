@@ -137,7 +137,7 @@ import {
 import { type MediaTransformOptions, frameTransform } from './media'
 import { CALL_KINDS, type CallEnd, type CallRecord, GIVE_UP_MS, STALE_OFFER_MS, callNotice, isMissedCallNotice, safeSignalText } from './calls'
 import { acceptsGroupInfo, designatedCommitter, isGroupView, parseAdmins } from './roles'
-import { SecureStore } from './storage'
+import { BACKUP_SETUP_INTENT, SecureStore } from './storage'
 import { TypingClock, TypingLeases, TYPING_REFRESH_MS, TYPING_TTL_MS } from './typing'
 import { buildReplyLookup, hashHex, replyPreview, validContentHash, validReplyId } from './replies'
 
@@ -417,6 +417,9 @@ type BackupPayload = {
   messages: Record<string, StoredMessage[]>
 }
 
+type BackupSetupIntent = { accountId: string; deviceId: string; verifier: string }
+const MAX_BACKUP_SETUP_INTENTS = 16
+
 const emptyState = (): State => ({
   conversations: {},
   names: {},
@@ -498,6 +501,8 @@ export class Engine {
   private backupDirty = false
   private backupGeneration = 0
   private backupTimer?: ReturnType<typeof setInterval>
+  private backupOffer?: { key: string; session: ReturnType<Engine['deletionSession']> }
+  private backupSetupOperation?: AbortController
   private keyCheckTimer?: ReturnType<typeof setInterval>
   private memberCheckTimer?: ReturnType<typeof setInterval>
   /** Pending own-device reconciliation (see `syncOwnDevices`). */
@@ -948,29 +953,165 @@ export class Engine {
 
   // ---- backup and restore (ADR-0022) -----------------------------------------
 
-  /** Turns backups on with a new recovery key; returns it, to show once. */
-  async setupBackup(): Promise<string> {
+  /** Checks the account configuration in the worker, not the UI. */
+  async backupStatus(): Promise<{ configured: boolean; snapshot_recorded: boolean }> {
+    const session = this.deletionSession()
     const { account } = this.ready()
-    const recovery = newRecoveryKey()
-    const keys = await deriveBackupKeys(recovery)
-    await api.setBackupKey(account.token, toBase64(await sha256(keys.auth)))
-    await this.store.putKey('backup', keys.encryption)
-    await this.exclusive(async () => {
-      this.state.backup = {}
-      await this.persist()
-    })
-    await this.backupNow()
-    return formatRecoveryKey(recovery)
+    const status = await api.backupStatus(account.token)
+    this.assertDeletionSession(session)
+    if (typeof status?.configured !== 'boolean' || typeof status.snapshot_recorded !== 'boolean' || (!status.configured && status.snapshot_recorded)) {
+      throw new Error('Cannot verify account backup status')
+    }
+    return { configured: status.configured, snapshot_recorded: status.snapshot_recorded }
+  }
+
+  private requireBackupSetup() {
+    if (!this.options.exclusiveStorage) throw new Error('Backup setup needs a browser that can lock this device’s storage.')
+    if (this.state.backup || this.backupSetupOperation) throw new Error('Backup is already active or setup is in progress on this device.')
+  }
+
+  /** Generate only. Do not register or write a key before the user saves it. */
+  async setupBackup(): Promise<string> {
+    const session = this.deletionSession()
+    this.requireBackupSetup()
+    const status = await this.backupStatus()
+    this.assertDeletionSession(session)
+    this.requireBackupSetup()
+    if (status.configured) throw new Error('This account already has a backup key. This device cannot replace it.')
+    const key = formatRecoveryKey(newRecoveryKey())
+    this.backupOffer = { key, session }
+    return key
+  }
+
+  cancelBackupSetup(key: string) {
+    if (this.backupOffer?.key === key) this.backupOffer = undefined
+  }
+
+  async confirmBackupSetup(key: string) {
+    const offer = this.backupOffer
+    if (!offer || offer.key !== key) throw new Error('This setup offer has ended. Start backup setup again.')
+    this.assertDeletionSession(offer.session)
+    this.backupOffer = undefined
+    await this.finishBackupSetup(key, true)
+  }
+
+  async backupSetupPending(): Promise<boolean> {
+    const session = this.deletionSession()
+    const { account } = this.ready()
+    if (!this.options.exclusiveStorage || this.state.backup) return false
+    const intents = await this.backupSetupIntents(account)
+    this.assertDeletionSession(session)
+    return intents.length > 0
+  }
+
+  private async backupSetupIntents(account: Account): Promise<BackupSetupIntent[]> {
+    const intents = await this.store.getJson<BackupSetupIntent[]>(BACKUP_SETUP_INTENT)
+    return (intents ?? []).filter((intent) => intent.accountId === account.accountId && intent.deviceId === account.deviceId)
+  }
+
+  async resumeBackupSetup(key: string) {
+    await this.finishBackupSetup(key, false)
+  }
+
+  private async finishBackupSetup(text: string, create: boolean) {
+    this.requireBackupSetup()
+    const session = this.deletionSession()
+    const { account } = this.ready()
+    const recovery = parseRecoveryKey(text)
+    if (!recovery) throw new Error('Enter the recovery key you saved for this setup.')
+    const operation = new AbortController()
+    this.backupSetupOperation = operation
+    const current = () => {
+      this.assertDeletionSession(session)
+      operation.signal.throwIfAborted()
+      if (this.backupSetupOperation !== operation || this.state.backup) throw new Error('This backup setup has ended.')
+    }
+    try {
+      const keys = await deriveBackupKeys(recovery)
+      const verifier = toBase64(await sha256(keys.auth))
+      const identity = { accountId: account.accountId, deviceId: account.deviceId }
+      await this.exclusive(async () => {
+        current()
+        const intents = await this.backupSetupIntents(account)
+        current()
+        if (create) {
+          // Keep older confirmed verifiers. An earlier create may still
+          // commit after the UI sees an unconfigured account and starts over.
+          if (intents.length >= MAX_BACKUP_SETUP_INTENTS) {
+            throw new Error('Too many unresolved backup setups. Keep your saved recovery keys. This device will not register another key.')
+          }
+          await this.store.putJson(BACKUP_SETUP_INTENT, [...intents, { ...identity, verifier } satisfies BackupSetupIntent])
+        } else if (!intents.some((intent) => intent.verifier === verifier)) {
+          throw new Error('Enter a saved recovery key for a setup started on this device.')
+        }
+        current()
+      })
+      current()
+      if (create) {
+        await api.createBackupKey(account.token, verifier, operation.signal)
+        current()
+      }
+      const generation = this.deletionGeneration
+      const { payload, backupGeneration } = await this.exclusive(async () => {
+        current()
+        return this.captureBackup(account)
+      })
+      const sealed = await sealBackup(keys.encryption, payload)
+      current()
+      if (generation !== this.deletionGeneration) throw new Error('History changed during setup. Resume with your saved key.')
+      await api.uploadFirstBackup(account.token, verifier, sealed, operation.signal)
+      current()
+      await this.exclusive(async () => {
+        current()
+        const backup = { lastAt: payload.createdAt }
+        await this.persist(false, { key: keys.encryption, backup, signal: operation.signal })
+        current()
+        this.state.backup = backup
+        this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
+      })
+      this.assertDeletionSession(session)
+      this.emitView()
+    } finally {
+      if (this.backupSetupOperation === operation) this.backupSetupOperation = undefined
+    }
   }
 
   async turnOffBackup() {
+    if (this.backupSetupOperation || !this.state.backup) throw new Error('This device has no active backup to turn off.')
+    const session = this.deletionSession()
     await api.deleteBackup(this.ready().account.token)
-    await this.store.putKey('backup', undefined)
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      await this.store.putKey('backup', undefined)
+      this.assertDeletionSession(session)
       this.state.backup = undefined
       await this.persist()
     })
+    this.assertDeletionSession(session)
     this.emitView()
+  }
+
+  /** Capture owned data under the mutation lock before sealing it. */
+  private async captureBackup(account: Account) {
+    const backupGeneration = this.backupGeneration
+    const messages: Record<string, StoredMessage[]> = {}
+    const conversations: State['conversations'] = {}
+    for (const c of Object.values(this.state.conversations)) {
+      if (c.self || (!c.channelParentId && awaitingChannelBinding(c))) continue
+      conversations[c.id] = c
+      messages[c.id] = await this.stored(c.id)
+    }
+    const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
+    const payload = structuredClone({
+      version: 1,
+      deletions: await this.readDeletions(),
+      createdAt: Date.now(),
+      displayName: account.displayName,
+      avatar: account.avatar,
+      state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
+      messages,
+    } satisfies BackupPayload)
+    return { payload, backupGeneration }
   }
 
   /** Encrypts this device's history and uploads it. */
@@ -983,25 +1124,7 @@ export class Engine {
     if (!key || !this.state.backup) return
     const { payload, backupGeneration } = await this.exclusive(async () => {
       this.assertDeletionSession(session)
-      const backupGeneration = this.backupGeneration
-      const messages: Record<string, StoredMessage[]> = {}
-      const conversations: State['conversations'] = {}
-      for (const c of Object.values(this.state.conversations)) {
-        if (c.self || (!c.channelParentId && awaitingChannelBinding(c))) continue
-        conversations[c.id] = c
-        messages[c.id] = await this.stored(c.id)
-      }
-      const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
-      const payload = structuredClone({
-        version: 1,
-        deletions: await this.readDeletions(),
-        createdAt: Date.now(),
-        displayName: account.displayName,
-        avatar: account.avatar,
-        state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
-        messages,
-      } satisfies BackupPayload)
-      return { payload, backupGeneration }
+      return this.captureBackup(account)
     })
     const sealed = await sealBackup(key, payload)
     this.assertDeletionSession(session)
@@ -1368,6 +1491,9 @@ export class Engine {
   /** Called when the server no longer knows this device (it was removed). */
   private async signOut(notice: string) {
     this.rejoinRequest = undefined
+    this.backupOffer = undefined
+    this.backupSetupOperation?.abort()
+    this.backupSetupOperation = undefined
     // Invalidate queued RPCs and transport now, then clear after an in-flight write ends.
     this.endingSession = true
     this.draftEpoch++
@@ -6933,7 +7059,7 @@ export class Engine {
     }, BACKUP_INTERVAL_MS)
   }
 
-  private async persist(markBackupDirty = true) {
+  private async persist(markBackupDirty = true, activation?: { key: CryptoKey; backup: NonNullable<State['backup']>; signal: AbortSignal }) {
     if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
     if (markBackupDirty) this.markBackupDirty()
     this.state.seen = this.recent.toJSON()
@@ -6943,8 +7069,9 @@ export class Engine {
     this.state.localityTimeFloor = Math.floor(this.localityClock.now())
     // Capture both values before encryption yields.
     const core = this.core!.snapshot()
-    const app = new TextEncoder().encode(JSON.stringify(this.state))
-    await this.store.putBatch([['core', core], ['app', app]])
+    const app = new TextEncoder().encode(JSON.stringify(activation ? { ...this.state, backup: activation.backup } : this.state))
+    if (activation) await this.store.activateBackup(core, app, activation.key, activation.signal)
+    else await this.store.putBatch([['core', core], ['app', app]])
     this.pendingTopicViews.clear()
     this.acceptingMeDeletionSync.clear()
     for (const [conversationId, draft] of this.draftChanges) this.emit({ type: 'draft', conversationId, draft })

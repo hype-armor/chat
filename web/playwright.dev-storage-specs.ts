@@ -5,4 +5,5 @@ export const devStorageSpecs = [
   'delivery-store.fixture.spec.ts',
   'departed-group-delivery.fixture.spec.ts',
   'storage-atomic.fixture.spec.ts',
+  'backup-status.fixture.spec.ts',
 ]

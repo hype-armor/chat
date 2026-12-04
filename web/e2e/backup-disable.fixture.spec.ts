@@ -49,7 +49,7 @@ test('cancel keeps the recovery copy and only confirmed turn-off reaches the wor
 
   await confirmTurnOff(page, turnOff, true)
   await page.evaluate(() => window.backupDisableFixture.settle(true))
-  await expect(summary).toContainText('Off')
+  await expect(summary).toContainText('Account backup off')
   await expect(page.getByRole('button', { name: 'Turn on backup' })).toBeVisible()
   await expect(summary).toBeFocused()
   expect(await page.evaluate(() => window.backupDisableFixture.calls())).toBe(2)
