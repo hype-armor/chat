@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { measure, rate } from './quality'
+import { measure, poorConnectionWarning, rate } from './quality'
 
 describe('call quality', () => {
   it('rates loss and latency', () => {
@@ -17,5 +17,15 @@ describe('call quality', () => {
       ['d', { type: 'candidate-pair', nominated: false, currentRoundTripTime: 3 }],
     ]) as unknown as RTCStatsReport
     expect(measure(report)).toEqual({ loss: 0.1, rttMs: 250 })
+  })
+})
+
+describe('poor connection warning', () => {
+  it('claims less video only while video is being sent', () => {
+    // Call.tsx passes call.video && !call.cameraOff, so a voice call and a video
+    // call with the camera off both read the plain warning.
+    expect(poorConnectionWarning(true)).toBe('Poor connection: sending less video')
+    expect(poorConnectionWarning(false)).toBe('Poor connection')
+    expect(poorConnectionWarning(false)).not.toContain('video')
   })
 })

@@ -15,6 +15,11 @@ export function rate(loss: number | undefined, rttMs: number | undefined): Quali
   return 'good'
 }
 
+/** The warning for a poor connection. Only claim video when video is leaving this device. */
+export function poorConnectionWarning(sendingVideo: boolean): string {
+  return sendingVideo ? 'Poor connection: sending less video' : 'Poor connection'
+}
+
 /** Loss and round-trip time from a peer connection's stats report. */
 export function measure(report: RTCStatsReport): { loss?: number; rttMs?: number } {
   let loss: number | undefined

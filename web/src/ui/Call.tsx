@@ -5,6 +5,7 @@ import { formatCallDuration } from '../core/calls'
 import { Avatar } from './Avatar'
 import { Menu } from './Menu'
 import type { CallController, CallState } from './calls'
+import { poorConnectionWarning } from './quality'
 
 export function useCall(calls: CallController): CallState | undefined {
   return useSyncExternalStore(
@@ -141,7 +142,7 @@ export function CallScreen({ calls }: { calls: CallController }) {
         <span className="small muted">End-to-end encrypted</span>
         {call.phase === 'active' && call.quality === 'poor' && (
           <span className="small" role="note">
-            Poor connection: sending less video
+            {poorConnectionWarning(call.video && !call.cameraOff)}
           </span>
         )}
       </div>
