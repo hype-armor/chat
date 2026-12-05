@@ -157,6 +157,8 @@ for (const width of [320, 390, 1280]) {
     const download = card.getByRole('button', { name: 'Download', exact: true })
     await download.click()
     await expect(card.getByRole('alert')).toContainText('Fixture attachment is temporarily unavailable')
+    // The refused range reported 50% before it failed; no request is active now.
+    await expect(card.getByTestId('transfer-progress')).toHaveCount(0)
     await expect(download).toBeEnabled()
     await fixtureAction(page, 'failAttachment', 0)
     const downloaded = page.waitForEvent('download')
