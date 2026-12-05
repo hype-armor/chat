@@ -327,6 +327,155 @@ describe('group call capture lifecycle', () => {
     controller.dispose()
   })
 
+  it('counts the cameras when the call becomes active', async () => {
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: vi.fn(async () => [{ kind: 'videoinput', deviceId: 'front' }]) },
+    })
+    const { controller } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    await settle()
+    expect(controller.current()?.cameras).toBe(1)
+    controller.dispose()
+  })
+
+  it('says when the other camera is gone instead of switching silently', async () => {
+    const { controller, room } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: vi.fn(async () => [{ kind: 'videoinput', deviceId: 'front' }]) },
+    })
+    await controller.switchCamera()
+    expect(room.switchActiveDevice).not.toHaveBeenCalled()
+    expect(controller.current()?.cameras).toBe(1)
+    expect(controller.current()?.notice).toBe('No other camera is available right now')
+    controller.dispose()
+  })
+
+  it('switches once to the other camera and clears an earlier notice', async () => {
+    const { controller, room } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    const lists = [[{ kind: 'videoinput', deviceId: 'front' }], [
+      { kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' },
+    ]]
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: vi.fn(async () => lists.shift() ?? []) },
+    })
+    await controller.switchCamera()
+    expect(controller.current()?.notice).toBe('No other camera is available right now')
+    await controller.switchCamera()
+    expect(room.switchActiveDevice).toHaveBeenCalledTimes(1)
+    expect(room.switchActiveDevice).toHaveBeenCalledWith('videoinput', 'back')
+    expect(controller.current()?.cameras).toBe(2)
+    expect(controller.current()?.notice).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('recounts when the device list changes and stops watching after the call', async () => {
+    const mediaDevices = {
+      enumerateDevices: vi.fn(async () => [{ kind: 'videoinput', deviceId: 'front' }]),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('navigator', { mediaDevices })
+    const { controller } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    await settle()
+    expect(controller.current()?.cameras).toBe(1)
+    const handler = mediaDevices.addEventListener.mock.calls.find(([name]) => name === 'devicechange')?.[1]
+    expect(handler).toBeTypeOf('function')
+    mediaDevices.enumerateDevices.mockImplementation(async () => [
+      { kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' },
+    ])
+    handler()
+    await settle()
+    expect(controller.current()?.cameras).toBe(2)
+    await controller.leave()
+    expect(mediaDevices.removeEventListener).toHaveBeenCalledWith('devicechange', handler)
+    controller.dispose()
+  })
+
+  it('watches the device list when a voice call turns its camera on', async () => {
+    const mediaDevices = {
+      enumerateDevices: vi.fn(async () => [{ kind: 'videoinput', deviceId: 'front' }]),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('navigator', { mediaDevices })
+    const { controller } = fixture()
+    await controller.join('chat', 'call', 'Group', false)
+    await settle()
+    expect(mediaDevices.addEventListener).not.toHaveBeenCalled()
+    await controller.toggleCamera()
+    await settle()
+    const handler = mediaDevices.addEventListener.mock.calls.find(([name]) => name === 'devicechange')?.[1]
+    expect(handler).toBeTypeOf('function')
+    expect(controller.current()?.cameras).toBe(1)
+    mediaDevices.enumerateDevices.mockImplementation(async () => [
+      { kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' },
+    ])
+    handler()
+    await settle()
+    expect(controller.current()?.cameras).toBe(2)
+    await controller.leave()
+    expect(mediaDevices.removeEventListener).toHaveBeenCalledWith('devicechange', handler)
+    controller.dispose()
+  })
+
+  it('applies only the newest camera count when device lists resolve out of order', async () => {
+    const lists: { resolve: (value: MediaDeviceInfo[]) => void }[] = []
+    const mediaDevices = {
+      enumerateDevices: vi.fn(() => new Promise<MediaDeviceInfo[]>((resolve) => { lists.push({ resolve }) })),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('navigator', { mediaDevices })
+    const { controller } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    // The activation count is the first pending list; resolve it with two cameras.
+    expect(lists).toHaveLength(1)
+    lists[0].resolve([{ kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' }] as MediaDeviceInfo[])
+    await settle()
+    expect(controller.current()?.cameras).toBe(2)
+    const handler = mediaDevices.addEventListener.mock.calls.find(([name]) => name === 'devicechange')?.[1]
+    handler()
+    handler()
+    expect(lists).toHaveLength(3)
+    // The newer count finishes first, then the older one; the older must not win.
+    lists[2].resolve([{ kind: 'videoinput', deviceId: 'front' }] as MediaDeviceInfo[])
+    await settle()
+    expect(controller.current()?.cameras).toBe(1)
+    lists[1].resolve([{ kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' }] as MediaDeviceInfo[])
+    await settle()
+    expect(controller.current()?.cameras).toBe(1)
+    controller.dispose()
+  })
+
+  it('does not end the call when the browser refuses to list cameras', async () => {
+    const { controller } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: vi.fn(async () => { throw new Error('no list') }) },
+    })
+    await controller.switchCamera()
+    expect(controller.current()?.phase).toBe('active')
+    expect(controller.current()?.notice).toBeUndefined()
+    controller.dispose()
+  })
+
+  it('keeps the switch item away when the camera is off', async () => {
+    const { controller, room } = fixture()
+    await controller.join('chat', 'call', 'Group', true)
+    vi.stubGlobal('navigator', {
+      mediaDevices: { enumerateDevices: vi.fn(async () => [{ kind: 'videoinput', deviceId: 'front' }, { kind: 'videoinput', deviceId: 'back' }]) },
+    })
+    await controller.toggleCamera()
+    room.switchActiveDevice.mockClear()
+    await controller.switchCamera()
+    expect(room.switchActiveDevice).not.toHaveBeenCalled()
+    expect(controller.current()?.cameraOff).toBe(true)
+    controller.dispose()
+  })
+
   it('keeps the encrypted-media capability guard before token loading and capture', async () => {
     const { controller, core } = fixture()
     vi.mocked(canEncryptCalls).mockReturnValue(false)
