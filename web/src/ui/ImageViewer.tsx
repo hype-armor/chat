@@ -19,11 +19,13 @@ function useObjectUrl(blob: Blob | undefined) {
   return resource?.blob === blob ? resource?.url : undefined
 }
 
-export function ImageViewer({ src, name, busy, error, onRetry, onClose }: {
+export function ImageViewer({ src, name, busy, error, progress, onRetry, onClose }: {
   src?: string
   name: string
   busy: boolean
   error?: string
+  /** The transfer's fraction, when the worker reports it. */
+  progress?: number
   onRetry: () => void
   onClose: () => void
 }) {
@@ -117,8 +119,13 @@ export function ImageViewer({ src, name, busy, error, onRetry, onClose }: {
         <span>{name}</span>
         <button ref={close} type="button" onClick={onClose} aria-label="Close image">Close</button>
       </header>
+      {/* Outside the busy region: assistive technology can defer updates inside it. */}
+      {busy && (
+        <p role="status" className="image-viewer-status">
+          Opening image…{progress !== undefined ? ` ${Math.floor(progress * 100)}%` : ''}
+        </p>
+      )}
       <div className="image-viewer-content" aria-busy={busy}>
-        {busy && <p role="status">Opening image…</p>}
         {error ? (
           <div className="image-viewer-error">
             <p role="alert">{error}</p>
@@ -158,6 +165,8 @@ function PhotoAttachment({ core, conversationId, messageId, file, sending }: Par
   const fullUrl = useObjectUrl(full)
   const pending = useRef<Promise<Blob | undefined> | undefined>(undefined)
   const generation = useRef(0)
+  /** The last attempt failed, so the next one is a retry with a fresh transfer. */
+  const failed = useRef(false)
   const saveUrls = useRef(new Map<string, ReturnType<typeof setTimeout>>())
 
   useEffect(() => {
@@ -185,12 +194,19 @@ function PhotoAttachment({ core, conversationId, messageId, file, sending }: Par
     const ticket = generation.current
     setBusy(true)
     setError(undefined)
+    // Only a retry after a failure starts a new transfer. A transfer already running
+    // keeps its percentage when the viewer opens during it.
+    if (failed.current) setProgress(undefined)
+    failed.current = false
     const request = core.openAttachment(conversationId, messageId).then((blob) => {
       if (ticket !== generation.current) return undefined
       setFull(blob)
       return blob
     }).catch((reason: unknown) => {
-      if (ticket === generation.current) setError(reason instanceof Error ? reason.message : String(reason))
+      if (ticket === generation.current) {
+        failed.current = true
+        setError(reason instanceof Error ? reason.message : String(reason))
+      }
       return undefined
     }).finally(() => {
       if (ticket === generation.current) {
@@ -257,7 +273,7 @@ function PhotoAttachment({ core, conversationId, messageId, file, sending }: Par
         {bytes} · <button type="button" className="link small" onClick={() => void save()} disabled={busy}>{busy ? 'Opening…' : 'Save'}</button>
       </span>
       {error && !viewing && <span className="small error" role="alert">{error}</span>}
-      {viewing && <ImageViewer src={fullUrl} name={file.name} busy={busy || (!fullUrl && !error)} error={error} onRetry={() => void load()} onClose={() => setViewing(false)} />}
+      {viewing && <ImageViewer src={fullUrl} name={file.name} busy={busy || (!fullUrl && !error)} error={error} progress={fullUrl ? undefined : progress} onRetry={() => void load()} onClose={() => setViewing(false)} />}
     </div>
   )
 }

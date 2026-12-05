@@ -6,6 +6,7 @@ type ImageFixture = {
   created: string[]
   revoked: string[]
   requests(): number
+  progress(percent: number): void
   resolve(broken?: boolean): void
   reject(): void
   unmount(): void
@@ -213,4 +214,32 @@ test('new background notices become inert and prior inert state survives dismiss
   await page.keyboard.press('Escape')
   await expect(page.locator('#new-notice')).not.toHaveAttribute('inert')
   await expect(page.locator('#previously-inert')).toHaveAttribute('inert', '')
+})
+
+test('a partial download shows its percentage inside the viewer', async ({ page }) => {
+  await page.goto('/e2e/image-viewer-fixture.html?direction=received&thumbnail=1')
+  await trigger(page).focus()
+  await page.keyboard.press('Enter')
+  const dialog = viewer(page)
+  const status = dialog.getByRole('status')
+  await expect(status).toHaveText('Opening image…')
+
+  await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(33))
+  await expect(status).toHaveText('Opening image… 33%')
+  await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(66))
+  await expect(status).toHaveText('Opening image… 66%')
+
+  // Completion removes the percentage with the status line.
+  await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.resolve())
+  await expect(dialog.getByRole('img')).toBeVisible()
+  await expect(status).toHaveCount(0)
+})
+
+test('opening the viewer during a transfer keeps the percentage it already has', async ({ page }) => {
+  await page.goto('/e2e/image-viewer-fixture.html?direction=received&thumbnail=1')
+  // Progress arrives before the viewer starts a request, so opening it must not clear the value.
+  await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(40))
+  await trigger(page).focus()
+  await page.keyboard.press('Enter')
+  await expect(viewer(page).getByRole('status')).toHaveText('Opening image… 40%')
 })

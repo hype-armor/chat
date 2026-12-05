@@ -19,8 +19,12 @@ URL.createObjectURL = (blob) => {
   return url
 }
 URL.revokeObjectURL = (url) => { revoked.push(url); revokeObjectURL(url) }
+const listeners = new Set<(event: unknown) => void>()
 const core = {
-  subscribe: () => () => {},
+  subscribe: (listener: (event: unknown) => void) => {
+    listeners.add(listener)
+    return () => { listeners.delete(listener) }
+  },
   openAttachment: () => {
     requests++
     return new Promise<Blob>((resolve, reject) => { pending.push({ resolve, reject }) })
@@ -40,7 +44,17 @@ function Fixture() {
   Object.assign(window, { imageFixture: {
     created, revoked,
     requests: () => requests,
+    /** Synthetic range-download progress for this fixture's message. */
+    progress: (percent: number) => {
+      for (const listener of listeners) {
+        listener({ type: 'progress', conversationId: 'chat', messageId: params.get('direction') ?? 'received', done: percent, total: 100 })
+      }
+    },
     resolve: (broken = false) => {
+      // The worker reports completion before the blob arrives.
+      for (const listener of listeners) {
+        listener({ type: 'progress', conversationId: 'chat', messageId: params.get('direction') ?? 'received', done: 100, total: 100 })
+      }
       pending.shift()?.resolve(new Blob([broken ? new Uint8Array([1, 2, 3]) : params.get('mime') === 'image/gif' ? gif : png], { type: params.get('mime') ?? 'image/png' }))
     },
     reject: () => { pending.shift()?.reject(new Error('Synthetic image failure')) },
