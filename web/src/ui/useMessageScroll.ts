@@ -27,7 +27,15 @@ export function latestIncomingMessageId(messages: readonly ChatMessage[]): strin
 }
 
 export function restoredHasNewMessages(saved: MessageScrollPosition, messages: readonly ChatMessage[]): boolean {
-  return saved.newMessages || latestIncomingMessageId(messages) !== saved.latestIncomingId
+  if (saved.newMessages) return true
+  const latest = latestIncomingMessageId(messages)
+  if (latest === saved.latestIncomingId) return false
+  if (saved.latestIncomingId === undefined) return latest !== undefined
+  const savedAt = messages.findIndex((message) => message.id === saved.latestIncomingId)
+  // A deletion elsewhere removes the saved row. Only a later incoming row is a new message.
+  // "Later" means later in the conversation history, which this list is kept in.
+  if (savedAt === -1) return false
+  return messages.slice(savedAt + 1).some((message) => message.from !== 'me' && message.kind !== 'notice')
 }
 
 function scrollKey(element: Element): string | undefined {
