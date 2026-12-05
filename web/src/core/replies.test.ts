@@ -15,6 +15,21 @@ describe('worker quote previews', () => {
     expect(replyPreview('44'.repeat(16), lookup, () => 'Attacker', hash).unavailable).toBe(true)
   })
 
+  it('names a quoted voice note by its stored type, not its file name', () => {
+    const voice = { ...target, text: '', file: { mime: 'audio/webm', name: 'voice-note.webm', voiceNote: true } }
+    expect(replyPreview(id, buildReplyLookup([voice]), () => 'Name', hash).text).toBe('Voice note')
+    const caption = { ...voice, text: 'Listen to this' }
+    expect(replyPreview(id, buildReplyLookup([caption]), () => 'Name', hash).text).toBe('Listen to this')
+    const plain = { ...target, text: '', file: { mime: 'application/pdf', name: 'report.pdf' } }
+    expect(replyPreview(id, buildReplyLookup([plain]), () => 'Name', hash).text).toBe('Attachment')
+  })
+
+  it('accepts a stored file whose thumbnail stays a base64 string', () => {
+    // The worker passes a StoredFile; only the label fields are read here.
+    const storedFile = { mime: 'audio/webm', name: 'voice-note.webm', voiceNote: true, key: 'k', digest: 'd', thumbnail: 'AAAA' }
+    expect(replyPreview(id, buildReplyLookup([{ ...target, text: '', file: storedFile }]), () => 'Name', hash).text).toBe('Voice note')
+  })
+
   it('rejects ID substitution, mismatched hashes, and legacy references without hashes', () => {
     expect(replyPreview(id, buildReplyLookup([{ ...target, contentHash: '33'.repeat(32) }]), () => 'Attacker', hash).unavailable).toBe(true)
     expect(replyPreview(id, buildReplyLookup([{ ...target, contentHash: undefined }]), () => 'Legacy', hash).unavailable).toBe(true)
@@ -73,6 +88,6 @@ describe('worker quote previews', () => {
   it('does not expose file keys or location coordinates in a quote', () => {
     const location = { latitude: 1, longitude: 2, accuracyM: 3 }
     expect(replyPreview(id, buildReplyLookup([{ ...target, text: '', location }]), () => 'Alex', hash).text).toBe('Location')
-    expect(replyPreview(id, buildReplyLookup([{ ...target, text: '', file: { name: 'secret', mime: 'image/jpeg', size: 10 } }]), () => 'Alex', hash).text).toBe('Attachment')
+    expect(replyPreview(id, buildReplyLookup([{ ...target, text: '', file: { name: 'secret', mime: 'image/jpeg' } }]), () => 'Alex', hash).text).toBe('Attachment')
   })
 })
