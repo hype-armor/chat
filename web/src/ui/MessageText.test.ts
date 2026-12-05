@@ -52,6 +52,46 @@ describe('MessageText', () => {
     expect(html).toContain('type="checkbox" disabled="" readOnly=""')
   })
 
+  it('keeps the same task checkboxes when a blank line separates the tasks', () => {
+    const tight = render('- [x] **Pack lunch**\n- [ ] Fill bottle')
+    expect(tight).toContain('<input type="checkbox" disabled="" readOnly="" checked=""/><strong>Pack lunch</strong>')
+    expect(tight).toContain('<input type="checkbox" disabled="" readOnly=""/>Fill bottle')
+    // One blank line makes the list loose: each label keeps its own paragraph.
+    const loose = render('- [x] **Pack lunch**\n\n- [ ] Fill bottle')
+    expect(loose).toContain('<li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly="" checked=""/><strong>Pack lunch</strong></span></li>')
+    expect(loose).toContain('<li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly=""/>Fill bottle</span></li>')
+    expect(loose.match(/type="checkbox" disabled="" readOnly="" checked=""/g)).toHaveLength(1)
+    expect(loose.match(/type="checkbox" disabled="" readOnly=""(?! checked)/g)).toHaveLength(1)
+    expect(loose).not.toContain('[x]')
+    expect(loose).not.toContain('[ ]')
+  })
+
+  it('keeps task checkboxes inside a quote and leaves an ordinary loose list alone', () => {
+    const quoted = render('> - [x] Quoted\n>\n> - [ ] Open')
+    expect(quoted).toContain('<blockquote><ul><li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly="" checked=""/>Quoted</span></li>')
+    expect(quoted).toContain('<li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly=""/>Open</span></li>')
+    const loose = render('- first\n\n- second')
+    expect(loose).toContain('<ul><li><span class="message-paragraph">first</span></li>')
+    expect(loose).not.toContain('type="checkbox"')
+  })
+
+  it('keeps checkboxes for ordered, nested, and loose task labels', () => {
+    const ordered = render('1. [x] Packed\n\n2. [ ] Open')
+    expect(ordered).toContain('<ol start="1"><li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly="" checked=""/>Packed</span></li>')
+    expect(ordered).toContain('<li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly=""/>Open</span></li>')
+    const nested = render('- [x] Trip\n\n  - [ ] Bottle')
+    expect(nested).toContain('<input type="checkbox" disabled="" readOnly="" checked=""/>Trip')
+    expect(nested).toContain('<li><input type="checkbox" disabled="" readOnly=""/>Bottle</li>')
+    expect(nested).not.toContain('[ ]')
+  })
+
+  it('keeps a task checkbox beside a link in the task label', () => {
+    const html = render('- [x] [Safe](https://example.test) label\n\n- [ ] Plain')
+    expect(html).toContain('<input type="checkbox" disabled="" readOnly="" checked=""/><span class="message-link"><a href="https://example.test"')
+    expect(html).toContain('>Safe</a></span> label</span></li>')
+    expect(html).toContain('<li><span class="message-paragraph"><input type="checkbox" disabled="" readOnly=""/>Plain</span></li>')
+  })
+
   it('does not activate unsafe reference links', () => {
     const html = render('[bad][x]\n\n[x]: javascript:alert(1)')
     expect(html).not.toContain('<a ')
