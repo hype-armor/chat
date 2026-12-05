@@ -287,3 +287,28 @@ for (const width of [320, 1280]) {
     expect(errors).toEqual([])
   })
 }
+
+test('an open conversation moves its day separator past local midnight', async ({ page }) => {
+  // A controlled clock: the transcript must refresh its own day labels.
+  await page.clock.install({ time: new Date(2026, 7, 15, 23, 59, 30) })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  await input.fill('Sent just before midnight')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages(page).last()).toContainText('Sent just before midnight')
+  await expect(page.getByRole('separator', { name: 'Today', exact: true })).toHaveCount(1)
+
+  // One minute later the same message belongs to yesterday. Nothing is typed.
+  await page.clock.runFor(60_000)
+  await expect(page.getByRole('separator', { name: 'Yesterday', exact: true })).toHaveCount(1)
+  await expect(page.getByRole('separator', { name: 'Today', exact: true })).toHaveCount(0)
+
+  // A second midnight gives the message its own date, and the composer keeps its text.
+  await input.fill('Kept across midnight')
+  await expect(input).toHaveValue('Kept across midnight')
+  await page.clock.runFor(24 * 3_600_000)
+  const sent = new Date(new Date(2026, 7, 15, 23, 59, 30).getTime())
+  const ownDate = sent.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })
+  await expect(page.getByRole('separator', { name: ownDate, exact: true })).toHaveCount(1)
+  await expect(input).toHaveValue('Kept across midnight')
+})

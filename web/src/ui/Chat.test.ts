@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ChatMessage, ConversationSummary } from '../core/protocol'
-import { contactChoices, dayLabel, messageDateTime, messageLayout, parseUsernames } from './Chat'
+import { contactChoices, dayLabel, messageDateTime, messageLayout, msUntilNextMidnight, parseUsernames } from './Chat'
 
 describe('contactChoices', () => {
   const direct = (peer: string, overrides: Partial<ConversationSummary> = {}): ConversationSummary => ({
@@ -107,5 +107,53 @@ describe('parseUsernames', () => {
       'kim.10',
     ])
     expect(parseUsernames('  ')).toEqual([])
+  })
+})
+
+describe('msUntilNextMidnight', () => {
+  // An independent way to the next local midnight: tomorrow, then 00:00.
+  const nextMidnight = (now: Date) => {
+    const day = new Date(now)
+    day.setDate(day.getDate() + 1)
+    day.setHours(0, 0, 0, 0)
+    return day
+  }
+
+  it('returns the delay to the next local midnight without changing its input', () => {
+    const samples = [
+      new Date(2026, 0, 3, 12),
+      new Date(2026, 0, 3, 0, 0, 0),
+      new Date(2026, 6, 31, 23, 59, 59),
+      new Date(2026, 11, 31, 23, 0, 0),
+    ]
+    for (const now of samples) {
+      const before = now.getTime()
+      const at = new Date(now.getTime() + msUntilNextMidnight(now))
+      expect(at.getTime()).toBe(nextMidnight(now).getTime())
+      expect(now.getTime()).toBe(before)
+    }
+  })
+
+  // The next local day this year that is not 24 hours long, when this zone has one.
+  const shortOrLongDay = (() => {
+    for (let month = 0; month < 12; month++) {
+      for (let date = 1; date <= 28; date++) {
+        const noon = new Date(2026, month, date, 12)
+        const nextNoon = new Date(2026, month, date + 1, 12)
+        if (nextNoon.getTime() - noon.getTime() !== 24 * 3_600_000) return noon
+      }
+    }
+    return undefined
+  })()
+
+  it.runIf(shortOrLongDay)('lands on the local calendar day across a clock change', () => {
+    const day = shortOrLongDay!
+    const at = new Date(day.getTime() + msUntilNextMidnight(day))
+    expect(at.getHours()).toBe(0)
+    expect(at.getDate()).toBe(nextMidnight(day).getDate())
+  })
+
+  it('waits at least one second on the last instant of the day', () => {
+    expect(msUntilNextMidnight(new Date(2026, 0, 3, 23, 59, 59, 500))).toBe(1000)
   })
 })

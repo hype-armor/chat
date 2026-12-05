@@ -84,6 +84,13 @@ export function dayLabel(at: number, now: number): string {
   return date.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
+/** Milliseconds until the next local midnight, never less than 1 second. */
+export function msUntilNextMidnight(now: Date): number {
+  const midnight = new Date(now)
+  midnight.setHours(24, 0, 0, 0)
+  return Math.max(1000, midnight.getTime() - now.getTime())
+}
+
 export function messageDateTime(at: number): string | undefined {
   const date = new Date(at)
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
@@ -1702,7 +1709,29 @@ function Conversation({
   }
 
   // Keep history work out of draft edits, but refresh day labels after midnight.
-  const today = new Date().toDateString()
+  const [today, setToday] = useState(() => new Date().toDateString())
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function refresh() {
+      setToday(new Date().toDateString())
+      schedule()
+    }
+    function schedule() {
+      timer = setTimeout(refresh, msUntilNextMidnight(new Date()))
+    }
+    // A suspended page can wake past midnight without its timers running.
+    function onVisibility() {
+      if (document.visibilityState !== 'visible') return
+      clearTimeout(timer)
+      refresh()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
   const messageRows = useMemo(() => messageLayout(messages, Date.now()).map(({ message: m, day, first, last }) => (
             <Fragment key={m.id}>
               {day && <li role="separator" aria-label={day} className="day-separator small" data-scroll-key={`day:${m.id}`}>{day}</li>}
