@@ -453,4 +453,41 @@ describe('conversation draft coordinator', () => {
     expect(restarted.snapshot('chat').text).toBe('')
   })
 
+  it('clears the earlier file refusal once the corrected attachment is accepted', async () => {
+    const { controller, core } = fixture('Caption for both attempts')
+    await controller.load('chat')
+    const capture = await controller.captureCaption('chat')
+    expect(await controller.sendCaption('chat', capture!, async () => { throw new Error('That file is empty') })).toBe(false)
+    expect(controller.snapshot('chat').issue).toMatchObject({ kind: 'send', message: 'That file is empty' })
+    expect(controller.snapshot('chat').text).toBe('Caption for both attempts')
+
+    expect(await controller.sendCaption('chat', capture!, (revision) => core.sendText('chat', capture!.text, undefined, revision))).toBe(true)
+    expect(controller.snapshot('chat').issue).toBeUndefined()
+  })
+
+  it('keeps the error when the corrected attachment is refused too', async () => {
+    const { controller } = fixture('Second refusal')
+    await controller.load('chat')
+    const capture = await controller.captureCaption('chat')
+    await controller.sendCaption('chat', capture!, async () => { throw new Error('That file is empty') })
+    expect(await controller.sendCaption('chat', capture!, async () => { throw new Error('That file is still empty') })).toBe(false)
+    expect(controller.snapshot('chat').issue).toMatchObject({ kind: 'send', message: 'That file is still empty' })
+  })
+
+  it('does not clear a newer send error that arrived while acceptance was pending', async () => {
+    const { controller } = fixture('Overlapping')
+    await controller.load('chat')
+    const capture = await controller.captureCaption('chat')
+    await controller.sendCaption('chat', capture!, async () => { throw new Error('Old refusal') })
+
+    const started = deferred<void>()
+    const pending = deferred<TextSent>()
+    const older = controller.sendCaption('chat', capture!, () => { started.resolve(); return pending.promise })
+    await started.promise
+    // A newer attempt fails while the older acceptance is still pending.
+    expect(await controller.sendCaption('chat', capture!, async () => { throw new Error('Newer refusal') })).toBe(false)
+    pending.resolve({ draft: undefined })
+    expect(await older).toBe(true)
+    expect(controller.snapshot('chat').issue).toMatchObject({ kind: 'send', message: 'Newer refusal' })
+  })
 })
