@@ -2,6 +2,8 @@ import { type Locator, type Page, expect, test } from './fixtures'
 
 test.skip(!process.env.E2E_UI_FIXTURES, 'requires the isolated UI fixture config')
 test.use({ serviceWorkers: 'block' })
+// Pin one locale for the page and for the expected text built here.
+test.use({ locale: 'en-US' })
 
 type Device = { id: string; addedOn: string; lastSeenOn?: string; current: boolean }
 type Fixture = { setDevices(items: Device[]): void; calls(): string[]; finishRemoval(): void }
@@ -11,7 +13,13 @@ const current = { id: '11'.repeat(16), addedOn: '2026-11-01', current: true }
 // The linked devices share both dates and the final 8 digits of their IDs.
 const first = { id: 'aa'.repeat(12) + '11223344', addedOn: '2026-11-03', lastSeenOn: '2026-11-30', current: false }
 const second = { ...first, id: 'bb'.repeat(12) + '11223344' }
-const name = (id: string) => `Device added ${first.addedOn} · ID ${id} · last active ${first.lastSeenOn}`
+/** The panel shows a locale date for the server's calendar text. */
+const localeDate = (value: string) => {
+  const [year, month, day] = value.split('-').map(Number)
+  // The page runs with the locale pinned above, so both sides format the same way.
+  return new Date(year, month - 1, day).toLocaleDateString('en-US')
+}
+const name = (id: string) => `Device added ${localeDate(first.addedOn)} · ID ${id} · last active ${localeDate(first.lastSeenOn)}`
 
 async function prompt(page: Page, button: Locator, accept: boolean) {
   const event = page.waitForEvent('dialog')
