@@ -1663,7 +1663,8 @@ function Conversation({
     if (sendPaused || !draft.trim()) return
     setAttachError(undefined)
     composer.current?.focus({ preventScroll: true })
-    scrollToBottom()
+    // Keep the reading position while local acceptance is pending. A refusal adds
+    // no row, so only an accepted send may follow the transcript.
     if (await drafts.send(id)) scrollToBottom()
   }
 
