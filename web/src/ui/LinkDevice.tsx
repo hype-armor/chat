@@ -5,6 +5,12 @@ import type { LinkCancelOutcome, LinkOffer } from '../core/protocol'
 /** Link codes expire on the server after 10 minutes (ADR-0019). */
 const OFFER_MS = 10 * 60_000
 
+/** An empty message would leave the screen waiting with nothing to read. */
+function failureText(error: unknown, fallback: string): string {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.trim() ? message : fallback
+}
+
 /** A QR code drawn as one SVG path (no markup injection, Trusted Types-safe). */
 export function QrCode({ size, modules, label }: { size: number; modules: number[]; label: string }) {
   let d = ''
@@ -51,7 +57,7 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError, outcomeUnkn
         setOffer(nextOffer)
         timer = setTimeout(() => setExpired(true), OFFER_MS)
       } catch (e) {
-        if (live) setError(e instanceof Error ? e.message : String(e))
+        if (live) setError(failureText(e, 'Could not prepare a link code. Close and try again.'))
       }
     })
     return () => {
@@ -86,7 +92,7 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError, outcomeUnkn
     try {
       if (await core.leaveLink()) onExit()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(failureText(e, 'Could not leave the link. Try again.'))
     } finally {
       setAction(undefined)
     }
@@ -98,7 +104,7 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError, outcomeUnkn
     try {
       await core.retryLinkSetup()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(failureText(e, 'Could not prepare this device again. Try again.'))
     } finally {
       setAction(undefined)
     }
@@ -110,7 +116,11 @@ export function LinkThisDevice({ core, onCancel, onExit, setupError, outcomeUnkn
   return (
     <section className="link-device" aria-label="Link this device">
       <h2>Link this device</h2>
-      {showOffer && (
+      {/* The instructions make sense only once a code exists; before that, say what is happening. */}
+      {showOffer && !offer && !error && (
+        <p role="status">Preparing link code…</p>
+      )}
+      {offer && showOffer && (
         <p>
           On a device where you're already signed in, open <strong>Linked devices</strong>, choose{' '}
           <strong>Link a new device</strong> and scan this code.
