@@ -188,6 +188,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/link/approve", post(devices::approve))
         .route("/v1/link/status", post(devices::status))
         .route("/v1/link/complete", post(devices::complete))
+        .route("/v1/link/cancel", post(devices::cancel))
         .route("/v1/devices", get(devices::list))
         .route("/v1/storage", get(storage::usage))
         .route("/v1/devices/remove", post(devices::remove))
@@ -224,7 +225,14 @@ pub fn router(state: AppState) -> Router {
             "/v1/blobs/uploads/{id}/complete",
             post(blobs::complete_upload),
         )
-        .route("/v1/backup/key", put(backup::set_key))
+        .route("/v1/backup/key", put(backup::set_key).get(backup::status))
+        .route("/v1/backup/setup", post(backup::create_key))
+        .route(
+            "/v1/backup/first",
+            put(backup::upload_first).layer(axum::extract::DefaultBodyLimit::max(
+                backup::MAX_BACKUP_BYTES as usize,
+            )),
+        )
         .route("/v1/backup/delete", post(backup::delete))
         .route("/v1/backup/restore", post(backup::restore))
         .route("/v1/reports", post(reports::create))

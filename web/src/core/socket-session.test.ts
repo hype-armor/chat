@@ -2,7 +2,10 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Engine } from './engine'
-import { initSync } from './pkg/chat_core.js'
+import { PendingClient, initSync } from './pkg/chat_core.js'
+import { acceptCredential } from './api'
+import { SecureStore } from './storage'
+import { makeIdentity } from './ids'
 
 beforeAll(() => initSync({ module: readFileSync(new URL('./pkg/chat_core_bg.wasm', import.meta.url)) }))
 
@@ -41,15 +44,20 @@ function replacement(engine: Engine) {
 }
 const emit = (socket: Socket, bytes: number[]) => socket.onmessage?.({ data: new Uint8Array(bytes).buffer })
 const AUTH = [0x32, 0] // ServerFrame.auth_result, empty AuthResult.
-const REVOKED = [0x2a, 3, 8, 0x91, 3] // ServerFrame.error, Error.code = 401.
+const REJECTED = [0x2a, 3, 8, 0x91, 3] // ServerFrame.error, Error.code = 401.
+const auth = (socket: Socket, requestId: number) => emit(socket, [0x08, requestId, ...AUTH])
 
 beforeEach(() => {
   vi.useFakeTimers()
   Socket.instances = []
   vi.stubGlobal('WebSocket', Socket)
-  vi.stubGlobal('self', { location: { href: 'https://socket-fixture.invalid/' } })
+  vi.stubGlobal('self', { location: { href: 'https://socket-fixture.invalid/' }, addEventListener: vi.fn(), crypto: globalThis.crypto })
 })
-afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
+afterEach(() => {
+  acceptCredential('synthetic-11')
+  acceptCredential('synthetic-99')
+  vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks()
+})
 
 describe('socket and account session isolation', () => {
   it('does not stage a second removal after an earlier reply is lost', async () => {
@@ -122,7 +130,7 @@ describe('socket and account session isolation', () => {
     const socket = Socket.instances[0]
     socket.onopen?.()
     // The server sends request ID 0 for its authentication deadline, not a token refusal.
-    emit(socket, REVOKED)
+    emit(socket, REJECTED)
     await engine['lock']
     expect(engine['account']?.token).toBe('synthetic-11')
     expect(engine['store'].clear).not.toHaveBeenCalled()
@@ -131,28 +139,209 @@ describe('socket and account session isolation', () => {
     expect(Socket.instances).toHaveLength(2)
     expect(engine['connection']).toBe('connecting')
     Socket.instances[1].onopen?.()
-    emit(Socket.instances[1], AUTH)
+    auth(Socket.instances[1], engine['nextRequestId'])
     expect(engine['connection']).toBe('online')
     expect(engine['account']?.token).toBe('synthetic-11')
   })
 
-  it('still signs out when the authentication request itself is rejected', async () => {
+  it('preserves the account and stops transport when the authentication request is rejected', async () => {
     const engine = setup()
     engine['requestId'] = () => 17
     engine['connect']()
     const socket = Socket.instances[0]
     socket.onopen?.()
-    // ServerFrame.request_id = 17; error.code = 401.
-    emit(socket, [0x08, 17, ...REVOKED])
-    await engine['lock']
-    expect(engine['account']).toBeUndefined()
-    expect(engine['store'].clear).toHaveBeenCalledOnce()
+    emit(socket, [0x08, 17, ...REJECTED])
+    expect(engine['account']?.token).toBe('synthetic-11')
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    expect(engine['connection']).toBe('auth-rejected')
+    expect(socket.close).toHaveBeenCalledOnce()
+    await expect(engine['request'](() => new Uint8Array([1]))).resolves.toBeUndefined()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(Socket.instances).toHaveLength(1)
+    expect(engine.view()).toMatchObject({ phase: 'ready', connection: 'auth-rejected' })
+  })
+
+  it.each([[429, 0xad], [503, 0xf7]])('retries a transient authentication error %s without clearing data', async (_code, firstByte) => {
+    const engine = setup()
+    engine['requestId'] = () => 17
+    engine['connect']()
+    const socket = Socket.instances[0]
+    socket.onopen?.()
+    emit(socket, [0x08, 17, 0x2a, 3, 8, firstByte, 3])
+    expect(engine['connection']).toBe('offline')
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1000)
+    const next = Socket.instances[1]
+    next.onopen?.()
+    auth(next, 17)
+    expect(engine['connection']).toBe('online')
+  })
+
+  it('does not send or process application traffic before authenticated success', async () => {
+    const engine = setup()
+    const delivery = vi.fn()
+    engine['onDeliver'] = delivery
+    engine['connect']()
+    const socket = Socket.instances[0]
+    await expect(engine['request'](() => new Uint8Array([42]))).resolves.toBeUndefined()
+    emit(socket, [0x1a, 0]) // unsolicited delivery
+    auth(socket, 17) // unsolicited success, before onopen
+    expect(socket.send).not.toHaveBeenCalled()
+    expect(delivery).not.toHaveBeenCalled()
+    expect(engine['connection']).toBe('connecting')
+    socket.onopen?.()
+    auth(socket, 99) // not the current authentication request
+    expect(engine['connection']).toBe('connecting')
+    auth(socket, engine['nextRequestId'])
+    expect(engine['connection']).toBe('online')
+  })
+
+  it('blocks REST requests, aborts pending requests, and recovers only after a valid retry', async () => {
+    const engine = setup()
+    engine['syncUsername'] = vi.fn()
+    engine['requestId'] = () => 17
+    const fetchMock = vi.fn((_path: string, options?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const pending = engine.devices()
+    const aborted = expect(pending).rejects.toThrow('Retry sign-in')
+    engine['connect']()
+    const socket = Socket.instances[0]
+    socket.onopen?.()
+    emit(socket, [0x08, 17, ...REJECTED])
+    await aborted
+    await expect(engine.devices()).rejects.toThrow('Retry sign-in')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    engine.retryAuthentication()
+    const next = Socket.instances[1]
+    next.onopen?.()
+    await expect(engine.devices()).rejects.toThrow('Retry sign-in')
+    auth(next, 17)
+    expect(engine['connection']).toBe('online')
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ devices: [] }), { status: 200 }))
+    await expect(engine.devices()).resolves.toEqual([])
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('retains the rejection status after a transient retry failure or a silent retry', async () => {
+    const engine = setup()
+    engine['requestId'] = () => 17
+    engine['connect']()
+    Socket.instances[0].onopen?.()
+    emit(Socket.instances[0], [0x08, 17, ...REJECTED])
+    engine.retryAuthentication()
+    Socket.instances[1].onopen?.()
+    emit(Socket.instances[1], [0x08, 17, 0x2a, 3, 8, 0xf7, 3]) // 503
+    expect(engine['connection']).toBe('auth-rejected')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(Socket.instances).toHaveLength(2)
+    engine.retryAuthentication()
+    Socket.instances[2].onopen?.()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(engine['connection']).toBe('auth-rejected')
+    expect(Socket.instances).toHaveLength(3)
+  })
+
+  it('ignores late rejected and successful replies from a replaced socket', async () => {
+    const engine = setup()
+    engine['connect']()
+    const old = Socket.instances[0]
+    old.onopen?.()
+    old.onclose?.()
+    await vi.advanceTimersByTimeAsync(1000)
+    const current = Socket.instances[1]
+    current.onopen?.()
+    emit(old, [0x08, 2, ...REJECTED])
+    auth(old, 2)
+    expect(engine['ws']).toBe(current)
+    expect(engine['connection']).toBe('connecting')
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    auth(current, engine['nextRequestId'])
+    expect(engine['connection']).toBe('online')
+  })
+
+  it('fences a partially processed delivery if rejection occurs before its failure', async () => {
+    const engine = setup()
+    engine['requestId'] = () => 17
+    engine['connect']()
+    const old = Socket.instances[0]
+    old.onopen?.()
+    engine['connection'] = 'online'
+    const conversation = '44'.repeat(16)
+    engine['state'].conversations[conversation] = { id: conversation, peers: [], lastAt: 0 }
+    let entered!: () => void, release!: () => void
+    const started = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    engine['process'] = vi.fn(async () => { entered(); await gate; throw new Error('synthetic ledger failure') })
+    const delivery = engine['onDeliver']({ envelope: new Uint8Array(), messageId: new Uint8Array(16), conversationId: new Uint8Array(16).fill(0x44) } as Parameters<Engine['onDeliver']>[0], () => engine['ws'] === old as unknown as WebSocket)
+    const failed = expect(delivery).rejects.toThrow('synthetic ledger failure')
+    await started
+    old.onclose?.()
+    await vi.advanceTimersByTimeAsync(1000)
+    const current = Socket.instances[1]
+    current.onopen?.()
+    emit(current, [0x08, 17, ...REJECTED])
+    release()
+    await failed
+    expect(engine['deliveryFenced']).toBe(true)
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    expect(() => engine.retryAuthentication()).toThrow('Reload the app')
+    expect(Socket.instances).toHaveLength(2)
+  })
+
+  it('restores the retained account, MLS snapshot and history after restart', async () => {
+    const initial = setup()
+    const conversation = '33'.repeat(16)
+    const core = new PendingClient().intoClient(makeIdentity('11'.repeat(16), '22'.repeat(16)))
+    const history = [{ id: '44'.repeat(16), from: 'me', text: 'Synthetic local history', sentAt: 1, status: 'sent' }]
+    const values = new Map<string, unknown>([
+      ['account', structuredClone(initial['account'])], ['core', core.snapshot()],
+      ['app', { ...initial['state'], conversations: { [conversation]: { id: conversation, peers: [], lastAt: 1 } } }],
+      [`messages:${conversation}`, history], ['key:backup', 'synthetic-key'],
+    ])
+    const store = {
+      getJson: vi.fn(async (key: string) => structuredClone(values.get(key))),
+      getBytes: vi.fn(async (key: string) => values.get(key)),
+      putJson: vi.fn(async (key: string, value: unknown) => { values.set(key, structuredClone(value)) }),
+      putBatch: vi.fn(async (entries: readonly (readonly [string, Uint8Array])[]) => {
+        for (const [key, value] of entries) values.set(key, key === 'app' ? JSON.parse(new TextDecoder().decode(value)) : value.slice())
+      }),
+      clear: vi.fn(async () => { values.clear() }),
+    } as unknown as Engine['store']
+    vi.spyOn(SecureStore, 'open').mockResolvedValue(store)
+    const start = async () => {
+      const engine = new Engine(() => {})
+      engine['syncUsername'] = vi.fn()
+      engine['replenishKeyPackages'] = vi.fn(async () => {})
+      engine['scheduleSync'] = vi.fn()
+      await engine.start()
+      return engine
+    }
+    const first = await start()
+    Socket.instances[0].onopen?.()
+    emit(Socket.instances[0], [0x08, first['nextRequestId'], ...REJECTED])
+    expect(first['connection']).toBe('auth-rejected')
+    expect(await first.messages(conversation)).toMatchObject([{ text: 'Synthetic local history' }])
+    expect(values.get('key:backup')).toBe('synthetic-key')
+    expect(store.clear).not.toHaveBeenCalled()
+    // A new worker has its own in-memory network gate after a page restart.
+    acceptCredential('synthetic-11')
+    const restarted = await start()
+    expect(restarted['account']?.token).toBe('synthetic-11')
+    expect(restarted['core']?.identity()).toEqual(core.identity())
+    expect(await restarted.messages(conversation)).toMatchObject([{ text: 'Synthetic local history' }])
+    Socket.instances[1].onopen?.()
+    auth(Socket.instances[1], restarted['nextRequestId'])
+    expect(restarted['connection']).toBe('online')
+    expect(store.clear).not.toHaveBeenCalled()
   })
 
   it('resolves old waiters at sign-out without waiting for onclose or the request timeout', async () => {
     const engine = setup()
     engine['connect']()
     const old = Socket.instances[0]
+    engine['connection'] = 'online'
     const pending = engine['request'](() => new Uint8Array([1]))
     expect(engine['waiters'].size).toBe(1)
     const reset = engine['signOut']('Reset')
@@ -190,12 +379,14 @@ describe('socket and account session isolation', () => {
     const current = replacement(engine)
     const seen = vi.fn<Engine['onFrame']>()
     engine['onFrame'] = seen
+    engine['connection'] = 'online'
     const pending = engine['request'](() => new Uint8Array([1]))
+    engine['connection'] = 'connecting'
     const newRequest = [...engine['waiters'].keys()][0]
     const sentBefore = old.send.mock.calls.length
     old.onopen?.()
     emit(old, AUTH)
-    emit(old, REVOKED)
+    emit(old, REJECTED)
     // A malformed stale frame must not reach the decoder either.
     expect(() => emit(old, [255])).not.toThrow()
     old.onclose?.()
@@ -205,7 +396,8 @@ describe('socket and account session isolation', () => {
     expect(engine['connection']).toBe('connecting')
     expect(engine['account']?.accountId).toBe('99'.repeat(16))
     expect(engine['waiters'].has(newRequest)).toBe(true)
-    emit(current, AUTH)
+    current.onopen?.()
+    auth(current, engine['nextRequestId'])
     expect(seen).toHaveBeenCalledOnce()
     expect(seen.mock.calls[0][0].kind).toBe('auth')
     seen.mock.calls[0][0].free()
@@ -226,7 +418,8 @@ describe('socket and account session isolation', () => {
     const gate = new Promise<void>((resolve) => { release = resolve })
     const holding = engine['exclusive'](async () => { entered(); await gate })
     await enteredPromise
-    emit(old, AUTH)
+    old.onopen?.()
+    auth(old, engine['nextRequestId'])
     const reset = engine['signOut']('Reset')
     release()
     await holding

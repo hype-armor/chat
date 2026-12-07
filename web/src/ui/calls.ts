@@ -111,6 +111,8 @@ export class CallController {
   private setupFrom?: number
   private unsubscribe?: () => void
   private disposed = false
+  private authBlocked = false
+  private authGeneration = 0
   private connection?: EventTarget
   private readonly moved = () => this.state?.phase === 'active' && void this.restartIce()
   /** A group call is running here. */
@@ -118,8 +120,9 @@ export class CallController {
   /** Only relayed candidates, so the other side never learns this device's address (FR-CALL-9). */
   relayOnly = false
 
-  constructor(private readonly core: CoreClient, options: { deferActivation?: boolean } = {}) {
+  constructor(private readonly core: CoreClient, options: { deferActivation?: boolean; authBlocked?: boolean } = {}) {
     this.disposed = options.deferActivation === true
+    this.authBlocked = options.authBlocked === true
     if (!options.deferActivation) this.activate()
   }
 
@@ -128,7 +131,11 @@ export class CallController {
     if (this.unsubscribe) return
     this.disposed = false
     this.unsubscribe = this.core.subscribe((e) => {
-      if (e.type === 'call') void this.onSignal(e.signal).catch((err) => console.warn('call signal failed', err))
+      if (e.type === 'view' && e.view.phase === 'ready') {
+        if (e.view.connection === 'auth-rejected' || e.view.connection === 'auth-retrying') this.rejectAuthentication()
+        else if (e.view.connection === 'online') this.authBlocked = false
+      }
+      if (e.type === 'call' && !this.authBlocked) void this.onSignal(e.signal).catch((err) => console.warn('call signal failed', err))
     })
     globalThis.addEventListener?.('online', this.moved)
     this.connection = (navigator as Navigator & { connection?: EventTarget }).connection
@@ -136,6 +143,7 @@ export class CallController {
   }
 
   deactivate() {
+    this.authGeneration++
     this.disposed = true
     this.unsubscribe?.()
     this.unsubscribe = undefined
@@ -147,6 +155,13 @@ export class CallController {
 
   dispose() {
     this.deactivate()
+  }
+
+  /** Stop media locally without sending a signal with a rejected credential. */
+  rejectAuthentication() {
+    if (!this.authBlocked) this.authGeneration++
+    this.authBlocked = true
+    if (this.busy) this.finish('Sign-in rejected')
   }
 
   current(): CallState | undefined {
@@ -166,6 +181,7 @@ export class CallController {
   /** Calls the other person in a 1:1 conversation. */
   async start(conversationId: string, title: string, video: boolean) {
     if (this.disposed) return
+    if (this.authBlocked) throw new Error('Retry sign-in before starting a call')
     if (this.busy || this.otherBusy()) throw new Error("You're already in a call")
     const callId = randomCallId()
     this.reset()
@@ -196,6 +212,7 @@ export class CallController {
 
   /** Answers the ringing call; `video` false answers a video call with voice only. */
   async accept(video: boolean) {
+    if (this.authBlocked) return
     const offer = this.offer
     const state = this.state
     if (!offer || !state || state.phase !== 'incoming') return
@@ -212,11 +229,16 @@ export class CallController {
       const pc = this.connect(servers, stream)
       this.set({ local: stream })
       await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp })
-      await this.applyTheirCandidates()
+      if (!this.still(callId) || this.pc !== pc) return
+      await this.applyTheirCandidates(pc)
+      if (!this.still(callId) || this.pc !== pc) return
       preferVp8(pc)
-      await pc.setLocalDescription(await pc.createAnswer())
+      const answer = await pc.createAnswer()
+      if (!this.still(callId) || this.pc !== pc) return
+      await pc.setLocalDescription(answer)
+      if (!this.still(callId) || this.pc !== pc) return
       await gathered(pc, GATHER_MS)
-      if (!this.still(callId)) return
+      if (!this.still(callId) || this.pc !== pc) return
       this.peerDevice = offer.fromDevice
       const sdp = pc.localDescription!.sdp
       this.described = true
@@ -360,15 +382,24 @@ export class CallController {
   }
 
   private async onSignal(s: IncomingCallSignal) {
-    if (this.disposed) return
+    if (this.disposed || this.authBlocked) return
+    const generation = this.authGeneration
+    const current = () => !this.disposed && !this.authBlocked && this.authGeneration === generation
     const state = this.state
     if (s.kind === 'offer' && state && state.callId === s.callId && !state.outgoing && state.phase !== 'incoming') {
       // The caller restarted ICE (a new network): answer the new offer.
       if (!this.pc || !s.sdp || s.fromDevice !== this.peerDevice) return
-      await this.pc.setRemoteDescription({ type: 'offer', sdp: s.sdp })
-      await this.pc.setLocalDescription(await this.pc.createAnswer())
-      await gathered(this.pc, GATHER_MS)
-      const sdp = this.pc.localDescription!.sdp
+      const pc = this.pc
+      const active = () => current() && this.pc === pc && this.state?.callId === state.callId && this.state.phase !== 'ended'
+      await pc.setRemoteDescription({ type: 'offer', sdp: s.sdp })
+      if (!active()) return
+      const answer = await pc.createAnswer()
+      if (!active()) return
+      await pc.setLocalDescription(answer)
+      if (!active()) return
+      await gathered(pc, GATHER_MS)
+      if (!active()) return
+      const sdp = pc.localDescription!.sdp
       await this.core.callSignal(state.conversationId, { callId: s.callId, kind: 'answer', sdp, toDevice: s.fromDevice })
       return
     }
@@ -388,6 +419,7 @@ export class CallController {
         }
         if (s.callId > state!.callId) return
         await this.signal('hangup')
+        if (!current() || this.state?.callId !== state!.callId || this.state.phase !== 'calling') return
         this.reset()
         this.set(undefined)
       }
@@ -426,9 +458,16 @@ export class CallController {
         if (!state.outgoing || this.peerDevice || !this.pc || !s.sdp) return
         this.peerDevice = s.fromDevice
         this.setupFrom = Date.now()
-        await this.pc.setRemoteDescription({ type: 'answer', sdp: s.sdp })
-        await this.applyTheirCandidates()
-        for (const candidate of this.ownCandidates.splice(0)) await this.sendCandidate(candidate)
+        const pc = this.pc
+        const active = () => current() && this.pc === pc && this.state?.callId === state.callId && this.state.phase !== 'ended'
+        await pc.setRemoteDescription({ type: 'answer', sdp: s.sdp })
+        if (!active()) return
+        await this.applyTheirCandidates(pc)
+        if (!active()) return
+        for (const candidate of this.ownCandidates.splice(0)) {
+          await this.sendCandidate(candidate)
+          if (!active()) return
+        }
         this.set({ phase: 'connecting' })
         this.later(CONNECT_MS, () => void this.hangUp("Couldn't connect"))
         return
@@ -441,7 +480,7 @@ export class CallController {
           return
         }
         if (this.pc?.remoteDescription) await this.pc.addIceCandidate(init).catch(() => undefined)
-        else this.theirCandidates.push(init)
+        else if (current()) this.theirCandidates.push(init)
         return
       }
       case 'hangup':
@@ -455,7 +494,7 @@ export class CallController {
         if (!state.outgoing || this.peerDevice) return
         // Stop the other person's other devices ringing too.
         await this.signal('hangup')
-        this.finish('Line busy')
+        if (current() && this.state?.callId === state.callId && this.state.phase !== 'ended') this.finish('Line busy')
         return
     }
   }
@@ -532,23 +571,30 @@ export class CallController {
   private async restartIce() {
     const state = this.state
     const pc = this.pc
-    if (!state?.outgoing || !pc || !this.peerDevice || this.restarting || state.phase === 'ended') return
+    const peer = this.peerDevice
+    const generation = this.authGeneration
+    if (!state?.outgoing || !pc || !peer || this.restarting || state.phase === 'ended' || this.authBlocked || this.disposed) return
+    const active = () => !this.disposed && !this.authBlocked && this.authGeneration === generation && this.pc === pc &&
+      this.peerDevice === peer && this.state?.callId === state.callId && this.state.phase !== 'ended'
     this.restarting = true
     try {
       pc.restartIce()
-      await pc.setLocalDescription(await pc.createOffer({ iceRestart: true }))
+      const offer = await pc.createOffer({ iceRestart: true })
+      if (!active()) return
+      await pc.setLocalDescription(offer)
+      if (!active()) return
       await gathered(pc, GATHER_MS)
+      if (!active()) return
       const sdp = pc.localDescription!.sdp
       await this.core.callSignal(state.conversationId, {
         callId: state.callId,
         kind: 'offer',
         sdp,
         video: state.video,
-        toDevice: this.peerDevice,
+        toDevice: peer,
       })
     } catch (e) {
-      this.restarting = false
-      console.warn('ICE restart failed', e)
+      if (active()) { this.restarting = false; console.warn('ICE restart failed', e) }
     }
   }
 
@@ -584,8 +630,11 @@ export class CallController {
       .catch((e) => console.warn('sending a candidate failed', e))
   }
 
-  private async applyTheirCandidates() {
-    for (const c of this.theirCandidates.splice(0)) await this.pc?.addIceCandidate(c).catch(() => undefined)
+  private async applyTheirCandidates(pc: RTCPeerConnection) {
+    for (const c of this.theirCandidates.splice(0)) {
+      if (this.disposed || this.authBlocked || this.pc !== pc) return
+      await pc.addIceCandidate(c).catch(() => undefined)
+    }
   }
 
   /** Sends a signal for the current call to everyone; failures are only logged. */
@@ -598,7 +647,7 @@ export class CallController {
   }
 
   private still(callId: string): boolean {
-    return !this.disposed && this.state?.callId === callId && this.state.phase !== 'ended'
+    return !this.disposed && !this.authBlocked && this.state?.callId === callId && this.state.phase !== 'ended'
   }
 
   private later(ms: number, fn: () => void) {

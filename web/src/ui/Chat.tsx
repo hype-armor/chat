@@ -5,6 +5,7 @@ import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, Member
 import { RestrictedChannelDeviceRecovery, RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
 import { SetupActions, SetupBanner, useSetup } from './Banners'
 import { Devices } from './Devices'
+import { VerifiedRejoin } from './VerifiedRejoin'
 import { ServerStorage } from './ServerStorage'
 import { Invite } from './Invite'
 import { Backup } from './Backup'
@@ -22,6 +23,7 @@ import { CallScreen, useCall } from './Call'
 import { CallController } from './calls'
 import { GroupCallScreen, useGroupCall } from './GroupCall'
 import { GroupCallController } from './groupCall'
+import { groupCallStatusPoller } from './groupCallStatus'
 import { probeClip } from './media'
 import type { MediaInfo } from '../core/protocol'
 import { BlockedList, DeleteAccount, RenameUsername, ReportForm } from './Safety'
@@ -101,6 +103,25 @@ export function messageLayout(messages: readonly ChatMessage[], now: number) {
   }))
 }
 
+function AuthenticationRejected({ core, retrying }: { core: CoreClient; retrying: boolean }) {
+  const [error, setError] = useState<string>()
+  return <div className="notice warning">
+    <span>The server did not accept this device. Your local chats and keys remain here. Try again or check another device. Do not clear browser data.</span>{' '}
+    <button type="button" className="link small" aria-disabled={retrying} aria-busy={retrying} onClick={() => {
+      if (!retrying) {
+        setError(undefined)
+        void core.retryAuthentication().catch((reason: unknown) => setError(reason instanceof Error ? reason.message : String(reason)))
+      }
+    }}>Retry sign-in</button>
+    {error && <p role="alert">{error}</p>}
+    <details>
+      <summary>Other recovery options</summary>
+      <p>Use another browser profile to link with a signed-in device. Linking does not copy old history.</p>
+      <p>If you have a backup and recovery key, restore in another profile. Restore removes your other devices and uses the last backup, not newer local messages.</p>
+    </details>
+  </div>
+}
+
 export function Chat({
   core,
   view,
@@ -139,9 +160,9 @@ export function Chat({
   useEffect(() => {
     void refreshSubscription(core)
   }, [core])
-  const [calls] = useState(() => new CallController(core, { deferActivation: true }))
-  const [groupCalls] = useState(() => new GroupCallController(core, { deferActivation: true }))
-  useEffect(() => {
+  const [calls] = useState(() => new CallController(core, { deferActivation: true, authBlocked: view.connection === 'auth-rejected' || view.connection === 'auth-retrying' }))
+  const [groupCalls] = useState(() => new GroupCallController(core, { deferActivation: true, authBlocked: view.connection === 'auth-rejected' || view.connection === 'auth-retrying' }))
+  useLayoutEffect(() => {
     groupCalls.otherBusy = () => calls.busy
     calls.otherBusy = () => groupCalls.busy
     calls.activate()
@@ -200,14 +221,17 @@ export function Chat({
             role="status"
             aria-label="Connection status"
           >
-            {view.connection === 'online' ? 'Connected' : view.connection === 'connecting' ? 'Connecting…' : 'Offline'}
+            {view.connection === 'online' ? 'Connected' : view.connection === 'connecting' ? 'Connecting…' : view.connection === 'auth-retrying' ? 'Retrying sign-in…' : view.connection === 'auth-rejected' ? 'Sign-in rejected' : 'Offline'}
           </div>
+          {(view.connection === 'auth-rejected' || view.connection === 'auth-retrying') && <AuthenticationRejected core={core} retrying={view.connection === 'auth-retrying'} />}
           {view.alerts.map((a) => (
             <div key={a.id} className="alert" role="alert">
               <p>{a.text}</p>
-              <button type="button" className="link small" onClick={() => void core.dismissAlert(a.id)}>
-                Dismiss
-              </button>
+              {a.dismissible !== false && (
+                <button type="button" className="link small" onClick={() => void core.dismissAlert(a.id)}>
+                  Dismiss
+                </button>
+              )}
             </div>
           ))}
           {panel === 'settings' ? (
@@ -448,17 +472,13 @@ function OngoingCall({
   const [call, setCall] = useState<GroupCallStatus>()
   const inCall = useGroupCall(groupCalls)
   useEffect(() => {
-    let live = true
-    const check = () =>
-      core
-        .groupCallStatus(id)
-        .then((c) => live && setCall(c))
-        .catch(() => live && setCall(undefined))
+    setCall(undefined)
+    const { check, stop } = groupCallStatusPoller(() => core.groupCallStatus(id), setCall)
     void check()
     const timer = setInterval(check, 15_000)
     const unsubscribe = core.subscribe((e) => e.type === 'messages' && e.conversationId === id && void check())
     return () => {
-      live = false
+      stop()
       clearInterval(timer)
       unsubscribe()
     }
@@ -1108,10 +1128,10 @@ function GroupInfo({
                       },
                     },
                     ...(amAdmin && !channel.channelParentId ? [
-                      ...(!m.isAdmin ? [{
-                        label: 'Make admin',
+                      {
+                        label: m.isAdmin ? 'Send admin grant again' : 'Make admin',
                         onSelect: () => { if (!busy) void run(() => core.makeAdmin(id, m.account)) },
-                      }] : []),
+                      },
                       {
                         label: 'Remove',
                         danger: true,
@@ -1367,7 +1387,7 @@ function Conversation({
   sharingLocation: boolean
   onBack: () => void
 }) {
-  const [panel, updatePanel] = useState<'add' | 'info' | 'verify' | 'report'>()
+  const [panel, updatePanel] = useState<'add' | 'info' | 'verify' | 'report' | 'rejoin'>()
   const [detailsVersion, setDetailsVersion] = useState(0)
   const detailsHeadingId = useId()
   const recipientDescriptionId = useId()
@@ -1391,7 +1411,7 @@ function Conversation({
   const [reported, setReported] = useState(false)
   const active = status === 'active'
   const sendPaused = channel.channelSendPaused === true
-  const openPanel = (p: 'add' | 'info' | 'verify' | 'report', trigger?: HTMLElement) => {
+  const openPanel = (p: 'add' | 'info' | 'verify' | 'report' | 'rejoin', trigger?: HTMLElement) => {
     if (!panel) detailsTrigger.current = trigger ?? document.activeElement as HTMLElement | null
     setDetailsVersion((version) => version + 1)
     setPanel(p)
@@ -1532,6 +1552,7 @@ function Conversation({
       { label: isGroup ? 'Group video call' : 'Video call', onSelect: () => startCall(true) },
     ] : []),
     ...(isGroup ? [{ label: 'Group info', onSelect: () => openPanel('info') }] : []),
+    ...(channel.canVerifyRejoin ? [{ label: active ? 'Verify a returning device' : 'Rejoin with verification', onSelect: () => openPanel('rejoin') }] : []),
     ...(peer ? [{ label: 'Verify safety number', onSelect: () => openPanel('verify') }] : []),
     ...(active && (!channel.channelParentId || channel.canInviteToRestrictedChannel) ? [{ label: channel.channelParentId ? 'Invite to private channel' : 'Add people', onSelect: () => openPanel('add') }] : []),
     ...(peer ? [{ label: 'Report', onSelect: () => openPanel('report') }] : []),
@@ -1592,7 +1613,9 @@ function Conversation({
   // Seen while visible: read receipts go out (FR-MSG-5).
   useEffect(() => {
     if (request) return
-    const mark = () => document.visibilityState === 'visible' && void core.markRead(id)
+    const mark = () => document.visibilityState === 'visible' && void core.markRead(id).catch((error: unknown) => {
+      console.warn('marking messages read failed', error)
+    })
     mark()
     document.addEventListener('visibilitychange', mark)
     return () => document.removeEventListener('visibilitychange', mark)
@@ -1648,6 +1671,8 @@ function Conversation({
   const attach = async (file: File | undefined, recorded?: MediaInfo) => {
     if (picker.current) picker.current.value = ''
     if (sendPaused || !file) return
+    // Capture the displayed membership before the caption and media probe await.
+    const rejoinGeneration = channel.rejoinGeneration ?? ''
     if (replyTo) {
       setAttachError('Send or cancel your text reply before attaching a file.')
       return
@@ -1665,7 +1690,7 @@ function Conversation({
         const media = recorded ?? (await probeClip(file).catch(() => undefined))
         if (!drafts.isActive()) throw new Error('The account session changed.')
         scrollToBottom()
-        return core.sendFile(id, file, caption.text.trim(), media, revision)
+        return core.sendFile(id, file, caption.text.trim(), media, revision, rejoinGeneration)
       })
       if (accepted) scrollToBottom()
     } catch (e) {
@@ -1819,7 +1844,7 @@ function Conversation({
               </span>
               {isGroup && <span className="muted small">{memberCount} people</span>}
               <span className="conversation-connection muted" role="status" aria-label="Conversation connection" hidden={connection === 'online'}>
-                {connection === 'connecting' ? 'Connecting…' : connection === 'offline' ? 'Offline' : ''}
+                {connection === 'connecting' ? 'Connecting…' : connection === 'offline' ? 'Offline' : connection === 'auth-rejected' ? 'Sign-in rejected' : connection === 'auth-retrying' ? 'Retrying sign-in…' : ''}
               </span>
               <VerificationBadge status={verification} />
             </span>
@@ -1849,6 +1874,7 @@ function Conversation({
           <Menu key={id} triggerLabel="Conversation menu" triggerDescriptionId={recipientDescriptionId} triggerContent="⋮" items={menuItems} />
         </div>
       </header>
+      {(connection === 'auth-rejected' || connection === 'auth-retrying') && <AuthenticationRejected core={core} retrying={connection === 'auth-retrying'} />}
       {isGroup && active && !request && <OngoingCall core={core} groupCalls={groupCalls} id={id} title={title} />}
       {verification === 'changed' && panel !== 'verify' && (
         <p className="notice warning" role="note">
@@ -2088,7 +2114,7 @@ function Conversation({
           <h2 id={detailsHeadingId}>Conversation details</h2>
         </header>
         <div className="details-content">
-          {isGroup ? (
+          {panel === 'rejoin' ? <VerifiedRejoin key={detailsVersion} core={core} id={id} title={title} active={active} storageRetry={channel.rejoinStorageRetry} /> : isGroup ? (
             <GroupInfo
               key={detailsVersion}
               core={core}

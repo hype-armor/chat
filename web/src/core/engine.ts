@@ -8,6 +8,7 @@ import { bindingMatches, validReaction, reactionStates, reactionChips, type Reac
 import { matchesRestrictedChannelRoster, type ChannelDevice } from './restrictedChannel'
 import { acceptsRestrictedChannelInfo, authenticatedChannelRoster, missingRestrictedChannelDevices, restrictedInviteRoster, revokedRestrictedChannelDevices } from './restrictedChannelRoster'
 import { applyGroupTopic, applyGroupTopicSnapshot, compareTopic, MAX_GROUP_TOPIC_BYTES, nextGroupTopicClock, type GroupTopic } from './groupTopic'
+import { REJOIN_TTL_SECONDS, encodeRejoinApproval, encodeRejoinRequest, parseRejoinApproval, parseRejoinRequest, rejoinHash, sameRejoinRequest, type RejoinAcceptance, type RejoinApproval, type RejoinRequest } from './rejoin'
 
 import init, {
   AttachmentView,
@@ -28,7 +29,7 @@ import init, {
   safetyNumber,
   sealedLength,
 } from './pkg/chat_core.js'
-import { ApiError, type Registered, api, fromBase64, toBase64 } from './api'
+import { ApiError, CredentialRejectedError, type Registered, acceptCredential, api, credentialGeneration, fromBase64, rejectCredential, toBase64 } from './api'
 import { isAvatar, prepareAvatar } from './avatar'
 import {
   type CommitOutcome,
@@ -109,6 +110,7 @@ import type {
   DeviceInfo,
   StorageUsage,
   InviteOffer,
+  LinkCancelOutcome,
   LinkOffer,
   LocationInfo,
   LocalityInfo,
@@ -136,7 +138,7 @@ import {
 import { type MediaTransformOptions, frameTransform } from './media'
 import { CALL_KINDS, type CallEnd, type CallRecord, GIVE_UP_MS, STALE_OFFER_MS, callNotice, isMissedCallNotice, safeSignalText } from './calls'
 import { acceptsGroupInfo, designatedCommitter, isGroupView, parseAdmins } from './roles'
-import { SecureStore } from './storage'
+import { BACKUP_SETUP_INTENT, SecureStore } from './storage'
 import { TypingClock, TypingLeases, TYPING_REFRESH_MS, TYPING_TTL_MS } from './typing'
 import { buildReplyLookup, hashHex, replyPreview, validContentHash, validReplyId } from './replies'
 
@@ -155,12 +157,25 @@ const TOPIC_RECOVERY_WAIT_MS = 15_000
 const TOPIC_RECOVERY_MAX_SKEW_MS = 60_000
 const MAX_DISPLAY_NAME_LENGTH = 64
 /** Envelopes held for conversations not yet joined (see `onDeliver`). */
+interface LinkAttempt {
+  code?: string
+  cancelRequested?: boolean
+  outcomeUnknown?: boolean
+  cancellation?: Promise<LinkCancelOutcome>
+  flight?: Promise<unknown>
+  setupError?: 'retryable' | 'incomplete'
+  packages?: string[]
+  committed?: boolean
+  signedIn?: boolean
+}
+
 const MAX_EARLY = 200
-/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_POLL_MS = 2_000
+/** Link codes live 10 minutes on the server (ADR-0019). */
 const LINK_TTL_MS = 10 * 60_000
 /** How long the approving device waits for the new one to register. */
 const LINK_APPROVAL_WAIT_MS = 2 * 60_000
+const LINK_KEY_SETUP_ALERT = 'link-key-packages'
 
 /** Ordered MLS membership bound to the conversation object before a directory query. */
 type SyncRoster = { conversation: Conversation; members: string[] }
@@ -225,6 +240,10 @@ type Conversation = {
   channelRenameCandidate?: ChannelInfoCandidate
   /** Admin account ids in priority order (groups only, ADR-0016). */
   admins?: string[]
+  /** An established ordinary group stays a group after members leave. */
+  ordinaryGroup?: boolean
+  /** Current accounts that require an explicit grant, not a cached admin list. */
+  adminGrantRequired?: string[]
   /** 'left' or 'removed': history stays readable, sending is disabled. */
   status?: 'left' | 'removed' | 'restoring'
   /** The account's private conversation of its own devices (ADR-0019); hidden. */
@@ -312,6 +331,7 @@ type PendingCommit = {
   commitHash: string
   /** The removal commit also goes to this device as a receipt, ordered before successors. */
   repairReceipt?: { messageId: string; envelope: string; removed: string[] }
+  verifiedRejoin?: true
   /**
    * For commits that add people. Their welcome travels with the commit (the
    * server accepts both together, ADR-0017); this records who was invited.
@@ -326,6 +346,8 @@ type HeaderLocality = { source: string; from: string; device: string; sentAt: nu
 
 type State = {
   conversations: Record<string, Conversation>
+  /** Replay records belong to this device only, not backup or own-device sync. */
+  rejoinAccepted?: Record<string, RejoinAcceptance>
   /** Device-local accepted topic state; not included in backups or device sync. */
   groupTopics?: Record<string, GroupTopic>
   groupTopicGenerations?: Record<string, number>
@@ -409,6 +431,9 @@ type BackupPayload = {
   messages: Record<string, StoredMessage[]>
 }
 
+type BackupSetupIntent = { accountId: string; deviceId: string; verifier: string }
+const MAX_BACKUP_SETUP_INTENTS = 16
+
 const emptyState = (): State => ({
   conversations: {},
   names: {},
@@ -440,6 +465,8 @@ export class Engine {
   private pending?: PendingClient
   private state: State = emptyState()
   private recent = new RecentIds()
+  private rejoinRequest?: { request: RejoinRequest; session: { accountId: string; epoch: number }; monotonicExpiry: number; lastWall: number;
+    approval?: RejoinApproval; approvalCode?: string; storageRetry?: boolean }
   private ws?: WebSocket
   // A failed delivery can leave the in-memory MLS and application state changed.
   private deliveryFenced = false
@@ -478,6 +505,10 @@ export class Engine {
   private waiters = new Map<number, (frame: ServerFrameView | undefined) => void>()
   private reconnectMs = 1000
   private reconnectTimer?: ReturnType<typeof setTimeout>
+  /** A refused credential needs an explicit retry, not an automatic reconnect loop. */
+  private authRejected = false
+  /** Network responses are fenced separately from the local MLS lifecycle. */
+  private transportEpoch = 0
   private flushing = false
   /** The outbox entry currently being sent; it cannot safely be replaced. */
   private sendingOutboxId?: string
@@ -488,14 +519,15 @@ export class Engine {
   private backupDirty = false
   private backupGeneration = 0
   private backupTimer?: ReturnType<typeof setInterval>
+  private backupOffer?: { key: string; session: ReturnType<Engine['deletionSession']> }
+  private backupSetupOperation?: AbortController
   private keyCheckTimer?: ReturnType<typeof setInterval>
   private memberCheckTimer?: ReturnType<typeof setInterval>
   /** Pending own-device reconciliation (see `syncOwnDevices`). */
   private syncTimer?: ReturnType<typeof setTimeout>
   /** Sync runs, one after another (a caller may need the next one to finish). */
   private syncChain: Promise<void> = Promise.resolve()
-  /** The link code this (signed-out) device is waiting on. */
-  private linkCode?: string
+  private linkAttempt?: LinkAttempt
   private notice?: string
   /** Receipts to send, per conversation, batched (see `queueReceipt`). */
   private receipts = new Map<string, { delivered: string[]; read: string[] }>()
@@ -528,6 +560,8 @@ export class Engine {
   private deletionKnown = new Map<string, DeletionOriginal[]>()
   private draftEpoch = 0
   private endingSession = false
+  private startingDirectChats = new Map<string, { account: Account; core: CoreClient; epoch: number; promise: Promise<string> }>()
+  private acceptingDirectChats = new Set<string>()
   private usernameRefresh: Promise<void> = Promise.resolve()
   private usernameBackgroundSync?: Promise<void>
   private deletionInProgress = false
@@ -555,13 +589,13 @@ export class Engine {
   /** Hide pending topic mutations from all summary reads until the batch succeeds. */
   private pendingTopicViews = new Map<string, { topic: GroupTopic | undefined; accountId: string; epoch: number }>()
 
-  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean } = {}) {}
+  constructor(private readonly emit: (event: CoreEvent) => void, private readonly options: { groupTopics?: boolean; restrictedChannels?: boolean; exclusiveStorage?: boolean } = {}) {}
 
   async start() {
     this.starting = true
     // Back on the network: reconnect now rather than after the back-off.
     self.addEventListener('online', () => {
-      if (this.starting || this.ws || !this.account) return
+      if (this.starting || this.ws || !this.account || this.linkActivationPending() || this.authRejected) return
       clearTimeout(this.reconnectTimer)
       this.reconnectMs = 1000
       this.syncUsername()
@@ -599,15 +633,25 @@ export class Engine {
 
   view(): AppView {
     if (!this.store) return { phase: 'loading' }
-    if (!this.account) return { phase: 'signed-out', notice: this.notice }
+    const attempt = this.linkAttempt
+    if (!this.account || this.linkActivationPending()) {
+      return {
+        phase: 'signed-out', notice: this.notice,
+        ...(attempt?.setupError ? { linkSetupError: attempt.setupError } : {}),
+        ...(attempt?.outcomeUnknown ? { linkOutcomeUnknown: true as const } : {}),
+      }
+    }
     const conversations = Object.values(this.state.conversations)
-      .filter((c) => !c.self && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
+      .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
       .sort((a, b) => b.lastAt - a.lastAt)
       .map((c) => ({
         id: c.id,
         title: this.title(c),
-        isGroup: isGroupView(c),
+        isGroup: isGroupView(c) || !!this.state.rejoinAccepted?.[c.id],
+        canVerifyRejoin: this.options.exclusiveStorage && this.ordinaryRejoinGroup(c),
+        rejoinStorageRetry: this.rejoinRequest?.request.group === c.id && this.rejoinRequest.storageRetry,
+        rejoinGeneration: this.state.rejoinAccepted?.[c.id]?.welcomeId,
         ...this.restrictedChannelSummary(c),
         ...this.groupTopicSummary(c.id),
         amAdmin: (c.admins ?? []).includes(this.myAccount()),
@@ -631,7 +675,7 @@ export class Engine {
       },
       connection: this.connection,
       conversations,
-      alerts: this.state.alerts,
+      alerts: this.state.alerts.map((alert) => alert.id === LINK_KEY_SETUP_ALERT ? { ...alert, dismissible: false as const } : alert),
       readReceipts: this.state.readReceipts,
       typingIndicators: this.state.typingIndicators !== false,
       relayCalls: this.state.relayCalls ?? false,
@@ -876,6 +920,7 @@ export class Engine {
 
   /** Creates the account with this device as its first (ADR-0021). */
   async signUp(username: string, displayName: string, invite?: string) {
+    this.assertCanOnboard()
     const name = validDisplayName(displayName)
     this.pending ??= new PendingClient()
     const reg = await api.register(username.trim(), invite?.trim() || undefined, toBase64(this.pending.publicKey()))
@@ -893,7 +938,7 @@ export class Engine {
   }
 
   /** `prepare` runs after the new identity exists and before connecting. */
-  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>) {
+  private async register(reg: Registered, displayName: string, prepare?: () => Promise<void>, link?: LinkAttempt) {
     await this.exclusive(async () => {
       this.draftEpoch++
       this.pendingTopicViews.clear()
@@ -909,6 +954,7 @@ export class Engine {
       this.pendingSyncs = []
       this.deletionClock = new TypingClock()
       this.endingSession = false
+      this.authRejected = false
       this.draftChanges.clear()
       this.core = this.pending!.intoClient(makeIdentity(reg.account_id, reg.device_id))
       this.pending = undefined
@@ -921,41 +967,191 @@ export class Engine {
         token: reg.token,
       }
       this.state = emptyState()
-      const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
-      await this.persist()
-      await this.store.putJson('account', this.account)
-      await api.uploadKeyPackages(reg.token, packages.map(toBase64))
-      await prepare?.()
+      if (link) {
+        await this.persistLinkedIdentity(link)
+      } else {
+        const packages = this.core.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]
+        await this.persist()
+        await this.store.putJson('account', this.account)
+        await api.uploadKeyPackages(reg.token, packages.map(toBase64))
+        await prepare?.()
+      }
     })
-    this.connect()
-    this.emitView()
+    if (!link) {
+      this.connect()
+      this.emitView()
+    }
   }
 
   // ---- backup and restore (ADR-0022) -----------------------------------------
 
-  /** Turns backups on with a new recovery key; returns it, to show once. */
-  async setupBackup(): Promise<string> {
+  /** Checks the account configuration in the worker, not the UI. */
+  async backupStatus(): Promise<{ configured: boolean; snapshot_recorded: boolean }> {
+    const session = this.deletionSession()
     const { account } = this.ready()
-    const recovery = newRecoveryKey()
-    const keys = await deriveBackupKeys(recovery)
-    await api.setBackupKey(account.token, toBase64(await sha256(keys.auth)))
-    await this.store.putKey('backup', keys.encryption)
-    await this.exclusive(async () => {
-      this.state.backup = {}
-      await this.persist()
-    })
-    await this.backupNow()
-    return formatRecoveryKey(recovery)
+    const status = await api.backupStatus(account.token)
+    this.assertDeletionSession(session)
+    if (typeof status?.configured !== 'boolean' || typeof status.snapshot_recorded !== 'boolean' || (!status.configured && status.snapshot_recorded)) {
+      throw new Error('Cannot verify account backup status')
+    }
+    return { configured: status.configured, snapshot_recorded: status.snapshot_recorded }
+  }
+
+  private requireBackupSetup() {
+    if (!this.options.exclusiveStorage) throw new Error('Backup setup needs a browser that can lock this device’s storage.')
+    if (this.state.backup || this.backupSetupOperation) throw new Error('Backup is already active or setup is in progress on this device.')
+  }
+
+  /** Generate only. Do not register or write a key before the user saves it. */
+  async setupBackup(): Promise<string> {
+    const session = this.deletionSession()
+    this.requireBackupSetup()
+    const status = await this.backupStatus()
+    this.assertDeletionSession(session)
+    this.requireBackupSetup()
+    if (status.configured) throw new Error('This account already has a backup key. This device cannot replace it.')
+    const key = formatRecoveryKey(newRecoveryKey())
+    this.backupOffer = { key, session }
+    return key
+  }
+
+  cancelBackupSetup(key: string) {
+    if (this.backupOffer?.key === key) this.backupOffer = undefined
+  }
+
+  async confirmBackupSetup(key: string) {
+    const offer = this.backupOffer
+    if (!offer || offer.key !== key) throw new Error('This setup offer has ended. Start backup setup again.')
+    this.assertDeletionSession(offer.session)
+    this.backupOffer = undefined
+    await this.finishBackupSetup(key, true)
+  }
+
+  async backupSetupPending(): Promise<boolean> {
+    const session = this.deletionSession()
+    const { account } = this.ready()
+    if (!this.options.exclusiveStorage || this.state.backup) return false
+    const intents = await this.backupSetupIntents(account)
+    this.assertDeletionSession(session)
+    return intents.length > 0
+  }
+
+  private async backupSetupIntents(account: Account): Promise<BackupSetupIntent[]> {
+    const intents = await this.store.getJson<BackupSetupIntent[]>(BACKUP_SETUP_INTENT)
+    return (intents ?? []).filter((intent) => intent.accountId === account.accountId && intent.deviceId === account.deviceId)
+  }
+
+  async resumeBackupSetup(key: string) {
+    await this.finishBackupSetup(key, false)
+  }
+
+  private async finishBackupSetup(text: string, create: boolean) {
+    this.requireBackupSetup()
+    const session = this.deletionSession()
+    const { account } = this.ready()
+    const recovery = parseRecoveryKey(text)
+    if (!recovery) throw new Error('Enter the recovery key you saved for this setup.')
+    if (this.authRejected) throw new CredentialRejectedError()
+    const credential = credentialGeneration(account.token)
+    const operation = new AbortController()
+    this.backupSetupOperation = operation
+    const currentSession = () => {
+      this.assertDeletionSession(session)
+      operation.signal.throwIfAborted()
+      if (this.backupSetupOperation !== operation || this.state.backup) throw new Error('This backup setup has ended.')
+    }
+    const current = () => {
+      currentSession()
+      if (credentialGeneration(account.token) !== credential) throw new CredentialRejectedError()
+    }
+    try {
+      const keys = await deriveBackupKeys(recovery)
+      const verifier = toBase64(await sha256(keys.auth))
+      const identity = { accountId: account.accountId, deviceId: account.deviceId }
+      await this.exclusive(async () => {
+        current()
+        const intents = await this.backupSetupIntents(account)
+        current()
+        if (create) {
+          // Keep older confirmed verifiers. An earlier create may still
+          // commit after the UI sees an unconfigured account and starts over.
+          if (intents.length >= MAX_BACKUP_SETUP_INTENTS) {
+            throw new Error('Too many unresolved backup setups. Keep your saved recovery keys. This device will not register another key.')
+          }
+          await this.store.putJson(BACKUP_SETUP_INTENT, [...intents, { ...identity, verifier } satisfies BackupSetupIntent])
+        } else if (!intents.some((intent) => intent.verifier === verifier)) {
+          throw new Error('Enter a saved recovery key for a setup started on this device.')
+        }
+        current()
+      })
+      current()
+      if (create) {
+        await api.createBackupKey(account.token, verifier, operation.signal)
+        current()
+      }
+      const generation = this.deletionGeneration
+      const { payload, backupGeneration } = await this.exclusive(async () => {
+        current()
+        return this.captureBackup(account)
+      })
+      const sealed = await sealBackup(keys.encryption, payload)
+      current()
+      if (generation !== this.deletionGeneration) throw new Error('History changed during setup. Resume with your saved key.')
+      await api.uploadFirstBackup(account.token, verifier, sealed, operation.signal)
+      current()
+      await this.exclusive(async () => {
+        current()
+        const backup = { lastAt: payload.createdAt }
+        await this.persist({ markBackupDirty: false, write: { kind: 'activateBackup', key: keys.encryption, backup, signal: operation.signal } })
+        // Sync memory with an atomic local commit. It had an acknowledged
+        // first upload and passed the transport fence before it started.
+        currentSession()
+        this.state.backup = backup
+        this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
+      })
+      this.assertDeletionSession(session)
+      this.emitView()
+    } finally {
+      if (this.backupSetupOperation === operation) this.backupSetupOperation = undefined
+    }
   }
 
   async turnOffBackup() {
+    if (this.backupSetupOperation || !this.state.backup) throw new Error('This device has no active backup to turn off.')
+    const session = this.deletionSession()
     await api.deleteBackup(this.ready().account.token)
-    await this.store.putKey('backup', undefined)
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      await this.store.putKey('backup', undefined)
+      this.assertDeletionSession(session)
       this.state.backup = undefined
       await this.persist()
     })
+    this.assertDeletionSession(session)
     this.emitView()
+  }
+
+  /** Capture owned data under the mutation lock before sealing it. */
+  private async captureBackup(account: Account) {
+    const backupGeneration = this.backupGeneration
+    const messages: Record<string, StoredMessage[]> = {}
+    const conversations: State['conversations'] = {}
+    for (const c of Object.values(this.state.conversations)) {
+      if (c.self || (!c.channelParentId && awaitingChannelBinding(c))) continue
+      conversations[c.id] = c
+      messages[c.id] = await this.stored(c.id)
+    }
+    const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
+    const payload = structuredClone({
+      version: 1,
+      deletions: await this.readDeletions(),
+      createdAt: Date.now(),
+      displayName: account.displayName,
+      avatar: account.avatar,
+      state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
+      messages,
+    } satisfies BackupPayload)
+    return { payload, backupGeneration }
   }
 
   /** Encrypts this device's history and uploads it. */
@@ -963,43 +1159,33 @@ export class Engine {
     const session = this.deletionSession()
     const generation = this.deletionGeneration
     const { account } = this.ready()
+    const credential = credentialGeneration(account.token)
+    const startedRejected = this.authRejected
+    const current = () => {
+      this.assertDeletionSession(session)
+      if (startedRejected || credentialGeneration(account.token) !== credential) throw new CredentialRejectedError()
+    }
     const key = await this.store.getKey('backup')
     this.assertDeletionSession(session)
     if (!key || !this.state.backup) return
+    current()
     const { payload, backupGeneration } = await this.exclusive(async () => {
-      this.assertDeletionSession(session)
-      const backupGeneration = this.backupGeneration
-      const messages: Record<string, StoredMessage[]> = {}
-      const conversations: State['conversations'] = {}
-      for (const c of Object.values(this.state.conversations)) {
-        if (c.self || (!c.channelParentId && awaitingChannelBinding(c))) continue
-        conversations[c.id] = c
-        messages[c.id] = await this.stored(c.id)
-      }
-      const { names, avatars, usernames, blocked, verified, keys, readReceipts } = this.state
-      const payload = structuredClone({
-        version: 1,
-        deletions: await this.readDeletions(),
-        createdAt: Date.now(),
-        displayName: account.displayName,
-        avatar: account.avatar,
-        state: { conversations, names, avatars, usernames, blocked, verified, keys, readReceipts },
-        messages,
-      } satisfies BackupPayload)
-      return { payload, backupGeneration }
+      current()
+      return this.captureBackup(account)
     })
+    current()
     const sealed = await sealBackup(key, payload)
-    this.assertDeletionSession(session)
+    current()
     if (generation !== this.deletionGeneration) return
     await api.uploadBackup(account.token, sealed)
-    this.assertDeletionSession(session)
+    current()
     if (generation !== this.deletionGeneration) return
     await this.exclusive(async () => {
-      this.assertDeletionSession(session)
+      current()
       if (generation !== this.deletionGeneration || !this.state.backup) return
       this.state.backup.lastAt = payload.createdAt
       // Writing the upload status is not a change to the backup payload.
-      await this.persist(false)
+      await this.persist({ markBackupDirty: false })
       this.assertDeletionSession(session)
       this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
     })
@@ -1012,7 +1198,7 @@ export class Engine {
    * this device back (ADR-0022).
    */
   async restore(username: string, recoveryText: string) {
-    if (this.account) throw new Error('Already signed in')
+    this.assertCanOnboard()
     const recovery = parseRecoveryKey(recoveryText)
     if (!recovery) throw new Error('A recovery key is 26 letters and digits, like ABCD-EFGH-…')
     const keys = await deriveBackupKeys(recovery)
@@ -1054,43 +1240,182 @@ export class Engine {
 
   // ---- linked devices (ADR-0019) ---------------------------------------------
 
-  /**
-   * On a new device: gets a link code to show, then waits in the background
-   * until a signed-in device approves it and registers this device.
-   */
-  async startLink(): Promise<LinkOffer> {
+  /** Account and core exist in memory before linked sign-in is safe to activate. */
+  private linkActivationPending(): boolean {
+    return this.linkAttempt?.committed === true && !this.linkAttempt.signedIn
+  }
+
+  private assertCanOnboard() {
     if (this.account) throw new Error('Already signed in')
-    const { code } = await api.linkStart()
-    this.pending ??= new PendingClient()
-    this.linkCode = code
-    void this.awaitLink(code, Date.now() + LINK_TTL_MS)
-    const qr = encodeQr(linkText(code))
-    const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
-    qr.free()
-    return offer
+    if (this.linkAttempt) throw new Error('Check or cancel the current device link first')
   }
 
-  cancelLink() {
-    this.linkCode = undefined
+  /** Gets a code, then polls in the background until the link completes. */
+  async startLink(): Promise<LinkOffer> {
+    this.assertCanOnboard()
+    const attempt: LinkAttempt = {}
+    this.linkAttempt = attempt
+    try {
+      const { code } = await api.linkStart()
+      if (this.linkAttempt !== attempt) throw new Error('Device link cancelled')
+      this.pending ??= new PendingClient()
+      const qr = encodeQr(linkText(code))
+      const offer = { code, qrSize: qr.size, qrModules: Array.from(qr.modules) }
+      qr.free()
+      attempt.code = code
+      void this.awaitLink(attempt, code, Date.now() + LINK_TTL_MS)
+      return offer
+    } catch (e) {
+      if (this.linkAttempt === attempt) this.linkAttempt = undefined
+      throw e
+    }
   }
 
-  private async awaitLink(code: string, until: number) {
-    while (this.linkCode === code && Date.now() < until) {
+  async cancelLink(): Promise<LinkCancelOutcome> {
+    const attempt = this.linkAttempt
+    if (!attempt?.code) {
+      // Code creation can still be in flight, but it cannot start polling.
+      this.linkAttempt = undefined
+      return 'cancelled'
+    }
+    attempt.cancelRequested = true
+    if (attempt.committed) {
+      this.publishLinkRace(attempt)
+      return 'completed'
+    }
+    if (attempt.cancellation) return attempt.cancellation
+    const cancellation = this.cancelLinkAtRelay(attempt, attempt.code)
+    attempt.cancellation = cancellation
+    try {
+      return await cancellation
+    } finally {
+      attempt.cancellation = undefined
+    }
+  }
+
+  private async cancelLinkAtRelay(attempt: LinkAttempt, code: string): Promise<LinkCancelOutcome> {
+    const outcome = await api.linkCancel(code).catch(() => undefined)
+    if (outcome === 'completed' || attempt.committed) {
+      attempt.committed = true
+      return 'completed'
+    }
+    if (outcome === 'cancelled') {
+      if (this.linkAttempt === attempt) {
+        this.linkAttempt = undefined
+        if (attempt.outcomeUnknown) this.emitView()
+      }
+      return 'cancelled'
+    }
+    return 'checking'
+  }
+
+  private publishLinkRace(attempt: LinkAttempt) {
+    const id = 'link-completed-during-cancel'
+    if (this.linkAttempt !== attempt || !attempt.cancelRequested || !attempt.signedIn || this.state.alerts.some((a) => a.id === id)) return
+    this.state.alerts.push({ id, text: 'This device finished linking before cancellation. If you did not intend to link it, remove it from Linked devices on another signed-in device. Removal does not undo earlier access.' })
+    this.emitView()
+  }
+
+  /** Leave onboarding without claiming cancellation or discarding a usable local session. */
+  async leaveLink(): Promise<boolean> {
+    const attempt = this.linkAttempt
+    if (!attempt || (!attempt.cancelRequested && !attempt.outcomeUnknown && !attempt.setupError)) return false
+    await attempt.flight
+    if (this.linkAttempt !== attempt || attempt.signedIn) return false
+    if (attempt.flight || attempt.cancellation) throw new Error('The device link is still being checked')
+    // The identity was never stored or its atomic storage transaction failed.
+    // Do not reuse it for a different account, or revoke the relay device.
+    this.pending = undefined
+    this.core = undefined
+    this.account = undefined
+    this.state = emptyState()
+    this.linkAttempt = undefined
+    this.notice = attempt.committed
+      ? 'The server linked a device. Leaving did not cancel the link. Check Linked devices on the approving device.'
+      : 'The link outcome is unknown. Leaving did not cancel the link. Check Linked devices on the approving device.'
+    this.emitView()
+    return true
+  }
+
+  async retryLinkSetup() {
+    const attempt = this.linkAttempt
+    if (attempt?.setupError !== 'retryable' || attempt.flight) throw new Error('Device sign-in cannot retry now')
+    await this.trackLinkFlight(attempt, this.finishLinkSetup(attempt, () =>
+      this.exclusive(() => this.persistLinkedIdentity(attempt))))
+  }
+
+  private async trackLinkFlight<T>(attempt: LinkAttempt, flight: Promise<T>): Promise<T> {
+    attempt.flight = flight
+    try {
+      return await flight
+    } finally {
+      attempt.flight = undefined
+    }
+  }
+
+  private async awaitLink(attempt: LinkAttempt, code: string, until: number) {
+    const current = () => this.linkAttempt === attempt && !attempt.cancelRequested
+    while (current() && Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, LINK_POLL_MS))
-      if (this.linkCode !== code || !this.pending) return
+      if (!current() || !this.pending) return
+      if (Date.now() >= until) break
+      const identity = toBase64(this.pending.publicKey())
+      if (!await this.trackLinkFlight(attempt, this.pollLinkCompletion(attempt, code, identity))) return
+    }
+    this.markLinkOutcomeUnknown(attempt)
+  }
+
+  private markLinkOutcomeUnknown(attempt: LinkAttempt) {
+    if (this.linkAttempt !== attempt || attempt.cancelRequested || attempt.committed || attempt.outcomeUnknown) return
+    attempt.outcomeUnknown = true
+    this.emitView()
+  }
+
+  private async pollLinkCompletion(attempt: LinkAttempt, code: string, identity: string): Promise<boolean> {
+    let reg: Registered
+    try {
+      reg = await api.linkComplete(code, identity)
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 404)) return true
+      // A missing offer may have expired or been used before a completion reply was lost.
+      this.markLinkOutcomeUnknown(attempt)
+      return false
+    }
+    if (this.linkAttempt !== attempt) return false
+    attempt.committed = true
+    // No name until the first DeviceSync from another device brings it.
+    await this.finishLinkSetup(attempt, () => this.register(reg, '', undefined, attempt))
+    return false
+  }
+
+  /** Store credentials, core and app state together before offering any public keys. */
+  private async persistLinkedIdentity(attempt: LinkAttempt) {
+    attempt.packages ??= (this.core!.keyPackages(KEY_PACKAGE_TARGET) as Uint8Array[]).map(toBase64)
+    await this.persist({ write: { kind: 'linkedIdentity' } })
+  }
+
+  private async finishLinkSetup(attempt: LinkAttempt, setup: () => Promise<void>) {
+    try {
+      await setup()
+    } catch {
+      attempt.setupError = this.account && this.core ? 'retryable' : 'incomplete'
+      this.emitView()
+      return
+    }
+    // The session is durable. A failed upload must not erase it or leave onboarding waiting.
+    if (attempt.packages) {
       try {
-        const reg = await api.linkComplete(code, toBase64(this.pending.publicKey()))
-        this.linkCode = undefined
-        // No name until the first DeviceSync from another device brings it;
-        // until then this device introduces itself to no one.
-        await this.register(reg, '')
-        return
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 409) continue // not approved yet
-        if (e instanceof ApiError && e.status === 404) return // expired
-        console.warn('link polling failed', e)
+        await api.uploadKeyPackages(this.account!.token, attempt.packages, 10_000)
+      } catch {
+        this.state.alerts.push({ id: LINK_KEY_SETUP_ALERT, text: 'This device is linked. Key upload was not confirmed. The app checks key availability when it connects.' })
       }
     }
+    attempt.packages = undefined
+    attempt.setupError = undefined
+    attempt.signedIn = true
+    this.publishLinkRace(attempt)
+    this.connect()
+    this.emitView()
   }
 
   /**
@@ -1151,14 +1476,15 @@ export class Engine {
 
   /** Retry uncertain changes and refresh other devices' changes in the background. */
   private syncUsername(): void {
-    if (!this.account || this.usernameBackgroundSync) return
+    if (!this.account || this.usernameBackgroundSync || this.linkActivationPending()) return
     const account = this.account
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
     const pending = account.pendingUsername
     const retry = pending ? this.renameUsername(pending.username).catch(async () => {
       // An uncertain retry can fail after another device changes the name.
       // Refresh the authoritative name without clearing the pending request.
-      if (!this.endingSession && this.account === account && this.draftEpoch === epoch) await this.refreshUsername()
+      if (!this.endingSession && this.account === account && this.draftEpoch === epoch && this.transportEpoch === transportEpoch) await this.refreshUsername()
     }) : this.refreshUsername()
     const run = retry.catch(() => undefined)
     this.usernameBackgroundSync = run
@@ -1171,8 +1497,10 @@ export class Engine {
   private refreshUsername(): Promise<void> {
     const { account } = this.ready()
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
+    const sameSession = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
     const run = this.usernameRefresh.then(async () => {
-      const current = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+      const current = () => sameSession() && this.transportEpoch === transportEpoch
       if (!current()) throw new Error('The account session ended')
       const result = await api.currentAccount(account.token)
       await this.exclusive(async () => {
@@ -1184,7 +1512,7 @@ export class Engine {
         if (account.username !== result.username) {
           const updated = { ...account, username: result.username }
           await this.store.putJson('account', updated)
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.username = result.username
           this.emitView()
         }
@@ -1198,9 +1526,11 @@ export class Engine {
   async renameUsername(input: string): Promise<void> {
     const { account } = this.ready()
     const epoch = this.draftEpoch
+    const transportEpoch = this.transportEpoch
     const username = input.trim().toLowerCase()
     if (!/^[a-z][a-z0-9_]{2,19}\.[0-9]{2,4}$/.test(username)) throw new Error('Enter a username like name.42')
-    const current = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+    const sameSession = () => !this.endingSession && this.account === account && this.draftEpoch === epoch
+    const current = () => sameSession() && this.transportEpoch === transportEpoch
     const run = this.usernameRefresh.then(async () => {
       if (!current()) throw new Error('The account session ended')
       let pending = account.pendingUsername
@@ -1210,9 +1540,17 @@ export class Engine {
         await this.exclusive(async () => {
           if (!current()) throw new Error('The account session ended')
           await this.store.putJson('account', { ...account, pendingUsername: pending })
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.pendingUsername = pending
         })
+      }
+      if (!current()) {
+        // A rejection can race the durable write. Keep the intent in memory,
+        // then retry after recovery, even if recovery beat the write.
+        const resume = () => { if (sameSession() && this.connection === 'online') this.syncUsername() }
+        if (this.usernameBackgroundSync) void this.usernameBackgroundSync.then(resume)
+        else queueMicrotask(resume)
+        throw new Error('Sign-in changed while the username change was saved. It will retry after reconnection.')
       }
       try {
         const result = await api.renameAccount(account.token, pending.username, pending.requestId)
@@ -1223,7 +1561,7 @@ export class Engine {
           if (!current()) throw new Error('The account session ended')
           const updated = { ...account, username: result.username, pendingUsername: undefined }
           await this.store.putJson('account', updated)
-          if (!current()) throw new Error('The account session ended')
+          if (!sameSession()) throw new Error('The account session ended')
           account.username = result.username
           delete account.pendingUsername
           this.emitView()
@@ -1236,7 +1574,7 @@ export class Engine {
           await this.exclusive(async () => {
             if (!current()) return
             await this.store.putJson('account', { ...account, pendingUsername: undefined })
-            if (current()) delete account.pendingUsername
+            if (sameSession()) delete account.pendingUsername
           })
         }
         if (error instanceof ApiError && error.status === 404) {
@@ -1350,11 +1688,16 @@ export class Engine {
     await this.signOut('Your account was deleted.')
   }
 
-  /** Called when the server no longer knows this device (it was removed). */
+  /** Clear local data after a confirmed account deletion. */
   private async signOut(notice: string) {
+    this.rejoinRequest = undefined
+    this.backupOffer = undefined
+    this.backupSetupOperation?.abort()
+    this.backupSetupOperation = undefined
     // Invalidate queued RPCs and transport now, then clear after an in-flight write ends.
     this.endingSession = true
     this.draftEpoch++
+    this.startingDirectChats.clear()
     // A fetch for the old account can remain pending indefinitely. Do not
     // let it hold the next account's username synchronization queue.
     this.usernameRefresh = Promise.resolve()
@@ -1396,7 +1739,9 @@ export class Engine {
       this.headerLocalities.clear()
       this.account = undefined
       this.core = undefined
+      this.linkAttempt = undefined
       this.state = emptyState()
+      this.acceptingDirectChats.clear()
       this.draftChanges.clear()
       this.notice = notice
       await this.store.clear()
@@ -1606,10 +1951,11 @@ export class Engine {
   }
 
   /** Claims key packages for some devices (hex ids) of an account. */
-  private async deviceInvitee(account: string, devices: string[]): Promise<Invitee | undefined> {
+  private async deviceInvitee(account: string, devices: string[], checkSession?: () => void): Promise<Invitee | undefined> {
     const { account: me } = this.ready()
     if (devices.length === 0) return undefined
     const claimed = await api.claim(me.token, devices)
+    checkSession?.()
     const packages = new Map(Object.entries(claimed.key_packages).map(([id, kp]) => [deviceHex(id), kp]))
     const found = devices.filter((d) => packages.has(d))
     if (found.length === 0) return undefined
@@ -1643,9 +1989,9 @@ export class Engine {
   }
 
   /** This account's other devices, for new conversations. */
-  private async otherOwnDevices(): Promise<Invitee | undefined> {
+  private async otherOwnDevices(checkSession?: () => void): Promise<Invitee | undefined> {
     const thisDevice = deviceHex(this.ready().account.deviceId)
-    return this.ownInvitee(this.state.myDevices.filter((d) => d !== thisDevice))
+    return this.deviceInvitee(this.myAccount(), this.state.myDevices.filter((d) => d !== thisDevice), checkSession)
   }
 
   private async createSelfConversation(mine: string[], current: () => boolean) {
@@ -1763,7 +2109,11 @@ export class Engine {
 
   private applyMeta(conv: Conversation, meta: { name?: string; admins?: string[] }) {
     if (conv.name === undefined && meta.name) conv.name = meta.name
-    if ((conv.admins ?? []).length === 0 && meta.admins?.length) conv.admins = meta.admins
+    const rejoin = this.state.rejoinAccepted?.[conv.id]
+    const uninitializedAdmins = conv.admins === undefined || (!conv.ordinaryGroup && conv.admins.length === 0)
+    if (!rejoin?.awaitingMetadataFrom && uninitializedAdmins && meta.admins?.length) {
+      conv.admins = meta.admins.filter((admin) => !conv.adminGrantRequired?.includes(admin))
+    }
   }
 
   // ---- key packages ------------------------------------------------------------
@@ -1774,24 +2124,37 @@ export class Engine {
    * lead to a chat, and expire after 30 days.
    */
   private async replenishKeyPackages(known?: number, currentSocket: () => boolean = () => true) {
-    if (this.replenishing || !this.account || this.endingSession || !currentSocket()) return
+    if (this.replenishing || !this.account || this.endingSession || this.linkActivationPending() || !currentSocket()) return
     const session = this.draftSession()
-    const current = () => currentSocket() && !this.endingSession &&
+    const sameSession = () => !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
+    const current = () => currentSocket() && sameSession()
     this.replenishing = true
     try {
       const token = this.account.token
       const available = known ?? (await api.keyCount(token)).available
+      if (!current() || !Number.isSafeInteger(available) || available < 0) return
       const count = keyPackagesToUpload(available)
-      if (count === 0 || !current()) return
-      const packages = await this.exclusive(async () => {
-        if (!current()) return []
-        const fresh = this.core!.keyPackages(count) as Uint8Array[]
-        // Their private keys must be stored before anyone can use them.
-        await this.persist()
-        return fresh
+      if (count > 0) {
+        const packages = await this.exclusive(async () => {
+          if (!current()) return []
+          const fresh = this.core!.keyPackages(count) as Uint8Array[]
+          // Their private keys must be stored before anyone can use them.
+          await this.persist()
+          return fresh
+        })
+        if (!current() || packages.length === 0) return
+        await api.uploadKeyPackages(token, packages.map(toBase64))
+      }
+      if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+      await this.exclusive(async () => {
+        if (!current() || !this.state.alerts.some(({ id }) => id === LINK_KEY_SETUP_ALERT)) return
+        // Keep the warning visible and eligible for the next retry until the save commits.
+        await this.persist({ write: { kind: 'omitAlert', id: LINK_KEY_SETUP_ALERT } })
+        if (!sameSession()) return
+        this.state.alerts = this.state.alerts.filter(({ id }) => id !== LINK_KEY_SETUP_ALERT)
+        this.emitView()
       })
-      if (current() && packages.length > 0) await api.uploadKeyPackages(token, packages.map(toBase64))
     } catch (e) {
       console.warn('key package top-up failed', e)
     } finally {
@@ -2082,6 +2445,8 @@ export class Engine {
   }
 
   async dismissAlert(id: string) {
+    // This warning can clear only after key availability is confirmed and saved.
+    if (id === LINK_KEY_SETUP_ALERT) return
     await this.exclusive(async () => {
       this.state.alerts = this.state.alerts.filter((a) => a.id !== id)
       await this.persist()
@@ -2156,20 +2521,66 @@ export class Engine {
 
   async startChat(name: string): Promise<string> {
     const { account, core } = this.ready()
+    const epoch = this.draftEpoch
+    const check = () => this.checkAccountSession(account, core, epoch)
+    check()
     const username = name.trim().toLowerCase()
     if (username === account.username) throw new Error("You can't start a chat with yourself")
     const found = await api.lookup(account.token, username)
+    check()
     const peer = found.account_id.replaceAll('-', '').toLowerCase()
     if (peer === account.accountId.replaceAll('-', '').toLowerCase()) throw new Error("You can't start a chat with yourself")
-    const existing = Object.values(this.state.conversations).find((c) => !c.channelParentId && !awaitingChannelBinding(c) && c.peers.length === 1 && c.peers[0] === peer)
+    const pending = this.startingDirectChats.get(peer)
+    if (pending?.account === account && pending.core === core && pending.epoch === epoch) {
+      const id = await pending.promise
+      check()
+      return id
+    }
+    const promise = this.findOrCreateDirectChat(account, core, username, peer, found.device_ids, check)
+    const start = { account, core, epoch, promise }
+    this.startingDirectChats.set(peer, start)
+    try {
+      const id = await promise
+      check()
+      return id
+    } finally {
+      if (this.startingDirectChats.get(peer) === start) this.startingDirectChats.delete(peer)
+    }
+  }
+
+  private activeDirectChat(core: CoreClient, peer: string): Conversation | undefined {
+    return Object.values(this.state.conversations).find((c) => {
+      if (c.self || c.status || c.channelParentId || awaitingChannelBinding(c) || isGroupView(c) ||
+          c.peers.length !== 1 || c.peers[0] !== peer) return false
+      try { return core.isActive(fromHex(c.id)) } catch { return false }
+    })
+  }
+
+  private async findOrCreateDirectChat(account: Account, core: CoreClient, username: string, peer: string, peerDevices: string[], check: () => void): Promise<string> {
+    // Incoming delivery can put its Welcome in memory before the durable write.
+    const existing = await this.exclusive(async () => {
+      check()
+      return this.activeDirectChat(core, peer)
+    })
+    check()
     if (existing) return existing.id
 
-    const claimed = await api.claim(account.token, found.device_ids)
-    const devices = Object.keys(claimed.key_packages)
-    if (devices.length === 0) throw new Error('This contact has no keys available right now; try again later')
-    const own = await this.otherOwnDevices()
+    const invitation = await (async () => {
+      const claimed = await api.claim(account.token, peerDevices)
+      check()
+      const devices = Object.keys(claimed.key_packages)
+      if (devices.length === 0) throw new Error('This contact has no keys available right now; try again later')
+      return { claimed, devices, own: await this.otherOwnDevices(check) }
+    })().then((keys) => ({ keys } as const), (error: unknown) => ({ error } as const))
+    check()
 
-    const id = await this.exclusive(async () => {
+    const { id, created } = await this.exclusive(async () => {
+      check()
+      // A received invitation can establish this conversation even if the claims failed.
+      const existing = this.activeDirectChat(core, peer)
+      if (existing) return { id: existing.id, created: false }
+      if ('error' in invitation) throw invitation.error
+      const { claimed, devices, own } = invitation.keys
       const identities = [
         ...devices.map((d) => makeIdentity(peer, deviceHex(d))),
         ...(own?.identities ?? []),
@@ -2183,22 +2594,39 @@ export class Engine {
       this.checkIdentities(identities.slice(0, devices.length), keyPackages.slice(0, devices.length))
       const started = core.startConversation(identities, keyPackages, randomId())
       const id = toHex(started.conversationId)
+      this.acceptingDirectChats.add(id)
       this.state.usernames[peer] = username
       this.state.conversations[id] = { id, peers: [peer], lastAt: Date.now() }
-      await this.observeKeysIn(id)
-      const welcomeId = randomId()
-      this.state.outbox.push({
-        messageId: toHex(welcomeId),
-        conversationId: id,
-        envelope: toBase64(started.welcome),
-        recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
-      })
-      this.queueProfile(id)
-      await this.persist()
-      return id
+      try {
+        await this.observeKeysIn(id)
+        check()
+        const welcomeId = randomId()
+        this.state.outbox.push({
+          messageId: toHex(welcomeId),
+          conversationId: id,
+          envelope: toBase64(started.welcome),
+          recipients: [...devices.map(deviceHex), ...(own?.devices ?? [])],
+        })
+        this.queueProfile(id)
+        await this.persist()
+      } catch (error) {
+        // The MLS group exists in memory. Do not reuse it or transport its
+        // Welcome unless the snapshot and outbox were durably saved together.
+        // Sign-out instead clears this state under the same mutation lock.
+        if (!this.endingSession) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the original failure. */ }
+        }
+        throw error
+      }
+      this.acceptingDirectChats.delete(id)
+      return { id, created: true }
     })
-    this.emitView()
-    void this.flushOutbox()
+    check()
+    if (created) {
+      this.emitView()
+      void this.flushOutbox()
+    }
     return id
   }
 
@@ -2497,11 +2925,16 @@ export class Engine {
       if (!canSend()) throw new RestrictedAdmissionUnsent()
       await this.commitRestrictedChannelAddition(channelId, invitees, canSend)
     })
-    try { await attempt() } catch (error) {
-      if (!(error instanceof RestrictedAdmissionUnsent)) throw error
-      // A receipt or another application delivery can race the durable write.
-      // Apply queued deliveries, then retry once with the same unspent claims.
-      await attempt()
+    // Only a confirmed-unsent admission may reuse these claims. Each attempt
+    // releases the lock for queued deliveries and rechecks the entire plan.
+    for (let attempts = 0; ; attempts++) {
+      try {
+        await attempt()
+        break
+      } catch (error) {
+        if (!(error instanceof RestrictedAdmissionUnsent)) throw error
+        if (attempts >= 2) throw new Error('The channel is busy; try again after it synchronizes')
+      }
     }
     this.emitView()
     void this.flushOutbox()
@@ -2591,7 +3024,7 @@ export class Engine {
       const claimed = await api.claim(account.token, batch.map(({ device }) => uuid(device)))
       const keys = batch.map(({ device }) => {
         const encoded = claimed.key_packages[uuid(device)]
-        if (!encoded) throw new Error('A parent group device has no available keys; try again later')
+        if (!encoded) throw new Error('No key was available for a parent group device. Its keys may be unavailable, or this device may have reached its claim limit. Try again later.')
         return fromBase64(encoded)
       })
       this.checkIdentities(batch.map(({ account, device }) => makeIdentity(account, device)), keys)
@@ -2604,6 +3037,129 @@ export class Engine {
       const keyPackages = devices.map((device) => packages.get(device)!)
       return [{ ...person, devices, identities, keyPackages }]
     })
+  }
+
+  private ordinaryRejoinGroup(conv?: Conversation): conv is Conversation {
+    return !!conv && (isGroupView(conv) || !!this.state.rejoinAccepted?.[conv.id]) && !conv.self && !conv.channelParentId && !awaitingChannelBinding(conv) && !conv.request && conv.status !== 'restoring'
+  }
+
+  private rejoinCode(text: string) {
+    const qr = encodeQr(text)
+    try { return { qrSize: qr.size, qrModules: Array.from(qr.modules) } } finally { qr.free() }
+  }
+
+  private rejoinStillOpen(open: NonNullable<Engine['rejoinRequest']>) {
+    const wall = Date.now()
+    if (this.endingSession || this.rejoinRequest !== open || open.session.epoch !== this.draftEpoch ||
+        open.session.accountId !== this.account?.accountId || wall < open.lastWall ||
+        wall >= open.request.expires * 1000 || performance.now() >= open.monotonicExpiry) return false
+    open.lastWall = wall
+    return true
+  }
+
+  async beginVerifiedRejoin(group: string) {
+    return this.exclusive(async () => {
+      const session = this.draftSession()
+      this.assertReactionSession(session)
+      const conv = this.conv(group)
+      const { core } = this.ready()
+      if (!this.options.exclusiveStorage || !this.ordinaryRejoinGroup(conv) || (conv.status !== 'left' && conv.status !== 'removed') || !core.isRejoinSource(fromHex(group))) {
+        throw new Error('This device has not verified its removal. The group stays read-only.')
+      }
+      const recipientKey = await rejoinHash(core.publicSigningKey())
+      this.assertReactionSession(session)
+      const wall = Date.now()
+      const request = { group, recipient: toHex(core.identity()), nonce: toHex(crypto.getRandomValues(new Uint8Array(32))),
+        recipientKey, expires: Math.floor(wall / 1000) + REJOIN_TTL_SECONDS }
+      const code = this.rejoinCode(encodeRejoinRequest(request))
+      this.rejoinRequest = { request, session, monotonicExpiry: performance.now() + REJOIN_TTL_SECONDS * 1000, lastWall: wall }
+      return { ...code, requestId: request.nonce, expires: request.expires, device: request.recipient.slice(32) }
+    })
+  }
+
+  async cancelVerifiedRejoin(group: string, requestId: string) {
+    await this.exclusive(async () => {
+      if (this.rejoinRequest?.request.group === group && this.rejoinRequest.request.nonce === requestId) this.rejoinRequest = undefined
+    })
+  }
+
+  async confirmVerifiedRejoin(group: string, code: string) {
+    const approval = await parseRejoinApproval(code)
+    await this.exclusive(async () => {
+      const open = this.rejoinRequest
+      const from = trySplitIdentity(fromHex(approval.verifier))
+      if (!open || !this.rejoinStillOpen(open) || open.request.group !== group || !sameRejoinRequest(open.request, approval) ||
+          !from || from.account === this.myAccount() || this.state.blocked.includes(from.account) ||
+          (open.approvalCode && open.approvalCode !== code)) throw new Error('Verification does not match a current request')
+      open.approval = approval
+      open.approvalCode = code
+      open.storageRetry = false
+      this.emitView()
+      // Until approval, #310 leaves the Welcome on the relay. One explicit
+      // confirmation can ask the normal connection path to receive it again.
+      if (this.ws) this.ws.close()
+      else this.connect()
+    })
+  }
+
+  async issueVerifiedRejoin(group: string, code: string) {
+    const request = parseRejoinRequest(code)
+    const session = this.draftSession()
+    const { core, account } = this.ready()
+    const receiver = splitIdentity(fromHex(request.recipient))
+    const device = toHex(receiver.device)
+    const valid = () => {
+      this.assertReactionSession(session)
+      this.requireCommitPossible()
+      const conv = this.conv(group)
+      const seconds = Math.floor(Date.now() / 1000)
+      if (!this.options.exclusiveStorage || !this.ordinaryRejoinGroup(conv) || conv.status || this.core !== core || request.group !== group ||
+          request.expires <= seconds || request.expires > seconds + REJOIN_TTL_SECONDS + 60 ||
+          receiver.account === this.myAccount() || this.state.blocked.includes(receiver.account) ||
+          !core.isActive(fromHex(group)) || this.memberDevices(group).includes(device)) throw new Error('This request is no longer eligible for a verified invitation')
+      // OpenMLS would otherwise consume a queued departure in the Add, while
+      // the explicit relay roster below would retain the removed device.
+      if (core.hasPendingProposals(fromHex(group))) throw new Error('Finish the earlier membership changes before verifying this invitation')
+      return conv
+    }
+    valid()
+    const claimed = await api.claim(account.token, [hexToUuid(device)])
+    const encoded = claimed.key_packages[hexToUuid(device)]
+    if (!encoded) throw new Error('This device has no available invitation keys')
+    const packageBytes = fromBase64(encoded)
+    if (toHex(core.keyPackageIdentity(packageBytes)) !== request.recipient ||
+        await rejoinHash(core.keyPackageSigningKey(packageBytes)) !== request.recipientKey) throw new Error('The invitation key does not match the verified device')
+    const packageHash = await rejoinHash(packageBytes)
+    const verifier = toHex(core.identity())
+    const verifierKey = await rejoinHash(core.publicSigningKey())
+    const response = await this.exclusive(async () => {
+      valid()
+      await this.flushOutbox(true)
+      valid()
+      const id = fromHex(group)
+      const commitId = randomId(), welcomeId = randomId()
+      const existing = this.memberDevices(group)
+      if (!existing.includes(deviceHex(account.deviceId))) throw new Error('This device is not a current group member')
+      const added = core.addMembers(id, [fromHex(request.recipient)], [packageBytes], commitId, welcomeId)
+      const pending: PendingCommit = { conversationId: group, commitHash: toBase64(added.commitHash), verifiedRejoin: true,
+        invitees: [{ account: receiver.account, username: '', devices: [device] }] }
+      const socket = this.ws
+      const outcome = await this.sendCommit(pending, added.commit, this.recipients(group), { envelope: added.welcome, recipients: [device] }, [...existing, device])
+      throwUnlessAccepted(outcome, 'verifying the invitation')
+      this.assertReactionSession(session)
+      if (socket !== this.ws || this.core !== core || Date.now() >= request.expires * 1000 ||
+          !core.isActive(id) || !(core.members(id) as Uint8Array[]).some((identity) => toHex(identity) === request.recipient)) {
+        throw new Error('The invitation could not be verified on this connection')
+      }
+      const approval = await encodeRejoinApproval({ ...request, verifier, verifierKey, keyPackage: packageHash,
+        epoch: core.membershipEpoch(id), commitId: toHex(commitId), commit: await rejoinHash(added.commit),
+        welcomeId: toHex(welcomeId), welcome: await rejoinHash(added.welcome) })
+      this.assertReactionSession(session)
+      if (socket !== this.ws || socket?.readyState !== WebSocket.OPEN || this.core !== core || Date.now() >= request.expires * 1000) throw new Error('The verification connection changed')
+      return { ...this.rejoinCode(approval), expires: request.expires, device: deviceHex(account.deviceId) }
+    })
+    void this.flushOutbox()
+    return response
   }
 
   /**
@@ -2727,8 +3283,10 @@ export class Engine {
     if (conv.channelParentId) throw new Error('Channel roles follow the parent group')
     if (!conv.peers.includes(account)) throw new Error('Not a member of this group')
     await this.exclusive(async () => {
-      conv.admins = [...new Set([...(conv.admins ?? []), account])]
-      this.queueGroupInfo(conversationId, conv.name ?? '', conv.admins)
+      const current = this.requireAdmin(conversationId)
+      if (current.channelParentId || !current.peers.includes(account)) throw new Error('Group membership changed')
+      current.admins = [...new Set([...(current.admins ?? []), account])]
+      this.queueGroupInfo(conversationId, current.name ?? '', current.admins, account)
       await this.persist()
     })
     this.emitView()
@@ -3875,7 +4433,7 @@ export class Engine {
   /** Shares a location once (FR-LOC-1); it travels only inside MLS. */
   /** The device's token, for requests the worker makes itself (map tiles). */
   token(): string | undefined {
-    return this.account?.token
+    return this.authRejected ? undefined : this.account?.token
   }
 
   async sendLocation(conversationId: string, location: LocationInfo) {
@@ -4139,7 +4697,11 @@ export class Engine {
     if (this.connection !== 'online') throw new Error("You're offline")
     const kind = CALL_KINDS.indexOf(signal.kind)
     if (kind < 0) throw new Error('Unknown call signal')
+    const session = this.deletionSession()
+    const transportEpoch = this.transportEpoch
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      if (this.connection !== 'online' || this.transportEpoch !== transportEpoch) throw new Error('The call connection ended')
       const { core } = this.ready()
       const messageId = randomId()
       const now = Date.now()
@@ -4176,7 +4738,11 @@ export class Engine {
     if (conv.status || conv.self || !this.isGroupConversation(conv)) throw new Error('Group calls work in groups')
     if (signal.kind !== 'offer') return
     if (this.connection !== 'online') throw new Error("You're offline")
+    const session = this.deletionSession()
+    const transportEpoch = this.transportEpoch
     await this.exclusive(async () => {
+      this.assertDeletionSession(session)
+      if (this.connection !== 'online' || this.transportEpoch !== transportEpoch) throw new Error('The call connection ended')
       const { core } = this.ready()
       const messageId = randomId()
       const now = Date.now()
@@ -4833,18 +5399,23 @@ export class Engine {
    * file is sealed under a new key and kept here sealed, then uploaded; the
    * key goes to the group in an MLS message.
    */
-  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number): Promise<TextSent> {
+  async sendFile(conversationId: string, file: File, caption: string, media?: MediaInfo, draftRevision?: number, rejoinGeneration?: string): Promise<TextSent> {
     const session = this.draftSession()
     if (draftRevision !== undefined) this.requireDraftRevision(draftRevision)
     this.checkCanSend(conversationId)
     if (file.size === 0) throw new Error('That file is empty')
     if (file.size > MAX_ATTACHMENT_BYTES) throw new Error('Files can be up to 100 MB')
     // Capture the user action before preparation and upload can overlap a newer draft.
-    const sentAt = await this.exclusive(async () => {
+    const { sentAt, membershipEpoch } = await this.exclusive(async () => {
       this.assertDraftSession(session)
-      if (!this.conv(conversationId)) throw new Error('Conversation not found')
+      const conv = this.conv(conversationId)
+      if (!conv) throw new Error('Conversation not found')
       this.checkCanSend(conversationId)
-      return this.compositionSentAt()
+      if (rejoinGeneration !== undefined && rejoinGeneration !== (this.state.rejoinAccepted?.[conversationId]?.welcomeId ?? '')) {
+        throw new Error('Group membership changed while preparing this file. Review the group and try again.')
+      }
+      return { sentAt: this.compositionSentAt(), membershipEpoch: this.ordinaryRejoinGroup(conv)
+        ? this.core!.membershipEpoch(fromHex(conversationId)) : undefined }
     })
     const image = await prepareImage(file, this.state.media.quality)
     // Clips: where they were filmed is blanked (ADR-0024).
@@ -4861,6 +5432,9 @@ export class Engine {
     const result = await this.exclusive(async () => {
       this.assertDraftSession(session)
       this.checkCanSend(conversationId)
+      if (membershipEpoch !== undefined && this.core!.membershipEpoch(fromHex(conversationId)) !== membershipEpoch) {
+        throw new Error('Group membership changed while preparing this file. Review the group and try again.')
+      }
       const current = draftRevision === undefined ? undefined : await this.readDraft(conversationId, session.accountId)
       this.assertDraftSession(session)
       const message: StoredMessage = {
@@ -4931,7 +5505,7 @@ export class Engine {
       if (message?.deleted && 'uploadId' in change) {
         const source = await this.uploadSource(conversationId, messageId, session)
         if (source?.file) {
-          source.file.uploadId = change.uploadId
+          Object.assign(source.file, change)
           const { text, sentAt, replyTo, replyToHash, file } = source
           await this.registerHiddenSend(conversationId, messageId)
           await this.store.putJson('hidden-send:' + conversationId + ':' + messageId, { text, sentAt, replyTo, replyToHash, file })
@@ -4977,6 +5551,10 @@ export class Engine {
   private async uploadAndSend(conversationId: string, messageId: string) {
     if (this.inflight.has(messageId)) return
     const session = this.deletionSession()
+    const token = this.ready().account.token
+    const generation = credentialGeneration(token)
+    const currentTransport = () => { if (credentialGeneration(token) !== generation) throw new CredentialRejectedError() }
+    let retryRejected = false
     this.inflight.add(messageId)
     try {
       await this.exclusive(async () => { this.assertDeletionSession(session); await this.reconcileHiddenSends(conversationId).catch(() => this.scheduleHiddenSendCleanup()) })
@@ -4989,20 +5567,31 @@ export class Engine {
         const body = await this.store.getFile(messageId)
         this.assertDeletionSession(session)
         if (!body || !(await this.uploadSource(conversationId, messageId, session))?.file) throw new Error('This file is no longer on this device')
-        const upload = { id: pending.file.uploadId, save: async (uploadId: string | undefined) => {
-          this.assertDeletionSession(session)
-          await this.updateFile(conversationId, messageId, { uploadId })
-          this.assertDeletionSession(session)
-        } }
-        blobId = uuidToHex(await transfers.upload(this.ready().account.token, body, upload, this.progress(conversationId, messageId)))
+        const upload = {
+          id: pending.file.uploadId,
+          save: async (uploadId: string) => {
+            this.assertDeletionSession(session)
+            await this.updateFile(conversationId, messageId, { uploadId })
+            this.assertDeletionSession(session)
+          },
+          complete: async (id: string) => {
+            this.assertDeletionSession(session)
+            await this.updateFile(conversationId, messageId, { blobId: uuidToHex(id), uploadId: undefined })
+            this.assertDeletionSession(session)
+          },
+        }
+        currentTransport()
+        blobId = uuidToHex(await transfers.upload(token, body, upload, this.progress(conversationId, messageId)))
       }
       await this.exclusive(async () => {
         this.assertDeletionSession(session)
+        currentTransport()
         this.checkCanSend(conversationId)
         await this.reconcileHiddenSends(conversationId).catch(() => this.scheduleHiddenSendCleanup())
         const message = await this.uploadSource(conversationId, messageId, session)
         this.assertDeletionSession(session)
         if (!message?.file || message.status !== 'sending') return
+        currentTransport()
         message.file.blobId = blobId
         const envelope = this.encode(session.core, conversationId, message)
         this.state.outbox.push({ messageId, conversationId, envelope: toBase64(envelope), recipients: this.recipients(conversationId) })
@@ -5020,6 +5609,23 @@ export class Engine {
       void this.flushOutbox()
     } catch (error) {
       try { this.assertDeletionSession(session) } catch { return }
+      if (error instanceof CredentialRejectedError) { retryRejected = true; return }
+      if (error instanceof transfers.UploadPendingError) {
+        await this.exclusive(async () => {
+          this.assertDeletionSession(session)
+          const message = (await this.stored(conversationId)).find((row) => row.id === messageId)
+          this.assertDeletionSession(session)
+          if (message && !message.deleted) {
+            // The message keeps its upload ID for an explicit retry. Retire
+            // the reservation first, so a later local delete can erase it.
+            this.state.transfers = this.state.transfers.filter((t) => t.messageId !== messageId)
+            await this.persist()
+            await this.setStatus(conversationId, messageId, 'failed', error.message)
+          }
+          // A hidden send keeps its reservation and capsule for reconnect.
+        })
+        return
+      }
       if (this.connection !== 'online' && !(error instanceof ApiError)) return
       await this.trackTransfer(conversationId, messageId, 'upload', false)
       await this.exclusive(async () => {
@@ -5031,6 +5637,11 @@ export class Engine {
       })
     } finally {
       this.inflight.delete(messageId)
+      if (retryRejected && this.connection === 'online' && !this.endingSession &&
+          this.account?.accountId === session.accountId && this.draftEpoch === session.epoch && this.core === session.core &&
+          this.state.transfers.some((t) => t.kind === 'upload' && t.conversationId === conversationId && t.messageId === messageId)) {
+        void this.uploadAndSend(conversationId, messageId)
+      }
     }
   }
 
@@ -5038,7 +5649,11 @@ export class Engine {
     const running = this.downloads.get(messageId)
     if (running) return running
     const session = this.deletionSession()
+    const token = this.ready().account.token
+    const generation = credentialGeneration(token)
+    const currentTransport = () => { if (credentialGeneration(token) !== generation) throw new CredentialRejectedError() }
     const readable = () => this.assertReadable(conversationId, messageId, session)
+    let retryRejected = false, tracked = false
     const run = (async () => {
       await readable()
       const f = (await this.stored(conversationId)).find((m) => m.id === messageId)?.file
@@ -5046,10 +5661,25 @@ export class Engine {
       if (!f) throw new Error('No such file')
       const kept = await this.store.getFile(messageId)
       await readable()
-      if (kept) return kept
+      if (kept) {
+        // The previous attempt may have saved the complete file before it
+        // stopped. Finish only local cleanup, without another HTTP request.
+        if (this.state.transfers.some((t) => t.kind === 'download' && t.messageId === messageId && t.conversationId === conversationId)) {
+          const pieces = Math.max(1, Math.ceil(sealedLength(f.size) / transfers.PIECE_BYTES))
+          for (let n = 0; n < pieces; n++) await this.store.putFile(`${messageId}#${n}`, undefined)
+          await readable()
+          await this.updateFile(conversationId, messageId, { downloaded: true })
+          await readable()
+          await this.trackTransfer(conversationId, messageId, 'download', false)
+          this.emit({ type: 'messages', conversationId })
+        }
+        return kept
+      }
       if (!f.blobId) throw new Error('This file was not uploaded')
       const total = sealedLength(f.size)
       await this.trackTransfer(conversationId, messageId, 'download', true)
+      tracked = true
+      currentTransport()
       // Fence every chunk read/write, including cache writes after a delayed HTTP response.
       const guardedStore = new Proxy(this.store, { get: (store, key) => {
         if (key === 'getFile') return async (id: string) => { await readable(); const body = await store.getFile(id); await readable(); return body }
@@ -5060,23 +5690,30 @@ export class Engine {
         }
         return Reflect.get(store, key)
       } })
-      try {
-        const body = await transfers.download(this.ready().account.token, hexToUuid(f.blobId), total, guardedStore, messageId, this.progress(conversationId, messageId))
-        await readable()
-        await this.updateFile(conversationId, messageId, { downloaded: true })
-        await readable()
-        await this.trackTransfer(conversationId, messageId, 'download', false)
-        await readable()
-        this.emit({ type: 'messages', conversationId })
-        return body
-      } catch (error) {
-        this.assertDeletionSession(session)
-        if (error instanceof ApiError || this.connection === 'online') await this.trackTransfer(conversationId, messageId, 'download', false)
-        throw error
-      }
-    })()
+      const body = await transfers.download(token, hexToUuid(f.blobId), total, guardedStore, messageId, this.progress(conversationId, messageId))
+      await readable()
+      await this.updateFile(conversationId, messageId, { downloaded: true })
+      await readable()
+      await this.trackTransfer(conversationId, messageId, 'download', false)
+      await readable()
+      this.emit({ type: 'messages', conversationId })
+      return body
+    })().catch(async (error: unknown) => {
+      this.assertDeletionSession(session)
+      if (error instanceof CredentialRejectedError) retryRejected = true
+      else if (tracked && (error instanceof ApiError || this.connection === 'online')) await this.trackTransfer(conversationId, messageId, 'download', false)
+      throw error
+    })
     this.downloads.set(messageId, run)
-    void run.catch(() => undefined).finally(() => { if (this.downloads.get(messageId) === run) this.downloads.delete(messageId) })
+    void run.catch(() => undefined).finally(() => {
+      if (this.downloads.get(messageId) !== run) return
+      this.downloads.delete(messageId)
+      if (retryRejected && this.connection === 'online' && !this.endingSession &&
+          this.account?.accountId === session.accountId && this.draftEpoch === session.epoch && this.core === session.core &&
+          this.state.transfers.some((t) => t.kind === 'download' && t.conversationId === conversationId && t.messageId === messageId)) {
+        void this.fetchAttachment(conversationId, messageId).catch(() => undefined)
+      }
+    })
     return run
   }
 
@@ -5103,8 +5740,17 @@ export class Engine {
 
   // ---- WebSocket -------------------------------------------------------------
 
-  private connect() {
-    if (!this.account || this.ws || this.endingSession || this.deliveryFenced) return
+  /** Retry only the retained account. No local data is replaced or erased. */
+  retryAuthentication() {
+    if (!this.authRejected || this.ws || this.endingSession) return
+    if (this.deliveryFenced) throw new Error('Message processing stopped safely. Reload the app to retry with the saved local data.')
+    this.reconnectMs = 1000
+    this.connect(true)
+  }
+
+  private connect(retryRejected = false) {
+    if (!this.account || this.ws || this.endingSession || this.deliveryFenced || this.linkActivationPending() ||
+        (this.authRejected && !retryRejected)) return
     const session = this.draftSession()
     const url = new URL('/v1/ws', self.location.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -5114,11 +5760,15 @@ export class Engine {
     this.topicReady = undefined
     this.exactRosterSocket = undefined
     this.topicRecoveryPending.clear()
-    this.setConnection('connecting')
+    this.setConnection(this.authRejected ? 'auth-retrying' : 'connecting')
 
     const currentSocket = () => this.ws === ws && !this.endingSession &&
       session.epoch === this.draftEpoch && session.accountId === this.account?.accountId
     let authRequestId: number | undefined
+    // A socket that never answers must not leave a retry in "Connecting" forever.
+    const authTimeout = setTimeout(() => {
+      if (currentSocket() && (this.connection === 'connecting' || this.connection === 'auth-retrying')) ws.close()
+    }, REQUEST_TIMEOUT_MS)
     ws.onopen = () => {
       if (currentSocket()) {
         authRequestId = this.requestId()
@@ -5138,9 +5788,16 @@ export class Engine {
     }, MEMBER_CHECK_MS)
     ws.onmessage = (event) => {
       // Stale callbacks must not decode frames or touch a replacement session.
-      if (currentSocket()) this.onFrame(decodeServerFrame(new Uint8Array(event.data as ArrayBuffer)), currentSocket, authRequestId)
+      if (!currentSocket()) return
+      const frame = decodeServerFrame(new Uint8Array(event.data as ArrayBuffer))
+      // Only the reply to this socket's authentication request can authorize it.
+      if (frame.kind === 'auth' && (authRequestId === undefined || frame.requestId !== authRequestId ||
+          (this.connection !== 'connecting' && this.connection !== 'auth-retrying'))) return
+      if (frame.kind === 'auth') clearTimeout(authTimeout)
+      this.onFrame(frame, currentSocket, authRequestId)
     }
     ws.onclose = () => {
+      clearTimeout(authTimeout)
       if (!currentSocket()) return // replaced or signed out
       this.ws = undefined
       this.topicReady = undefined
@@ -5148,9 +5805,11 @@ export class Engine {
       this.topicRecoveryPending.clear()
       for (const resolve of this.waiters.values()) resolve(undefined)
       this.waiters.clear()
-      this.setConnection('offline')
-      this.reconnectTimer = setTimeout(() => this.connect(), this.reconnectMs)
-      this.reconnectMs = Math.min(this.reconnectMs * 2, MAX_RECONNECT_MS)
+      this.setConnection(this.authRejected ? 'auth-rejected' : 'offline')
+      if (!this.authRejected) {
+        this.reconnectTimer = setTimeout(() => this.connect(), this.reconnectMs)
+        this.reconnectMs = Math.min(this.reconnectMs * 2, MAX_RECONNECT_MS)
+      }
     }
   }
 
@@ -5158,6 +5817,8 @@ export class Engine {
     if (!currentSocket()) return
     switch (frame.kind) {
       case 'auth':
+        if (this.authRejected && this.account) acceptCredential(this.account.token)
+        this.authRejected = false
         this.topicReady = undefined
         this.exactRosterSocket = frame.exactRosterSends ? this.ws : undefined
         this.reconnectMs = 1000
@@ -5168,7 +5829,7 @@ export class Engine {
         // direct-contact device asks peers for one encrypted profile refresh.
         const initialized = this.exclusive(async () => {
           if (!currentSocket()) return
-          await this.resolvePendingCommit()
+          await this.resolvePendingCommit(currentSocket)
           if (!currentSocket()) return
           this.queueProfileRefreshes()
           if (this.options.restrictedChannels) {
@@ -5191,11 +5852,13 @@ export class Engine {
         }).catch((error) => console.warn('socket initialization failed', error))
         return
       case 'deliver':
+        if (this.connection !== 'online') return
         void this.onDeliver(frame, currentSocket).catch((error) => {
           console.warn('delivery failed', error)
         })
         return
       case 'devices_changed':
+        if (this.connection !== 'online') return
         // A member restored, linked or lost a device (ADR-0022).
         this.scheduleSync()
         return
@@ -5204,11 +5867,31 @@ export class Engine {
         if (waiter) {
           this.waiters.delete(frame.requestId)
           waiter(frame)
-        } else if (frame.kind === 'error' && frame.errorCode === 401 && this.connection !== 'online' &&
+        } else if (frame.kind === 'error' && this.connection !== 'online' &&
           authRequestId !== undefined && frame.requestId === authRequestId) {
-          // Only a refusal of this socket's authentication proves that its token was rejected.
-          // A timeout uses request ID 0 and must not erase the local account.
-          void this.signOut('This device is no longer signed in: it was removed, or the account was deleted.')
+          if (frame.errorCode === 401 && this.account) {
+            // The server rejected the token, but did not explain why. Stop
+            // transport and invalidate old work without clearing local data.
+            this.authRejected = true
+            rejectCredential(this.account.token)
+            this.transportEpoch++
+            this.usernameRefresh = Promise.resolve()
+            this.usernameBackgroundSync = undefined
+            clearTimeout(this.reconnectTimer)
+            const socket = this.ws
+            this.ws = undefined
+            this.topicReady = undefined
+            this.exactRosterSocket = undefined
+            this.topicRecoveryPending.clear()
+            for (const resolve of this.waiters.values()) resolve(undefined)
+            this.waiters.clear()
+            this.setConnection('auth-rejected')
+            socket?.close()
+            return
+          }
+          // Transient errors also close this unauthenticated socket. They use
+          // normal backoff unless an earlier token rejection is still unresolved.
+          this.ws?.close()
         } else if (frame.kind === 'error') {
           console.warn(`server error ${frame.errorCode}: ${frame.errorMessage}`)
         }
@@ -5255,6 +5938,113 @@ export class Engine {
     return changed
   }
 
+  /** Called under the delivery lock. Unverified or invalid candidates do not
+   * mutate the live ratchet, the replay record, or any other conversation. */
+  private async acceptVerifiedWelcome(frame: Pick<ServerFrameView, 'conversationId' | 'envelope' | 'messageId' | 'welcome'>, group: string, current: () => boolean) {
+    const open = this.rejoinRequest
+    const approval = open?.approval
+    const conv = this.conv(group)
+    const core = this.core
+    if (!this.options.exclusiveStorage || !open || !approval || !this.rejoinStillOpen(open) || open.request.group !== group ||
+        approval.welcomeId !== toHex(frame.messageId) || !this.ordinaryRejoinGroup(conv) ||
+        (conv.status !== 'left' && conv.status !== 'removed') || !core ||
+        this.state.pendingCommit?.conversationId === group || this.state.blocked.includes(approval.verifier.slice(0, 32)) ||
+        this.state.outbox.some((item) => item.conversationId === group && item.messageId === this.sendingOutboxId) ||
+        await rejoinHash(frame.envelope) !== approval.welcome || !current() || !this.rejoinStillOpen(open)) return false
+    let draft: CoreClient
+    try {
+      draft = core.stageVerifiedRejoin(frame.conversationId, frame.messageId, frame.envelope, approval.epoch,
+        fromHex(approval.keyPackage), fromHex(approval.verifier + approval.verifierKey))
+    } catch {
+      return false
+    }
+    let installed = false
+    const storageFailed = () => {
+      // Only the detached copy has changed. Keep the exact approval in this
+      // worker so a transient storage failure does not require another Add.
+      if (this.rejoinStillOpen(open)) {
+        open.storageRetry = true
+        this.emitView()
+      }
+      return false
+    }
+    try {
+      const me = this.myAccount()
+      const keys = { ...this.state.keys }
+      const alerts = [...this.state.alerts]
+      const roster = new Map<string, string[]>()
+      for (const [identity, key] of draft.memberKeys(frame.conversationId) as Uint8Array[][]) {
+        const member = trySplitIdentity(identity)
+        if (!member) return false
+        const observed = roster.get(member.account) ?? []
+        observed.push(toHex(key))
+        roster.set(member.account, observed)
+      }
+      const peers = [...roster.keys()].filter((account) => account !== me)
+      for (const [account, observed] of roster) {
+        if (!observeKeys(keys, account, observed).length) continue
+        alerts.push({ id: toHex(randomId()), text: account === me
+          ? 'The rejoined group includes a device key not seen before for your account. Check Linked devices.'
+          : `${this.nameOf(account)}'s safety number changed: a device key was added.` })
+      }
+      // Saved history and title are not current group authority. Bootstrap
+      // metadata from the authenticated verifier, as for a fresh invitation.
+      const updated = { ...conv, status: undefined, peers, ordinaryGroup: true, admins: undefined,
+        adminGrantRequired: [...new Set([me, ...(conv.adminGrantRequired ?? []).filter((account) => peers.includes(account))])] }
+      const historyKey = `messages:${group}`
+      let history: StoredMessage[] | undefined
+      try { history = await this.store.getJson<StoredMessage[]>(historyKey) } catch { return storageFailed() }
+      let historyChanged = false
+      for (const message of history ?? []) {
+        if (message.from !== 'me' || message.status !== 'sending' || message.deleted) continue
+        // Do not let an unfinished transfer re-encrypt here after membership
+        // changed. Preserve the content and leave any retry to the user.
+        historyChanged = true
+        message.status = 'failed'
+        message.error = 'Not sent before you rejoined. Review it and try again.'
+      }
+      const seen = new RecentIds(this.recent.toJSON())
+      seen.add(approval.welcomeId)
+      const withoutGroup = <T,>(items: Record<string, T> | undefined) => {
+        const copy = { ...items }
+        delete copy[group]
+        return copy
+      }
+      const state: State = {
+        ...this.state, keys, alerts, conversations: { ...this.state.conversations, [group]: updated }, seen: seen.toJSON(),
+        rejoinAccepted: { ...this.state.rejoinAccepted, [group]: { epoch: String(approval.epoch), requestNonce: approval.nonce,
+          welcomeId: approval.welcomeId, welcome: approval.welcome, awaitingMetadataFrom: approval.verifier } },
+        outbox: this.state.outbox.filter((item) => item.conversationId !== group),
+        transfers: this.state.transfers.filter((item) => item.conversationId !== group || item.kind !== 'upload'),
+        early: this.state.early.filter((item) => item.conversationId !== group),
+        leaving: withoutGroup(this.state.leaving), groupTopics: withoutGroup(this.state.groupTopics),
+        groupTopicGenerations: withoutGroup(this.state.groupTopicGenerations), groupTopicClocks: withoutGroup(this.state.groupTopicClocks),
+        groupTopicSends: withoutGroup(this.state.groupTopicSends), topicRecoverySends: withoutGroup(this.state.topicRecoverySends),
+      }
+      if (!current() || !this.rejoinStillOpen(open)) return false
+      // Preserve history and drafts. Update only unfinished send statuses;
+      // those changes and the MLS and app snapshots commit together.
+      const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
+      const entries: [string, Uint8Array][] = [['core', draft.snapshot()], ['app', encode(state)]]
+      if (historyChanged) entries.push([historyKey, encode(history)])
+      try { await this.store.putBatch(entries) } catch { return storageFailed() }
+      if (this.endingSession || this.account?.accountId !== open.session.accountId || this.draftEpoch !== open.session.epoch) return false
+      core.installVerifiedRejoin(draft)
+      installed = true
+      this.state = state
+      this.recent = seen
+      this.rejoinRequest = undefined
+      this.receipts.delete(group)
+      this.forgetLocality(group)
+      this.markBackupDirty()
+      this.emitView()
+      if (historyChanged) this.emit({ type: 'messages', conversationId: group })
+      return true
+    } finally {
+      if (!installed) draft.free()
+    }
+  }
+
   private async onDeliver(
     frame: Pick<ServerFrameView, 'conversationId' | 'envelope' | 'messageId' | 'welcome'>,
     currentSocket: () => boolean = () => true,
@@ -5270,6 +6060,27 @@ export class Engine {
       if (!currentSocket() || this.deliveryFenced) return
       try {
         const id = toHex(messageId)
+        const accepted = this.state.rejoinAccepted
+        const related = accepted && Object.entries(accepted).find(([, record]) => record.welcomeId === id)
+        if (related) {
+          const [group, record] = related
+          if (group === conversationId && frame.welcome && await rejoinHash(envelope) === record.welcome && currentSocket() && sameSession()) {
+            this.ws?.send(plain(encodeAck(0, messageId)))
+          }
+          return true
+        }
+        const rejoined = accepted && Object.hasOwn(accepted, conversationId) ? accepted[conversationId] : undefined
+        const saved = this.conv(conversationId)
+        const departedOrdinary = (saved?.status === 'removed' || saved?.status === 'left') && !saved.channelParentId && !awaitingChannelBinding(saved)
+        if (frame.welcome && ((departedOrdinary && !this.recent.has(id)) || rejoined)) {
+          if (departedOrdinary && await this.acceptVerifiedWelcome(frame, conversationId, () => currentSocket() && sameSession())) {
+            if (currentSocket() && sameSession()) this.ws?.send(plain(encodeAck(0, messageId)))
+          }
+          return true
+        }
+        if (rejoined && this.core && (this.core.isPreRejoinDelivery(frame.conversationId, envelope, BigInt(rejoined.epoch)) ||
+            this.core.isFutureGroupDelivery(frame.conversationId, envelope))) return true
+        let restoredGroup = false
         if (!this.recent.has(id)) {
           const conversation = this.conv(conversationId)
           const departed = conversation?.status === 'removed' || conversation?.status === 'left'
@@ -5294,7 +6105,7 @@ export class Engine {
             if (pending?.repairReceipt?.messageId === id && pending.conversationId === conversationId && pending.repairReceipt.envelope === toBase64(envelope)) {
               await this.finishCommit(pending)
             } else {
-              await this.process(envelope, id, conversationId)
+              restoredGroup = await this.process(envelope, id, conversationId) === 'restored-group'
             }
           }
           this.recent.add(id)
@@ -5316,6 +6127,8 @@ export class Engine {
         // Ack only after storage, and only on the socket that delivered the frame.
         if (!currentSocket() || this.deliveryFenced) return
         this.ws?.send(plain(encodeAck(0, messageId)))
+        // The initial directory pass can skip this group before its Welcome.
+        if (restoredGroup && sameSession()) this.scheduleSync()
       } catch (error) {
         // A replaced socket in the same session shares the potentially partial state.
         // A replacement session must not be closed or fenced by this failure.
@@ -5377,7 +6190,7 @@ export class Engine {
     // Consume the ratchet, but reject a conflicting outer routing hint.
     if ((event.kind === 'restrictedChannelInfo' || event.kind === 'groupTopic' || event.kind === 'groupTopicRequest' || event.kind === 'groupTopicAttestation') &&
         deliveredId !== undefined && toHex(event.conversationId) !== deliveredId) return
-    await this.apply(event, messageId)
+    return this.apply(event, messageId)
   }
 
   private restrictedChannelInfoSender(channelId: string, parentId: string, identity: Uint8Array): boolean {
@@ -5558,7 +6371,7 @@ export class Engine {
         this.queueProfile(conversationId)
         this.emitView()
         this.emit({ type: 'messages', conversationId })
-        return
+        return 'restored-group'
       } else {
         const conv: Conversation = { id: conversationId, peers: this.peersOf(conversationId), lastAt: Date.now() }
         const meta = this.state.syncedMeta[conversationId]
@@ -5617,6 +6430,7 @@ export class Engine {
       await this.observeKeysIn(conversationId)
       this.refreshCallKeys(conversationId)
       if (conv.self) return
+      this.retainOrdinaryAdmins(conv, peers)
       await this.endRemovedPeerLiveLocations(conversationId, conv.peers, peers)
       // Introduce ourselves to anyone new.
       if (peers.some((p) => !conv.peers.includes(p))) this.queueProfile(conversationId)
@@ -5717,15 +6531,28 @@ export class Engine {
         if (!mine && conv) await this.applyReceipts(conversationId, from, event.receiptKind === 1, event.receiptIds)
         return
       }
+      const rejoin = this.state.rejoinAccepted?.[conversationId]
+      const awaitingMetadata = rejoin?.awaitingMetadataFrom
       if (
         !conv?.channelParentId && event.groupName !== undefined &&
         conv &&
         !conv.status &&
-        acceptsGroupInfo(conv.admins, from)
+        (awaitingMetadata ? toHex(event.sender) === awaitingMetadata :
+          !(conv.ordinaryGroup && conv.admins?.length === 0) && acceptsGroupInfo(conv.admins, from))
       ) {
         if (event.groupName) conv.name = event.groupName.slice(0, 64)
-        const admins = parseAdmins(event.groupAdmins)
-        if (admins.length > 0) conv.admins = admins
+        let admins = parseAdmins(event.groupAdmins)
+        if (rejoin || conv.adminGrantRequired?.length) {
+          const me = this.myAccount()
+          const grant = event.groupGrantedAdmin
+          const explicitGrant = !awaitingMetadata && grant && conv.admins?.includes(from) ? toHex(grant) : undefined
+          admins = admins.filter((account) => (account === me || conv.peers.includes(account)) &&
+            (!conv.adminGrantRequired?.includes(account) || conv.admins?.includes(account) || account === explicitGrant))
+        }
+        if (admins.length > 0 || awaitingMetadata) {
+          conv.admins = admins
+          if (rejoin) rejoin.awaitingMetadataFrom = undefined
+        }
         this.emitView()
       }
       const callView = event.call
@@ -5840,7 +6667,16 @@ export class Engine {
         const initialWelcomes = new Set(this.state.outbox.filter((item) => item.restrictedChannelSetup === 'welcome').map((item) => item.conversationId))
         const item = this.state.outbox.find((item) => {
           const { conversationId, groupTopic } = item
+          if (this.acceptingDirectChats.has(conversationId)) return false
           const conv = this.conv(conversationId)
+          // Pause ordinary application sends as soon as the app marks the
+          // group departed, even before the authenticated removal arrives.
+          if ((conv?.status === 'left' || conv?.status === 'removed') && !conv.self && !conv.channelParentId && !awaitingChannelBinding(conv)) {
+            const group = fromHex(conversationId)
+            return conv.status === 'left' && !!this.core &&
+              (this.core.conversationIds() as Uint8Array[]).some((known) => toHex(known) === conversationId) &&
+              this.core.isActive(group) && this.core.isDepartureEnvelope(group, fromBase64(item.envelope))
+          }
           // A topic on a channel is invalid, not paused. Select it for cancellation.
           return !!groupTopic || (!this.pendingChannelNames.has(conversationId) && !awaitingChannelBinding(conv) &&
             (item.restrictedChannelSetup === 'welcome' ? !!conv && this.initialRestrictedWelcomeReady(conv, item) :
@@ -5965,9 +6801,11 @@ export class Engine {
     }
   }
 
-  private request(encode: (requestId: number) => Uint8Array): Promise<ServerFrameView | undefined> {
+  private request(encode: (requestId: number) => Uint8Array, expectedSocket?: WebSocket): Promise<ServerFrameView | undefined> {
     const ws = this.ws
-    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(undefined)
+    if (!ws || (expectedSocket && ws !== expectedSocket) || ws.readyState !== WebSocket.OPEN || this.connection !== 'online') {
+      return Promise.resolve(undefined)
+    }
     const id = this.requestId()
     return new Promise((resolve) => {
       // A connection that stops answering is replaced; the request counts
@@ -6029,13 +6867,15 @@ export class Engine {
       await this.finishCommit(pending)
       return 'accepted'
     }
-    if (restricted) {
+    const durableStage = restricted || pending.verifiedRejoin
+    if (durableStage) {
       // A relay can accept the commit and its welcome before this worker sees
       // the reply. Preserve the staged MLS commit and recovery hash first.
       this.state.pendingCommit = pending
       await this.persistRestrictedMembership()
     }
-    if ((canSend && !canSend()) || (pending.repairReceipt &&
+    if ((canSend && !canSend()) || (pending.verifiedRejoin &&
+        (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession)) || (pending.repairReceipt &&
         (!socket || socket !== this.ws || socket.readyState !== WebSocket.OPEN || this.endingSession))) {
       // No request was issued. Discard the staged state durably before retrying.
       this.core!.discardCommit(id)
@@ -6056,21 +6896,28 @@ export class Engine {
             (membersAfter ?? []).map(fromHex),
           )
         : encodeSend(requestId, commit, recipients.map(fromHex), !!pending.repairReceipt, (membersAfter ?? []).map(fromHex)),
+      pending.verifiedRejoin ? socket : undefined,
     )
     if (!result) {
       // The server may or may not have accepted it; ask once reconnected.
-      if (!restricted) {
+      if (!durableStage) {
         this.state.pendingCommit = pending
         await this.persist()
       }
       return 'lost'
     }
     if (result.kind === 'send_result' && result.accepted) {
-      await this.finishCommit(pending)
+      try { await this.finishCommit(pending) } catch (error) {
+        if (pending.verifiedRejoin && !this.endingSession) {
+          this.deliveryFenced = true
+          try { this.ws?.close() } catch { /* Preserve the settlement failure. */ }
+        }
+        throw error
+      }
       return 'accepted'
     }
     this.core!.discardCommit(id)
-    if (restricted) {
+    if (durableStage) {
       this.state.pendingCommit = undefined
       try { await this.persist() } catch (error) {
         this.deliveryFenced = true
@@ -6101,6 +6948,7 @@ export class Engine {
     this.refreshCallKeys(p.conversationId)
     if (conv && !conv.self) {
       const peers = this.peersOf(p.conversationId)
+      this.retainOrdinaryAdmins(conv, peers)
       await this.endRemovedPeerLiveLocations(p.conversationId, conv.peers, peers)
       conv.peers = peers
       this.pruneLocality(p.conversationId)
@@ -6126,7 +6974,7 @@ export class Engine {
       this.retryRestrictedBinding(conv)
     }
     try { await this.persist() } catch (error) {
-      if (conv?.channelParentId || this.pendingChannelNames.size) {
+      if (p.verifiedRejoin || conv?.channelParentId || this.pendingChannelNames.size) {
         this.deliveryFenced = true
         try { this.ws?.close() } catch { /* Preserve the write failure. */ }
       }
@@ -6136,6 +6984,22 @@ export class Engine {
     if (conv?.channelParentId) this.settlingRestrictedChannels.delete(conv.id)
     this.emitView()
     if (!conv?.channelParentId) void this.repairRestrictedChannels()
+  }
+
+  /** An ordinary group role cannot survive an interval with no leaf for the account. */
+  private retainOrdinaryAdmins(conv: Conversation, peers: string[]) {
+    if (conv.channelParentId || awaitingChannelBinding(conv) || !isGroupView(conv)) return
+    conv.ordinaryGroup = true
+    const me = this.myAccount()
+    const before = new Set(conv.peers)
+    const after = new Set(peers)
+    // An arriving account cannot inherit an earlier role from a cached list.
+    // Keep fences only for current accounts; a later Add creates a fresh one.
+    conv.adminGrantRequired = [...new Set([
+      ...(conv.adminGrantRequired ?? []).filter((account) => account === me || after.has(account)),
+      ...peers.filter((account) => !before.has(account)),
+    ])]
+    if (conv.admins) conv.admins = conv.admins.filter((admin) => admin === me || (before.has(admin) && after.has(admin)))
   }
 
   /** Clears all other members' live points in a conversation we left. Under the lock (issue #114). */
@@ -6166,7 +7030,7 @@ export class Engine {
   }
 
   /** Settles a commit whose server answer was lost (see `PendingCommit`). */
-  private async resolvePendingCommit() {
+  private async resolvePendingCommit(currentSocket: () => boolean = () => true) {
     const p = this.state.pendingCommit
     if (!p) return
     let serverHash: string | undefined
@@ -6175,6 +7039,7 @@ export class Engine {
     } catch (e) {
       if (!(e instanceof ApiError && e.status === 404)) return // try again on the next reconnect
     }
+    if (!currentSocket()) return
     if (commitWasAccepted(p.commitHash, serverHash)) {
       await this.finishCommit(p)
     } else if (!p.repairReceipt) {
@@ -6191,11 +7056,15 @@ export class Engine {
     }
   }
 
-  /** Validate UI-selected IDs independently of the UI, including after async waits. */
-  private checkGroupSelection(account: Account, core: CoreClient, epoch: number, accountIds: string[]) {
+  private checkAccountSession(account: Account, core: CoreClient, epoch: number) {
     if (this.endingSession || this.account !== account || this.core !== core || this.draftEpoch !== epoch) {
       throw new Error('The account session ended; try again')
     }
+  }
+
+  /** Validate UI-selected IDs independently of the UI, including after async waits. */
+  private checkGroupSelection(account: Account, core: CoreClient, epoch: number, accountIds: string[]) {
+    this.checkAccountSession(account, core, epoch)
     for (const id of accountIds) {
       const normalized = id.replaceAll('-', '').toLowerCase()
       if (!/^[0-9a-f]{32}$/.test(normalized) || normalized === deviceHex(account.accountId) ||
@@ -6272,9 +7141,10 @@ export class Engine {
     delete channel.channelNeedsBinding
   }
 
-  private queueGroupInfo(conversationId: string, name: string, admins: string[]) {
+  private queueGroupInfo(conversationId: string, name: string, admins: string[], grantedAdmin?: string) {
     const messageId = randomId()
-    const envelope = this.core!.sendGroupInfo(fromHex(conversationId), name, admins.map(fromHex), Date.now(), messageId)
+    const envelope = this.core!.sendGroupInfo(fromHex(conversationId), name, admins.map(fromHex), Date.now(), messageId,
+      grantedAdmin ? fromHex(grantedAdmin) : undefined)
     this.state.outbox.push({
       messageId: toHex(messageId),
       conversationId,
@@ -6525,7 +7395,12 @@ export class Engine {
     }, BACKUP_INTERVAL_MS)
   }
 
-  private async persist(markBackupDirty = true) {
+  private async persist({ markBackupDirty = true, write }: {
+    markBackupDirty?: boolean
+    write?: { kind: 'activateBackup'; key: CryptoKey; backup: NonNullable<State['backup']>; signal: AbortSignal }
+      | { kind: 'linkedIdentity' }
+      | { kind: 'omitAlert'; id: string }
+  } = {}) {
     if (this.deliveryFenced) throw new Error('Delivery failed; create a fresh engine')
     if (markBackupDirty) this.markBackupDirty()
     this.state.seen = this.recent.toJSON()
@@ -6533,10 +7408,19 @@ export class Engine {
     // If both ledger and app writes fail, replay must not lose the only normalized input.
     if (this.state.pendingMeDeletions) await this.store.putJson('me-deletion-inbox:' + this.ready().account.accountId, this.state.pendingMeDeletions)
     this.state.localityTimeFloor = Math.floor(this.localityClock.now())
-    // Capture both values before encryption yields.
+    // Capture the core and app snapshots before encryption yields.
     const core = this.core!.snapshot()
-    const app = new TextEncoder().encode(JSON.stringify(this.state))
-    await this.store.putBatch([['core', core], ['app', app]])
+    const appState = write?.kind === 'activateBackup' ? { ...this.state, backup: write.backup }
+      : write?.kind === 'omitAlert' ? { ...this.state, alerts: this.state.alerts.filter(({ id }) => id !== write.id) }
+      : this.state
+    const app = new TextEncoder().encode(JSON.stringify(appState))
+    if (write?.kind === 'activateBackup') {
+      await this.store.activateBackup(core, app, write.key, write.signal)
+    } else {
+      const entries: [string, Uint8Array][] = [['core', core], ['app', app]]
+      if (write?.kind === 'linkedIdentity') entries.push(['account', new TextEncoder().encode(JSON.stringify(this.ready().account))])
+      await this.store.putBatch(entries)
+    }
     this.pendingTopicViews.clear()
     this.acceptingMeDeletionSync.clear()
     for (const [conversationId, draft] of this.draftChanges) this.emit({ type: 'draft', conversationId, draft })

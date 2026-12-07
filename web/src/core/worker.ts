@@ -10,10 +10,11 @@ import { holdChatStorage } from './tab-ownership'
 const groupTopics = import.meta.env.VITE_EXPERIMENTAL_GROUP_TOPICS === 'true'
 const emit = (event: CoreEvent) => self.postMessage({ id: 0, event })
 
-async function startEngine(): Promise<Engine> {
+async function startEngine(exclusiveStorage: boolean): Promise<Engine> {
   const engine = new Engine(emit, {
     restrictedChannels: import.meta.env.VITE_EXPERIMENTAL_RESTRICTED_CHANNELS === 'true',
     groupTopics,
+    exclusiveStorage,
   })
   await engine.start()
   return engine
@@ -26,24 +27,35 @@ const fail = (message: string) => {
   emit({ type: 'view', view: blocked })
 }
 
-if (groupTopics) {
+// Rejoin replaces a durable MLS snapshot. An earlier snapshot in a second
+// worker must not overwrite it after ACK. Every worker on a supporting
+// browser acquires the same existing lifetime lock, not just rejoin workers.
+function storageLockAvailable(): boolean {
+  try { return typeof globalThis.navigator?.locks?.request === 'function' } catch { return true }
+}
+
+if (groupTopics || storageLockAvailable()) {
   blocked = { phase: 'waiting-for-tab' }
   void holdChatStorage(() => {
     blocked = undefined
     emit({ type: 'view', view: { phase: 'loading' } })
-    started = startEngine()
+    started = startEngine(true)
     // Do not give up ownership on partial startup. The old engine may have
     // opened storage or started background work. Closing the tab ends it.
     void started.catch((e) => fail(describeError(e)))
   }).catch(() => fail('This build needs Web Locks to open chat storage safely. Try a browser with Web Locks support.'))
 } else {
-  started = startEngine()
+  // Keep ordinary chat available without Web Locks. Rejoin is not available.
+  started = startEngine(false)
 }
 
 async function handle(engine: Engine, { request }: RequestEnvelope): Promise<CoreResponseBody> {
   switch (request.type) {
     case 'view':
       return { type: 'view', view: engine.view() }
+    case 'retryAuthentication':
+      engine.retryAuthentication()
+      return { type: 'ok' }
     case 'signUp':
       await engine.signUp(request.username, request.displayName, request.invite)
       return { type: 'ok' }
@@ -60,6 +72,16 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
       return { type: 'ok' }
     case 'addRestrictedChannelDevices':
       await engine.addRestrictedChannelDevices(request.channelId)
+      return { type: 'ok' }
+    case 'beginVerifiedRejoin':
+      return { type: 'rejoinCode', code: await engine.beginVerifiedRejoin(request.conversationId) }
+    case 'cancelVerifiedRejoin':
+      await engine.cancelVerifiedRejoin(request.conversationId, request.requestId)
+      return { type: 'ok' }
+    case 'issueVerifiedRejoin':
+      return { type: 'rejoinCode', code: await engine.issueVerifiedRejoin(request.conversationId, request.code) }
+    case 'confirmVerifiedRejoin':
+      await engine.confirmVerifiedRejoin(request.conversationId, request.code)
       return { type: 'ok' }
     case 'addMembers':
       await engine.addMembers(request.conversationId, request.usernames, request.accountIds)
@@ -145,7 +167,7 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
       return { type: 'tile', data: data as Uint8Array<ArrayBuffer> | undefined }
     }
     case 'sendFile':
-      return { type: 'fileSent', ...await engine.sendFile(request.conversationId, request.file, request.caption, request.media, request.draftRevision) }
+      return { type: 'fileSent', ...await engine.sendFile(request.conversationId, request.file, request.caption, request.media, request.draftRevision, request.rejoinGeneration) }
     case 'openAttachment':
       return { type: 'file', blob: await engine.openAttachment(request.conversationId, request.messageId) }
     case 'setDisplayName':
@@ -159,7 +181,11 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'startLink':
       return { type: 'link', offer: await engine.startLink() }
     case 'cancelLink':
-      engine.cancelLink()
+      return { type: 'linkCancelled', outcome: await engine.cancelLink() }
+    case 'leaveLink':
+      return { type: 'linkLeft', left: await engine.leaveLink() }
+    case 'retryLinkSetup':
+      await engine.retryLinkSetup()
       return { type: 'ok' }
     case 'approveLink':
       await engine.approveLink(request.text)
@@ -202,8 +228,21 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'setRelayCalls':
       await engine.setRelayCalls(request.on)
       return { type: 'ok' }
+    case 'backupStatus':
+      return { type: 'backupStatus', ...(await engine.backupStatus()) }
     case 'setupBackup':
       return { type: 'recoveryKey', key: await engine.setupBackup() }
+    case 'confirmBackupSetup':
+      await engine.confirmBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'cancelBackupSetup':
+      engine.cancelBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'resumeBackupSetup':
+      await engine.resumeBackupSetup(request.key)
+      return { type: 'ok' }
+    case 'backupSetupPending':
+      return { type: 'backupSetupPending', pending: await engine.backupSetupPending() }
     case 'backupNow':
       await engine.backupNow()
       return { type: 'ok' }

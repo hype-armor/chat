@@ -45,6 +45,23 @@ Option 2.
 4. The new device polls with the code. Once the code is approved, the
    server creates the device under that account and returns its token, as
    phone verification does. A code can be used once.
+5. Cancelling and completing the same code take the same database row lock.
+   If cancellation wins, it changes the row key from the 32-byte code hash
+   to that hash with a one-byte prefix. Even an older relay that already
+   started waiting for the row cannot complete it. The marker keeps the
+   original expiry and does not require a schema change.
+   If completion wins, the new device finishes signing in if it received
+   its token. Cancellation never removes a registered device. A missing or
+   expired offer does not prove cancellation. Show the unknown outcome and
+   let the user choose whether to check and cancel a pending offer, or leave.
+   Without a confirmed outcome or the local token, the user can explicitly leave once
+   the local completion request settles. Leaving does not cancel the link.
+   The app directs the user to Linked devices on the approving device.
+   The browser saves the linked identity and credentials in one transaction
+   before uploading key packages. It can retry a failed local save without
+   registering another device. An unconfirmed key upload warning cannot be
+   dismissed manually. Clear it only after confirming key availability and
+   saving the updated local state.
 
 **Membership.** Every device keeps its account's devices (`GET
 /v1/devices`) in each of the account's conversations:
@@ -79,6 +96,29 @@ the same account:
 Until those commits land, the server drops deleted devices from a send's
 recipients instead of refusing the send (ADR-0017 still refuses existing
 non-members).
+
+### Rejected credentials and local data (2026-11-30)
+
+A socket close and `401 invalid token` do not identify why the token is
+missing. They do not prove device removal or account deletion. On rejection,
+the client closes the unauthenticated socket, stops requests with that token,
+and keeps local keys, messages, and account state. It shows a sign-in failure
+and offers an explicit retry. Restart also tries the saved credential again.
+Only a successful authenticated retry resumes network work. A transient error
+uses the normal reconnect policy unless a previous rejection is unresolved.
+
+The server still revokes a removed device and stops its network access. The
+current protocol gives that device no separate, reliable removal or deletion
+reason. Therefore the client does not automatically erase its local data for
+either case. A successful explicit account-deletion response on this device
+retains the existing local-clear policy; an uncertain response does not.
+Backup restore on a separate browser is an existing recovery option only when a
+backup and recovery key exist. It revokes the other devices and restores only
+the last backup (ADR-0022). It does not preserve newer local-only messages.
+
+This policy does not solve cross-tab storage races. Confirmed destructive clears
+still need the session-aware atomic fence in #206. Snapshot writer ownership
+and revision checks remain #220. No storage migration is introduced here.
 
 ## Consequences
 - The server decides which devices belong to an account. A malicious

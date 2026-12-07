@@ -157,8 +157,10 @@ export function Scanner({
   accept,
   onCode,
   onClose,
+  fallback = 'Type the code instead.',
 }: {
   core: CoreClient
+  fallback?: string
   /** Codes this scanner is looking for; others are ignored. */
   accept: (text: string) => boolean
   onCode: (text: string) => void
@@ -198,7 +200,7 @@ export function Scanner({
     }
     const failed = (error: unknown) => {
       capture.cancel()
-      if (live) setError(`${mediaAccessError(error, 'camera')} Type the code instead.`)
+      if (live) setError(`${mediaAccessError(error, 'camera')} ${fallback}`)
     }
     // Skip StrictMode's discarded effect before it can open a second prompt.
     void Promise.resolve().then(async () => {
@@ -215,7 +217,7 @@ export function Scanner({
       clearTimeout(timer)
       capture.cancel()
     }
-  }, [core])
+  }, [core, fallback])
 
   return (
     <div className="scanner">

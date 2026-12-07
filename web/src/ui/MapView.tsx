@@ -105,6 +105,7 @@ export function MapView({
 }) {
   const container = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<string>()
+  const [authRevision, setAuthRevision] = useState(0)
   const view = useRef<{ map: import('maplibre-gl').Map; marker: import('maplibre-gl').Marker }>(undefined)
   // The latest point, for a map that finishes loading after it moved.
   const point = useRef<[number, number]>([longitude, latitude])
@@ -116,6 +117,26 @@ export function MapView({
     const source = map.getSource<import('maplibre-gl').GeoJSONSource>('location-accuracy')
     source?.setData(accuracyCircle(point.current[1], point.current[0], accuracy.current))
   }
+
+  // A map opened during rejection may have selected the pin-only style.
+  // Reload it once when that same session authenticates again.
+  useEffect(() => {
+    let active = true, rejected = false, sawEvent = false
+    const observe = (state: Awaited<ReturnType<CoreClient['view']>>) => {
+      if (state.phase !== 'ready') return
+      if (state.connection === 'auth-rejected' || state.connection === 'auth-retrying') rejected = true
+      else if (state.connection === 'online' && rejected) {
+        rejected = false
+        setError(undefined)
+        setAuthRevision((revision) => revision + 1)
+      }
+    }
+    const unsubscribe = core.subscribe?.((event) => {
+      if (event.type === 'view') { sawEvent = true; observe(event.view) }
+    })
+    if (core.view) void core.view().then((state) => { if (active && !sawEvent) observe(state) }).catch(() => undefined)
+    return () => { active = false; unsubscribe?.() }
+  }, [core])
 
   useEffect(() => {
     let cancelled = false
@@ -154,7 +175,7 @@ export function MapView({
       view.current?.map.remove()
       view.current = undefined
     }
-  }, [core, interactive])
+  }, [core, interactive, authRevision])
 
   // A live location moves the pin rather than redrawing the map.
   useEffect(() => {

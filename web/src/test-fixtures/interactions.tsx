@@ -3,7 +3,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Chat } from '../ui/Chat'
 import { canEncryptCalls, type CoreClient } from '../core/client'
-import type { AppView, ChatMessage, Draft, LocationInfo, StorageUsage } from '../core/protocol'
+import type { AppView, ChatMessage, Draft, GroupCallStatus, LocationInfo, StorageUsage } from '../core/protocol'
 import { TypingLeases, TYPING_TTL_MS } from '../core/typing'
 import '../styles.css'
 
@@ -53,6 +53,7 @@ let rejectMapInfo: ((error: Error) => void) | undefined
 let storageRequests = 0
 let pendingStorage: { resolve: (usage: StorageUsage) => void; reject: (error: Error) => void } | undefined
 const callActions: string[] = []
+const statusPolls: { resolve: (call: GroupCallStatus | undefined) => void; reject: (error: Error) => void }[] = []
 const liveActivity = { updates: 0, pauses: 0, stops: [] as string[] }
 const liveStarts: { conversationId: string; durationMs: number | null; location: LocationInfo }[] = []
 const locationSends: { conversationId: string; location: LocationInfo }[] = []
@@ -99,6 +100,7 @@ const receive = (data: { type: string; message?: ChatMessage; active?: boolean; 
 }
 channel.onmessage = ({ data }) => receive(data)
 const core = {
+  retryAuthentication: async () => { view.connection = 'auth-retrying'; renderFixture() },
   subscribe: (listener: (event: unknown) => void) => { subscribers.add(listener); return () => subscribers.delete(listener) },
   messages: async (id: string) => {
     qualityActivity.historyLoads++
@@ -223,7 +225,9 @@ const core = {
     channel.title = name
     renderFixture()
   },
-  groupCallStatus: async () => undefined,
+  groupCallStatus: async () => params.get('statusPoll') === '1'
+    ? new Promise<GroupCallStatus | undefined>((resolve, reject) => { statusPolls.push({ resolve, reject }) })
+    : undefined,
   // Keep fixture calls at setup. These tests make no media or transport claim.
   iceServers: () => { callActions.push('answer'); return new Promise(() => {}) },
   callSignal: (_id: string, signal: { kind: string }) => {
@@ -236,6 +240,9 @@ const core = {
   // A display placeholder only. This fixture does not verify cryptographic keys.
   safetyNumber: async () => ({ digits: '0'.repeat(60), qrSize: 1, qrModules: [0] }),
   pushStatus: async () => ({ enabled: false }),
+  // Settings reads backup state even when the Backup section is closed.
+  backupStatus: async () => ({ configured: false, snapshotRecorded: false }),
+  backupSetupPending: async () => false,
   mapInfo: () => new Promise((_resolve, reject) => {
     rejectMapInfo = reject
     document.documentElement.dataset.mapStylePending = 'true'
@@ -286,6 +293,9 @@ const view: Extract<AppView, { phase: 'ready' }> = {
   alerts: [], readReceipts: true, typingIndicators: true, relayCalls: true, callStats: false,
   media: { photos: 'never', audio: 'never', video: 'never', files: 'never', quality: 'standard' }, liveSharing: [],
 }
+if (params.get('statusSecond') === '1') {
+  view.conversations.push({ id: 'second-status', title: 'Second status test', isGroup: true, amAdmin: true, status: 'active', memberCount: 2, request: false, unread: 0, lastAt: Date.now() })
+}
 Object.assign(window, {
   interactionFixture: {
     channelRequests,
@@ -302,6 +312,10 @@ Object.assign(window, {
     locationSends,
     liveActivity,
     callActions,
+    statusPollCount: () => statusPolls.length,
+    triggerStatusPoll: refresh,
+    resolveStatusPoll(index: number, call?: GroupCallStatus) { statusPolls[index].resolve(call) },
+    rejectStatusPoll(index: number) { statusPolls[index].reject(new Error('Fixture status request failed')) },
     subscriberCount: () => subscribers.size,
     storageRequests() { return storageRequests },
     storagePending() { return !!pendingStorage },
@@ -372,7 +386,7 @@ Object.assign(window, {
         file: { name: filename, mime: 'text/plain', size: 19 } })
       refresh()
     },
-    connection(value: 'online' | 'offline' | 'connecting') { view.connection = value; renderFixture() },
+    connection(value: 'online' | 'offline' | 'connecting' | 'auth-rejected' | 'auth-retrying') { view.connection = value; renderFixture() },
     incomingCall(group: boolean) {
       emit({ type: 'call', signal: {
         conversationId: 'chat', callId: crypto.randomUUID().replaceAll('-', ''),

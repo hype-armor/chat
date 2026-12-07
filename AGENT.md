@@ -39,7 +39,13 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 
 ## Ground rules
 
+- Project code is MIT (ADR-0053). Preserve separately licensed material and include the project `LICENSE` in distributed artifacts.
+
 - No hand-rolled cryptography; no plaintext or extra metadata on the server.
+- Backup setup follows ADR-0022: confirm the key is saved before registration,
+  never replace a recorded snapshot on first upload, and activate only after
+  the key and local state commit together. Restore must not revoke devices
+  before a downloadable backup object is recorded.
 - Message deletion follows ADR-0048: Me syncs verified suppression across own
   devices through authenticated private DeviceSync; unverified originals stay
   device-only. Everyone requires an authentic own original and a request within
@@ -50,6 +56,14 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
   from history, UI, search, downloads, and backup. Rebuilt sidebar previews must
   preserve missed-call notices, exclude other notices/reaction controls, and honor
   deletion tombstones.
+- Device-link cancellation must serialize with relay completion, including old
+  relays. Retain and disclose a committed link. Never treat an ambiguous reply or
+  leaving onboarding as cancellation. Store the linked identity atomically before
+  publishing key packages or activating the session on reconnect. Clear an
+  unconfirmed key upload warning only after confirmation and a durable save.
+- A generic credential rejection does not prove device removal or account deletion. Stop the
+  rejected transport, preserve local data, and offer retry. Clear only after confirmed explicit
+  deletion; keep cross-tab compare-and-clear (#206) and snapshot fencing (#220) separate.
 - Profile refresh must retain current-socket and account-lifecycle fences after async waits.
   Coalescing must never replace an in-flight send or bypass reaction/deletion acceptance gates.
 - Storage writes must reserve ciphertext bytes in the shared quota ledger before object-store I/O
@@ -63,6 +77,10 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - No third-party scripts or origins in the web client (strict CSP; Trusted
   Types policy in `web/src/trusted-types.ts`).
 - Keys, storage and networking stay in the core worker, never on the UI thread.
+- Ordinary group rejoin follows proposed ADR-0052. Keep prior removal and
+  in-person verification mandatory. Use an exclusive storage owner, stage on a
+  detached provider, and commit app and MLS state together before ACK. A relay
+  roster or same group ID does not prove lineage. Never send old group ciphertext.
 - GIF attachments must keep their original bytes, not a canvas frame. Thumbnails
   are optional previews. Keep MIME allowlisting; a `.gif` extension alone does not
   permit inline rendering. Run `gif-fixture.spec.ts` with the isolated fixture config.
@@ -167,6 +185,9 @@ E2E_SERVER=1 DATABASE_URL=postgres://... pnpm --filter web e2e
 - Presence stays disabled. Do not expose presence operations on the ordinary
   chat MLS ratchet or put leases into history, backup, push, or the durable queue.
   See `docs/presence-mls-ratchet-blocker.md` for the test-only isolation model.
+  ADR-0054 is a documentation-only account-recovery proposal. Do not infer missing
+  legacy sender ownership or reset replay fences on recovery. Review the transition
+  design before adding runtime code.
 - Migration maintenance must fence PostgreSQL and SeaweedFS writers together.
   Keep PostgreSQL TCP access in normal service. Preserve the fail-closed
   production entry point until the persistent startup gate and storage ownership

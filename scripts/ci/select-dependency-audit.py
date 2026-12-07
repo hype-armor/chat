@@ -20,9 +20,9 @@ EXCEPTION_SCOPES = {"pr-validation", "main-images", "main-prerelease"}
 # A publication recipe change needs a new review of the stable-Rust workaround.
 # Fall back to strict policy rather than assuming the new recipe still uses it.
 CARGO_BUILD_FILES = {
-    "Cargo.toml": "77c59599ce9759969b68d18036c757379f5ab2f5a632c4eb88000c54c72d55c4",
-    "crates/chat-bot/Cargo.toml": "770550f6f120cbd771f977999930eb1e97df6326776b37d2cc0228fc587b021f",
-    "crates/chat-core/Cargo.toml": "b5d800dd24396920ac273b4257f2bf4e41de9cccde6f6f1af880f9cee61f765c",
+    "Cargo.toml": "11a66fbe5ea92e9ed75023af47d60c12a580b4b5f944f78616f3a5521a7f7036",
+    "crates/chat-bot/Cargo.toml": "4ee684a2ce430508151b3c80b7cb3dd94d8e5386c5b2a74ee0f393b5cdeb26e4",
+    "crates/chat-core/Cargo.toml": "c3743bd357407dba31ab3d0ca117937f42b18dc1de4e33a588c1ab2510ee9055",
     "crates/chat-echo/Cargo.toml": "572c425b682de648b41302cb35cb4190f2f683084b7b19de8f9610ebd19a5637",
     "crates/chat-proto/Cargo.toml": "d81c270c0eb12f97f325e48f3fae0e566bea643d0d2dd798b7e3bdddb7540859",
     "crates/chat-proto/build.rs": "bd1a60120e2a7199871f836d33be631dd5c8a2f43582cf49cd1560b6863a81c5",
@@ -39,12 +39,12 @@ PUBLICATION_RECIPES = {
         **SHARED_BUILD_FILES,
         ".github/workflows/images.yml": "14b294d3cac8e2a1bb7def0de266379b85a6b16629ad8a8283e1281695dbd853",
         ".dockerignore": "f8842d7cb622911e84c820d32479a4ff2df8b83fa5f39b415abed631e23b54ae",
-        "deploy/docker/server.Dockerfile": "876d7bc030438c1b7d75719ac7268534ca9a3f46a86e0bbbbf0020030297ac44",
-        "deploy/docker/web.Dockerfile": "7299cdbd910bdf11c2ea0b9446b6b8e266f7199ecb190d355e61645faa1e3275",
+        "deploy/docker/server.Dockerfile": "f96d135fdbc1caab267172882af402aa9b47482a972fb442234402a8a6e6aef8",
+        "deploy/docker/web.Dockerfile": "0f397f7a246f7ff698d59aa82b6fb5dfc1ec45e79f58cc0882ef78d632eda4c0",
     },
     "main-prerelease": {
         **SHARED_BUILD_FILES,
-        ".github/workflows/release.yml": "2c785deb0daf698e5bd1ad46897b12555c3488ec4d3ebc52dfb53c247e8048c5",
+        ".github/workflows/release.yml": "32236eb734717c23b8080c353e56a3d41d4db2d4d9d4548746550d5bc8511750",
     },
 }
 DOCKER_IGNORE_OVERRIDES = (

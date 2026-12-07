@@ -62,6 +62,32 @@ describe('authoritative username', () => {
     } finally { rename.mockRestore(); refresh.mockRestore() }
   })
 
+  it('keeps a rename intent consistent when rejection races its durable write', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    let entered!: () => void, release!: () => void
+    const started = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let saved: unknown
+    engine['store'].putJson = vi.fn(async (_key, value) => { entered(); await gate; saved = structuredClone(value) })
+    const rename = vi.spyOn(api, 'renameAccount')
+    const sync = vi.fn()
+    engine['syncUsername'] = sync
+    const pending = engine.renameUsername('new.02')
+    const failed = expect(pending).rejects.toThrow('username change was saved')
+    await started
+    engine['transportEpoch']++
+    // Model a successful authentication retry before the delayed write ends.
+    engine['connection'] = 'online'
+    release()
+    await failed
+    await Promise.resolve()
+    expect(engine['account']?.pendingUsername).toMatchObject({ username: 'new.02' })
+    expect(saved).toMatchObject({ pendingUsername: engine['account']!.pendingUsername })
+    expect(rename).not.toHaveBeenCalled()
+    expect(sync).toHaveBeenCalledOnce()
+  })
+
   it('reports a successful rename even if the subsequent refresh fails', async () => {
     const engine = setup()
     const rename = vi.spyOn(api, 'renameAccount').mockResolvedValue({ account_id: id, username: 'new.02' })
@@ -210,13 +236,43 @@ describe('authoritative username', () => {
     const engine = setup()
     engine['connection'] = 'online'
     engine['account']!.pendingDeletion = { username: 'old.01', authorization: 'ab'.repeat(32), departuresComplete: true }
+    engine['store'].clear = vi.fn(async () => {})
     const prepare = vi.spyOn(api, 'prepareAccountDeletion')
     const finish = vi.spyOn(api, 'deleteAccount').mockRejectedValue(new ApiError(401, 'invalid token'))
     try {
       await expect(engine.deleteAccount('old.01')).rejects.toThrow('may have succeeded')
       expect(prepare).not.toHaveBeenCalled()
       expect(engine['account']!.pendingDeletion).toBeDefined()
+      expect(engine['store'].clear).not.toHaveBeenCalled()
     } finally { prepare.mockRestore(); finish.mockRestore() }
+  })
+
+  it('clears local data after a confirmed explicit account deletion', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    engine['account']!.pendingDeletion = { username: 'old.01', authorization: 'ab'.repeat(32), departuresComplete: true }
+    engine['store'].clear = vi.fn(async () => {})
+    const finish = vi.spyOn(api, 'deleteAccount').mockResolvedValue()
+    await engine.deleteAccount('old.01')
+    expect(finish).toHaveBeenCalledOnce()
+    expect(engine['store'].clear).toHaveBeenCalledOnce()
+    expect(engine.view()).toMatchObject({ phase: 'signed-out', notice: 'Your account was deleted.' })
+  })
+
+  it('does not clear a replacement session after an old deletion response', async () => {
+    const engine = setup()
+    engine['connection'] = 'online'
+    engine['account']!.pendingDeletion = { username: 'old.01', authorization: 'ab'.repeat(32), departuresComplete: true }
+    engine['store'].clear = vi.fn(async () => {})
+    let resolve!: () => void
+    vi.spyOn(api, 'deleteAccount').mockImplementation(() => new Promise<void>((done) => { resolve = done }))
+    const pending = engine.deleteAccount('old.01')
+    engine['account'] = { accountId: id, deviceId: id, token: 'replacement', username: 'new.02', displayName: 'Alice' }
+    engine['core'] = {} as NonNullable<Engine['core']>
+    resolve()
+    await expect(pending).rejects.toThrow('session ended')
+    expect(engine['store'].clear).not.toHaveBeenCalled()
+    expect(engine['account']?.token).toBe('replacement')
   })
 
   it('fails safely before departures when the server lacks account refresh', async () => {

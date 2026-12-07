@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as maplibre from 'maplibre-gl'
 import type { CoreClient } from '../core/client'
-import type { ChatMessage, LocationInfo } from '../core/protocol'
+import type { AppView, ChatMessage, CoreEvent, LocationInfo } from '../core/protocol'
 import { LocationCard, ShareLocation } from '../ui/Location'
 import { LiveCard } from '../ui/Live'
 import './maps-fixture.css'
@@ -61,9 +61,14 @@ function tile(z: number, x: number, y: number): Uint8Array | undefined {
   return new Uint8Array(bytes(3, layer))
 }
 
+let connection: 'online' | 'auth-rejected' = location.search.includes('auth-rejected') ? 'auth-rejected' : 'online'
+const listeners = new Set<(event: CoreEvent) => void>()
+const currentView = () => ({ phase: 'ready', connection }) as AppView
 const core = {
-  mapInfo: async () => ({ available: !location.search.includes('no-tiles'), minZoom: 0, maxZoom: 15 }),
+  mapInfo: async () => ({ available: connection === 'online' && !location.search.includes('no-tiles'), minZoom: 0, maxZoom: 15 }),
   tile: async (z: number, x: number, y: number) => tile(z, x, y),
+  view: async () => currentView(),
+  subscribe: (listener: (event: CoreEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener) },
 } as unknown as CoreClient
 const initial: LocationInfo = { latitude: 1, longitude: 1, accuracyM: 120 }
 const message = { id: 'synthetic-live', from: 'alice' } as ChatMessage
@@ -80,5 +85,8 @@ function Fixture() {
     }} />
   </>
 }
-Object.assign(window, { mapFixture: { maps, restore: () => { maplibre.Map.prototype.on = originalOn } } })
+Object.assign(window, { mapFixture: { maps, recover: () => {
+  connection = 'online'
+  for (const listener of listeners) listener({ type: 'view', view: currentView() })
+}, restore: () => { maplibre.Map.prototype.on = originalOn } } })
 createRoot(document.getElementById('root')!).render(<Fixture />)

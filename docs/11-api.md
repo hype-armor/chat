@@ -69,11 +69,14 @@ day (see *Abuse limits*).
 
 | Method & path | Auth | Body → Response |
 |---------------|------|-----------------|
-| `PUT /v1/backup/key` | ✓ | `{auth_hash}` (base64 SHA-256 of the auth secret derived from the recovery key) → `204`. Turns backups on, or switches keys: an older backup is deleted |
-| `PUT /v1/backup` | ✓ | raw encrypted bytes, `Content-Length` required (≤ 100 MB), kept in the blob store → `204`; `409` without a key |
+| `GET /v1/backup/key` | ✓ | → `{configured, snapshot_recorded}`. The status describes the account, not this device. A recorded snapshot is not proof that it can be restored. Responses must not be cached. |
+| `PUT /v1/backup/key` | ✓ | Legacy registration. `{auth_hash}` (base64 SHA-256 of the auth secret derived from the recovery key) → `204` for a new key or an identical retry; `409` for a different existing key or a concurrent status change. It never replaces an existing key or backup. |
+| `POST /v1/backup/setup` | ✓ | Fresh registration after save confirmation. `{auth_hash}` as above → `204` only for a new key; `409` if any key exists. Never use this request to resume interrupted setup. |
+| `PUT /v1/backup/first` | ✓ | First upload only. Raw encrypted bytes, `Content-Length` required (≤ 100 MB), `X-Backup-Verifier` is the same base64 `auth_hash`. → `204` if the current registration matches and has neither a legacy blob nor a current object; `409` otherwise. The server rechecks the verifier, both snapshot fields, and device authorization before publication. The request never registers a key or replaces a snapshot. |
+| `PUT /v1/backup` | ✓ | Established-device upload: raw encrypted bytes, `Content-Length` required (≤ 100 MB), kept in the blob store → `204`; `409` without a key |
 | `GET /v1/backup` | ✓ | → the account's backup (raw bytes) or `404` |
 | `POST /v1/backup/delete` | ✓ | → `204`: backups off |
-| `POST /v1/backup/restore` | — | `{username, auth, identity_key}` → `{account_id, device_id, token, username}`. With the right auth secret: deletes the account's devices, registers this one and tells members' open sessions (`DevicesChanged`). `401` for a wrong username or key alike |
+| `POST /v1/backup/restore` | — | `{username, auth, identity_key}` → `{account_id, device_id, token, username}`. With the right auth secret and a recorded downloadable object: deletes the account's devices, registers this one and tells members' open sessions (`DevicesChanged`). `401` for a wrong username or key alike. `409` when the key is correct but no downloadable object is recorded; existing devices stay signed in. |
 
 The server never sees the recovery key, the encryption key or anything
 readable in a backup. The web client derives keys with HKDF-SHA256 and seals
@@ -90,9 +93,10 @@ reeled off quickly.
 | Method & path | Auth | Body → Response |
 |---------------|------|-----------------|
 | `POST /v1/link/start` | — | → `{code}`: 16 random bytes, base64url, valid 10 minutes. The new device shows it as a QR code |
-| `POST /v1/link/approve` | ✓ | `{code}` → `204`; the new device will join this account. `404` unknown or expired, `409` already used |
-| `POST /v1/link/status` | ✓ | `{code}` → `{device_id}`, `null` until the new device has completed the link. Only the approving account sees it |
+| `POST /v1/link/approve` | ✓ | `{code}` → `204`; the new device will join this account. `404` unknown or expired, `409` already used or cancelled |
+| `POST /v1/link/status` | ✓ | `{code}` → `{device_id}`, `null` until the new device has completed the link. Only the approving account sees it. `409` if the new device cancelled |
 | `POST /v1/link/complete` | — | `{code, identity_key}` → `{account_id, device_id, token, username}`, like `register`. `409` until approved; `404` unknown, expired or used. The new device polls this |
+| `POST /v1/link/cancel` | — | `{code}` → JSON string: `"cancelled"` (no device was created and the code cannot complete), `"completed"` (the device was already created), or `"unknown"` (no record, e.g. after expiry cleanup). This endpoint does not remove devices or return credentials. |
 | `GET /v1/devices` | ✓ | → `{devices: [{device_id, added_on, last_seen_on, current}]}`: this account's devices (days only), oldest first |
 | `POST /v1/devices/remove` | ✓ | `{device_id}` → `204`. Another device of this account: deletes it with its token, queue, key packages and memberships, and closes its WebSocket. `400` for the calling device itself |
 | `POST /v1/devices/of` | ✓ | `{account_ids}` (1–200) → `{devices: {account_id: [device_id]}}`: current devices of the given accounts; absent accounts were deleted. Account ids are learned only from groups or a username lookup, which returns devices too. Clients use it to keep every member's devices in their groups (ADR-0022) |
@@ -236,7 +240,7 @@ Upload attempt and bandwidth budgets can remain charged when later work fails.
 | `POST /v1/backup/restore` | 10 per day | account |
 | `POST /v1/backup/restore` | 100 wrong recovery secrets per day | account |
 | `PUT /v1/blobs`, blob uploads | 2048 MiB per day | device |
-| `PUT /v1/backup` attempts | 288 per day | account |
+| `PUT /v1/backup` and `PUT /v1/backup/first` attempts (shared) | 288 per day | account |
 | Backup upload ciphertext | 2048 MiB per day (`CHAT_LIMIT_BLOB_MB_PER_DAY`) | account |
 | Ciphertext object storage, including backups and pending uploads | 2048 MiB default; individual overrides | account |
 | Ciphertext object storage across the service | unlimited until the operator sets a cap | server |

@@ -244,4 +244,6 @@ clusters: [docs/10-deployment-kubernetes.md](docs/10-deployment-kubernetes.md).
 
 ## Licence
 
-Code: [GNU AGPL-3.0-or-later](LICENSE). Protocol specification: CC BY 4.0.
+Current project code: [MIT](LICENSE), as recorded in [ADR-0053](docs/adr/0053-mit-code-licence.md).
+Protocol specification: CC BY 4.0. Previously released versions retain their original terms.
+Third-party materials retain their own licenses.

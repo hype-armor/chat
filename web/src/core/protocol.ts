@@ -3,7 +3,7 @@
 
 import type { MapInfo } from './maps'
 
-export type ConnectionState = 'offline' | 'connecting' | 'online'
+export type ConnectionState = 'offline' | 'connecting' | 'online' | 'auth-rejected' | 'auth-retrying'
 
 export type LocalityPlace = { city: string; region: string; country: string }
 export type LocalityInfo = LocalityPlace & { updatedAt: number; expiresAt: number }
@@ -19,6 +19,10 @@ export type ConversationSummary = {
   canRenameRestrictedChannel?: boolean
   canInviteToRestrictedChannel?: boolean
   canAddRestrictedChannelDevices?: boolean
+  canVerifyRejoin?: boolean
+  rejoinStorageRetry?: boolean
+  /** Identifies the local membership replacement, not authorization to send. */
+  rejoinGeneration?: string
   channelSendPaused?: boolean
   /** Authenticated encrypted group topic; absent means unknown, empty means cleared. */
   topic?: string
@@ -53,6 +57,8 @@ export type AppView =
       phase: 'signed-out'
       /** Why the last session ended, e.g. this device was removed. */
       notice?: string
+      linkSetupError?: 'retryable' | 'incomplete'
+      linkOutcomeUnknown?: true
     }
   | {
       phase: 'ready'
@@ -60,7 +66,7 @@ export type AppView =
       connection: ConnectionState
       conversations: ConversationSummary[]
       /** New devices on this account that nobody here approved (ADR-0020). */
-      alerts: { id: string; text: string }[]
+      alerts: { id: string; text: string; dismissible?: false }[]
       /** Whether this user sends read receipts (FR-MSG-5). */
       readReceipts: boolean
       /** Whether this device sends and shows encrypted typing indicators. */
@@ -96,9 +102,11 @@ export type DeviceInfo = { id: string; addedOn: string; lastSeenOn?: string; cur
 
 /** An invite link to share, and the same as a QR code (ADR-0021). */
 export type InviteOffer = { link: string; expiresInDays: number; qrSize: number; qrModules: number[] }
+export type RejoinCode = { qrSize: number; qrModules: number[]; expires: number; device: string; requestId?: string }
 
 /** A link code to show on a new device: text for typing, QR modules for scanning. */
 export type LinkOffer = { code: string; qrSize: number; qrModules: number[] }
+export type LinkCancelOutcome = 'cancelled' | 'completed' | 'checking'
 
 export type Verification = 'unverified' | 'verified' | 'changed'
 
@@ -277,6 +285,7 @@ export type TextSent = {
 
 export type CoreRequest =
   | { type: 'view' }
+  | { type: 'retryAuthentication' }
   | { type: 'signUp'; username: string; displayName: string; invite?: string }
   | { type: 'createInvite' }
   | { type: 'startChat'; username: string }
@@ -285,6 +294,9 @@ export type CoreRequest =
   | { type: 'inviteToRestrictedChannel'; channelId: string; usernames: string[] }
   | { type: 'addRestrictedChannelDevices'; channelId: string }
   | { type: 'addMembers'; conversationId: string; usernames: string[]; accountIds?: string[] }
+  | { type: 'beginVerifiedRejoin'; conversationId: string }
+  | { type: 'cancelVerifiedRejoin'; conversationId: string; requestId: string }
+  | { type: 'issueVerifiedRejoin' | 'confirmVerifiedRejoin'; conversationId: string; code: string }
   | { type: 'members'; conversationId: string }
   | { type: 'pushKey' }
   | { type: 'enablePush'; subscription: PushSubscriptionJSON }
@@ -316,7 +328,7 @@ export type CoreRequest =
   | { type: 'deviceNames'; conversationId: string }
   | { type: 'mapInfo' }
   | { type: 'tile'; z: number; x: number; y: number }
-  | { type: 'sendFile'; conversationId: string; file: File; caption: string; media?: MediaInfo; draftRevision?: number }
+  | { type: 'sendFile'; conversationId: string; file: File; caption: string; media?: MediaInfo; draftRevision?: number; rejoinGeneration?: string }
   | { type: 'setDisplayName'; displayName: string }
   /** Sets this account's profile picture; no file removes it. */
   | { type: 'setAvatar'; file?: File }
@@ -324,6 +336,8 @@ export type CoreRequest =
   | { type: 'openAttachment'; conversationId: string; messageId: string }
   | { type: 'startLink' }
   | { type: 'cancelLink' }
+  | { type: 'leaveLink' }
+  | { type: 'retryLinkSetup' }
   | { type: 'approveLink'; text: string }
   | { type: 'storageUsage' }
   | { type: 'devices' }
@@ -336,7 +350,12 @@ export type CoreRequest =
   | { type: 'acceptRequest'; conversationId: string }
   | { type: 'deleteAccount'; username: string }
   | { type: 'renameUsername'; username: string }
+  | { type: 'backupStatus' }
   | { type: 'setupBackup' }
+  | { type: 'confirmBackupSetup'; key: string }
+  | { type: 'cancelBackupSetup'; key: string }
+  | { type: 'resumeBackupSetup'; key: string }
+  | { type: 'backupSetupPending' }
   | { type: 'backupNow' }
   | { type: 'turnOffBackup' }
   | { type: 'restore'; username: string; recoveryKey: string }
@@ -383,8 +402,13 @@ export type CoreResponseBody =
   | { type: 'members'; members: MemberInfo[] }
   | { type: 'pushKey'; key: string }
   | { type: 'link'; offer: LinkOffer }
+  | { type: 'linkCancelled'; outcome: LinkCancelOutcome }
+  | { type: 'linkLeft'; left: boolean }
   | { type: 'invite'; offer: InviteOffer }
+  | { type: 'rejoinCode'; code: RejoinCode }
   | { type: 'recoveryKey'; key: string }
+  | { type: 'backupStatus'; configured: boolean; snapshot_recorded: boolean }
+  | { type: 'backupSetupPending'; pending: boolean }
   | { type: 'storageUsage'; usage: StorageUsage }
   | { type: 'devices'; devices: DeviceInfo[] }
   | { type: 'qr'; text?: string }

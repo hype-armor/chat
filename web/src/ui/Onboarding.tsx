@@ -29,11 +29,17 @@ export function suggestUsername(name: string): string {
 }
 
 /** Sign-up with a username and an invite (FR-ID-1, ADR-0021). */
-export function Onboarding({ core, notice }: { core: CoreClient; notice?: string }) {
+export function Onboarding({ core, notice, linkSetupError, linkOutcomeUnknown }: {
+  core: CoreClient
+  notice?: string
+  linkSetupError?: 'retryable' | 'incomplete'
+  linkOutcomeUnknown?: true
+}) {
   const [name, setName] = useState('')
   const [username, setUsername] = useState('')
   const [invite, setInvite] = useState(inviteFromLink)
   const [linking, setLinking] = useState(false)
+  const [linkCancelled, setLinkCancelled] = useState(false)
   const [restoring, setRestoring] = useState(false)
   const [busy, setBusy] = useState(false)
   const [inviteRequired, setInviteRequired] = useState(false)
@@ -42,6 +48,7 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
   const submit = async (e: FormEvent) => {
     e.preventDefault()
     setBusy(true)
+    setLinkCancelled(false)
     setError(undefined)
     try {
       await core.signUp(username, name.trim(), invite)
@@ -63,6 +70,7 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
 
   return (
     <main className="onboarding onboarding-card">
+      {linkCancelled && !linking && <p role="status" className="notice">Device link cancelled.</p>}
       {notice && (
         <p role="status" className="notice">
           {notice}
@@ -73,8 +81,11 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
         <h1>Chat</h1>
         <p className="muted">End-to-end encrypted. The server never sees your messages.</p>
       </header>
-      {linking ? (
-        <LinkThisDevice core={core} onCancel={() => setLinking(false)} />
+      {linking || linkSetupError ? (
+        <LinkThisDevice core={core} setupError={linkSetupError} outcomeUnknown={linkOutcomeUnknown} onExit={() => setLinking(false)} onCancel={() => {
+          setLinkCancelled(true)
+          setLinking(false)
+        }} />
       ) : restoring ? (
         <Restore core={core} onCancel={() => setRestoring(false)} />
       ) : (
@@ -167,6 +178,7 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
               disabled={busy}
               onClick={() => {
                 setError(undefined)
+                setLinkCancelled(false)
                 setLinking(true)
               }}
             >
@@ -177,6 +189,7 @@ export function Onboarding({ core, notice }: { core: CoreClient; notice?: string
               disabled={busy}
               onClick={() => {
                 setError(undefined)
+                setLinkCancelled(false)
                 setRestoring(true)
               }}
             >
