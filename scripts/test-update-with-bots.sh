@@ -26,6 +26,9 @@ for service in "$@"; do
     printf 'sha256:fixture-web-%s\n' "$CHAT_UPDATE_IRC" > .git/mock-web-image
   fi
 done
+if [[ -f .git/change-license-during-build ]]; then
+  printf 'license changed during build\n' >> LICENSE
+fi
 EOF
 chmod +x "$fixture/scripts/compose-build.sh"
 
@@ -230,6 +233,30 @@ assert grep -Fxq 'sha256:fixture-web-false' "$fixture/.git/mock-web-image"
 CHAT_UPDATE_IRC=true run "$fixture/update.sh" >"$sandbox/irc-app-restore.out"
 assert test "$(grep '^build ' "$fixture/log")" = 'build web'
 assert grep -Fxq 'sha256:fixture-web-true' "$fixture/.git/mock-web-image"
+
+# Both web recipes copy LICENSE. Rebuild only web on a license-only edit.
+# On drift, retain the pre-build bot stop, but do not start or replace services
+# or advance the saved fingerprint.
+for irc in false true; do
+  reset
+  printf 'fixture license\n' > "$fixture/LICENSE"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE run "$fixture/update-with-bots.sh" >"$sandbox/license-baseline.out"
+  printf 'updated fixture license\n' > "$fixture/LICENSE"
+  : >"$fixture/log"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE run "$fixture/update-with-bots.sh" >"$sandbox/license-edit.out"
+  assert test "$(grep '^build ' "$fixture/log")" = 'build web'
+  cp "$fixture/.git/chat-update-with-bots/web" "$sandbox/license-fingerprint"
+  : >"$fixture/log"
+  touch "$fixture/.git/change-license-during-build"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE MOCK_BOTS_RUNNING=1 \
+    assert_not run "$fixture/update-with-bots.sh" --force >"$sandbox/license-drift.out" 2>"$sandbox/license-drift.err"
+  assert grep -Fq 'Build inputs changed' "$sandbox/license-drift.err"
+  assert awk '/^docker .* stop bots$/ {stop=NR; stops++} /^build / && !build {build=NR}
+    END {exit !(stops == 1 && build > stop)}' "$fixture/log"
+  assert_not grep -Eq '^docker .* (up|down|start|restart)( |$)' "$fixture/log"
+  assert cmp -s "$fixture/.git/chat-update-with-bots/web" "$sandbox/license-fingerprint"
+  rm "$fixture/.git/change-license-during-build"
+done
 
 # Never create replacement identities when encrypted state exists without configuration.
 reset

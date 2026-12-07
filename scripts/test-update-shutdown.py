@@ -14,6 +14,7 @@ with tempfile.TemporaryDirectory(prefix='chat-update-test-') as tmp:
         (root / directory).mkdir()
     (root / 'update.sh').write_text(script)
     (root / 'README.md').write_text('fixture')
+    (root / 'LICENSE').write_text('fixture license\n')
     (root / '.env').write_text('CHAT_VAPID_PRIVATE_KEY=synthetic\nCOMPOSE_PROFILES=echo\nCHAT_UPDATE_IRC=true\n')
     build = root / 'scripts/compose-build.sh'
     build.write_text('''#!/bin/sh
@@ -21,6 +22,7 @@ case "$*" in "server web"|web) ;; *) exit 1 ;; esac
 echo BUILD >> "$LOG"
 printf 'BUILD_IRC %s\\nBUILD_SERVICES %s\\n' "${CHAT_UPDATE_IRC?}" "$*" >> "$LOG"
 [ "${CHANGE_CONFIG:-0}" != 1 ] || touch config-drift
+[ "${CHANGE_LICENSE:-0}" != 1 ] || echo 'license changed during build' >> LICENSE
 [ "${FAIL_BUILD:-0}" != 1 ]
 ''')
     build.chmod(0o755)
@@ -29,7 +31,7 @@ printf 'BUILD_IRC %s\\nBUILD_SERVICES %s\\n' "${CHAT_UPDATE_IRC?}" "$*" >> "$LOG
 import os, sys
 args = sys.argv[1:]
 if args[:2] == ['rev-parse', '--git-path']: print('state')
-elif args[:2] == ['ls-files', '-z']: sys.stdout.buffer.write(b'README.md\\0')
+elif args[:2] == ['ls-files', '-z']: sys.stdout.buffer.write(b'README.md\\0LICENSE\\0')
 elif args[:2] == ['pull', '--ff-only']:
  with open(os.environ['LOG'], 'a') as f: f.write('PULL\\n')
 else: raise SystemExit('unexpected git ' + str(args))
@@ -96,6 +98,23 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
         assert result.returncode == 0, (result.stdout, result.stderr)
         builds = [line for line in log.read_text().splitlines() if line.startswith('BUILD_SERVICES ')]
         assert builds == (['BUILD_SERVICES web'] if rebuild else []), builds
+    for irc in ('false', 'true'):
+        run_env = {**env, 'CHAT_UPDATE_IRC': irc}
+        deploy = ['bash', str(root / 'update.sh')]
+        result = subprocess.run(deploy, env=run_env, text=True, capture_output=True, timeout=15)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        (root / 'LICENSE').write_text(f'updated fixture license ({irc})\n')
+        log.write_text('')
+        result = subprocess.run(deploy, env=run_env, text=True, capture_output=True, timeout=15)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        builds = [line for line in log.read_text().splitlines() if line.startswith('BUILD_SERVICES ')]
+        assert builds == ['BUILD_SERVICES web'], builds
+        before = (root / 'state/web').read_bytes()
+        log.write_text('')
+        result = subprocess.run([*deploy, '--force'], env={**run_env, 'CHANGE_LICENSE': '1'}, text=True, capture_output=True, timeout=15)
+        assert result.returncode != 0 and 'Build inputs changed' in result.stderr, (result.stdout, result.stderr)
+        assert not any('"down"' in line or '"up"' in line for line in log.read_text().splitlines())
+        assert (root / 'state/web').read_bytes() == before
     for invalid in ('', 'TRUE', ' true'):
         log.write_text('')
         result = subprocess.run(['bash', str(root / 'update.sh')], env={**env, 'CHAT_UPDATE_IRC': invalid}, text=True, capture_output=True, timeout=15)
@@ -155,4 +174,4 @@ elif args[:2] == ['image', 'inspect']: print('synthetic-image')
     result = subprocess.run(['bash', str(root / 'update.sh'), '--dry-run'], env=env, text=True, capture_output=True, timeout=15)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert not any('"down"' in line or '"up"' in line or '"prune"' in line for line in log.read_text().splitlines())
-print('PASS: build-before-down, profiles, volume safety, failed build, build-only, locks, dry run, IRC opt-in and config drift')
+print('PASS: build-before-down, profiles, volume safety, failed build, build-only, locks, dry run, IRC opt-in and config/license drift')

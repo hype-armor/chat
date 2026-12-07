@@ -41,10 +41,11 @@ def affected(path):
         return ['server']
     if path == 'deploy/docker/echo.Dockerfile':
         return []
-    if path in ('deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
+    # Both web recipes copy LICENSE into the static directory.
+    if path in ('LICENSE', 'deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
                 'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'):
         return ['web']
-    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE', 'LICENSE.md') or path.startswith('scripts/test-'):
+    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE.md') or path.startswith('scripts/test-'):
         return []  # Compose applies runtime configuration below; these are not compiled.
     return services
 

@@ -188,13 +188,14 @@ def affected(path):
         return ['web']
     if path == 'deploy/docker/server.Dockerfile': return ['server']
     if path == 'deploy/docker/echo.Dockerfile': return ['echo']
-    if path in ('deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
+    # Both web recipes copy LICENSE into the static directory.
+    if path in ('LICENSE', 'deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
                 'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'):
         return ['web']
     if path == 'scripts/compose-build.sh': return services
     if path in ('deploy/compose/docker-compose.bots.yml', 'deploy/docker/bots.Dockerfile'):
         return ['bots'] if 'bots' in services else []
-    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE', 'LICENSE.md') or path.startswith('scripts/test-'):
+    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE.md') or path.startswith('scripts/test-'):
         return []
     return services
 
