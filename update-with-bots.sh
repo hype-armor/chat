@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Update the local stack and optionally bootstrap the synthetic bot runner.
 # The normal path configures private bot files but never starts bot networking.
+# Set CHAT_UPDATE_IRC=true to opt in to group topics and restricted channels.
 # Disable inherited tracing before reading or generating credentials.
 set +x
 set -euo pipefail
@@ -154,7 +155,8 @@ configure_bots() {
 
 fingerprints() {
   local include_bots=$1 dry_run=$2
-  python3 - "$script" "$include_bots" "$dry_run" <<'PY'
+  shift 2
+  python3 - "$script" "$include_bots" "$dry_run" "$@" <<'PY'
 import hashlib
 import json
 import os
@@ -162,12 +164,10 @@ import stat
 import subprocess
 import sys
 
-compose = ['docker', 'compose', '-f', 'deploy/compose/docker-compose.yml', '-f',
-           'deploy/compose/docker-compose.bots.yml', '--profile', 'echo', '--profile', 'bots']
 config_args = ['config', '--format', 'json']
 if sys.argv[3] == 'true':
     config_args.append('--no-env-resolution')
-config = json.loads(subprocess.check_output(compose + config_args))
+config = json.loads(subprocess.check_output(sys.argv[4:] + config_args))
 services = ['server', 'web', 'echo'] + (['bots'] if sys.argv[2] == 'true' else [])
 hashes = {name: hashlib.sha256(b'chat-update-with-bots-inputs-v1\0') for name in services}
 
@@ -188,11 +188,14 @@ def affected(path):
         return ['web']
     if path == 'deploy/docker/server.Dockerfile': return ['server']
     if path == 'deploy/docker/echo.Dockerfile': return ['echo']
-    if path in ('deploy/docker/web.Dockerfile', 'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'): return ['web']
+    # Both web recipes copy LICENSE into the static directory.
+    if path in ('LICENSE', 'deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
+                'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'):
+        return ['web']
     if path == 'scripts/compose-build.sh': return services
     if path in ('deploy/compose/docker-compose.bots.yml', 'deploy/docker/bots.Dockerfile'):
         return ['bots'] if 'bots' in services else []
-    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE', 'LICENSE.md') or path.startswith('scripts/test-'):
+    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE.md') or path.startswith('scripts/test-'):
         return []
     return services
 
@@ -320,6 +323,11 @@ main() {
     return 2
   fi
 
+  local irc=${CHAT_UPDATE_IRC-false}
+  case "$irc" in
+    true|false) ;;
+    *) printf 'CHAT_UPDATE_IRC must be true or false.\n' >&2; return 2 ;;
+  esac
   script=$(realpath -- "${BASH_SOURCE[0]}")
   cd -- "$(dirname -- "$script")"
   local config_dir data_dir uid gid state shared_lock repository_lock plan current previous previous_image previous_bind digest image bind_digest temporary
@@ -331,7 +339,11 @@ main() {
   state=$(git rev-parse --git-path chat-update-with-bots)
   shared_lock=$(git rev-parse --git-path chat-update/lock)
   repository_lock="$(git rev-parse --git-common-dir)/chat-deploy.lock"
-  compose=(docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.bots.yml --profile echo --profile bots)
+  compose=(docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.bots.yml)
+  if [[ $irc == true ]]; then
+    compose+=(-f deploy/compose/docker-compose.irc.yml)
+  fi
+  compose+=(--profile echo --profile bots)
 
   if [[ $dry_run == true ]]; then
     printf 'Dry run: current checkout only; no pull, files, build, or deployment.\n'
@@ -353,7 +365,7 @@ main() {
   fi
 
   local -a builds=() recreate=() base_services=(server web echo)
-  plan=$(fingerprints "$enable_bots" "$dry_run")
+  plan=$(fingerprints "$enable_bots" "$dry_run" "${compose[@]}")
   while IFS=$'\t' read -r service digest image bind_digest; do
     previous='' previous_image='' previous_bind=''
     if [[ -f $state/$service ]]; then read -r previous previous_image previous_bind <"$state/$service" || true; fi
@@ -370,13 +382,15 @@ main() {
   [[ $dry_run == true ]] && return
 
   if ((${#builds[@]})); then
-    local -a build_environment=("PATH=$PATH" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}" "CHAT_BOT_CONFIG_DIR=$CHAT_BOT_CONFIG_DIR" "CHAT_BOT_DATA_DIR=$CHAT_BOT_DATA_DIR" "CHAT_BOT_UID=$CHAT_BOT_UID" "CHAT_BOT_GID=$CHAT_BOT_GID")
+    local -a build_environment=("PATH=$PATH" "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-1}" "CHAT_UPDATE_IRC=$irc"
+      "CHAT_BOT_CONFIG_DIR=$CHAT_BOT_CONFIG_DIR" "CHAT_BOT_DATA_DIR=$CHAT_BOT_DATA_DIR"
+      "CHAT_BOT_UID=$CHAT_BOT_UID" "CHAT_BOT_GID=$CHAT_BOT_GID")
     if [[ -n ${COMPOSE_PROJECT_NAME:-} ]]; then build_environment+=("COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME"); fi
     sudo env -i "${build_environment[@]}" ./scripts/compose-build.sh "${builds[@]}"
   else
     printf 'No image builds needed.\n'
   fi
-  if [[ $(fingerprints "$enable_bots" false) != "$plan" ]]; then
+  if [[ $(fingerprints "$enable_bots" false "${compose[@]}") != "$plan" ]]; then
     printf 'Build inputs changed during the update. Run update-with-bots.sh again.\n' >&2
     return 1
   fi

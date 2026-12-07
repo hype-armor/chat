@@ -142,6 +142,25 @@ CHAT_HOST=192.168.1.20 docker compose -f deploy/compose/docker-compose.yml --pro
 # then open https://192.168.1.20:8443, and create invites for that address
 ```
 
+### Opt-in web features for development
+
+Group topics and restricted channels are off by default. To try both in an
+isolated Compose stack, build its web image with:
+
+```sh
+CHAT_UPDATE_IRC=true scripts/compose-build.sh web
+```
+
+For an existing development stack, pass `CHAT_UPDATE_IRC=true` to each
+`./update.sh` or `./update-with-bots.sh` invocation when you intend to update it.
+Pass the switch in the command environment, not in `.env`. An unset switch or
+`CHAT_UPDATE_IRC=false` selects the ordinary web build again.
+
+Use a separate browser origin. Before switching builds on an existing origin,
+close every Chat tab and installed window for that origin. See
+[group topic state](docs/group-topic-state.md) for the storage-lock requirements.
+This switch does not enable presence or affect published builds.
+
 ### iPhone and iPad notifications
 
 Web Push needs iOS or iPadOS 16.4 or later, a trusted HTTPS origin, and a
