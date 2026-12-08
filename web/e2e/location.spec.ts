@@ -39,7 +39,7 @@ test('a location shared once arrives encrypted and maps without third parties (F
   await alice.getByRole('menuitem', { name: 'Location', exact: true }).press('Enter')
   const preview = alice.getByRole('dialog', { name: 'Share this location?' })
   await expect(preview).toContainText('48.85840, 2.29450 · ±12 m')
-  await expect(preview.getByRole('button', { name: 'Send location' })).toBeFocused()
+  await expect(preview.getByText(/Shared only in this conversation/)).toBeFocused()
   await preview.press('Escape')
   await expect(preview).toBeHidden()
   await expect(add).toBeFocused()

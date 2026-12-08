@@ -65,12 +65,16 @@ export function ShareLocation({
 }) {
   const [state, setState] = useState<'idle' | 'locating' | LocationInfo>('idle')
   const dialog = useRef<HTMLDialogElement>(null)
+  const previewSummary = useRef<HTMLParagraphElement>(null)
   const request = useRef<object>(undefined)
 
   useEffect(() => () => { request.current = undefined }, [])
 
   useEffect(() => {
-    if (typeof state === 'object') dialog.current?.showModal()
+    if (typeof state !== 'object') return
+    // Let showModal focus the summary, not a share button, when the fix arrives.
+    previewSummary.current?.setAttribute('autofocus', '')
+    dialog.current?.showModal()
   }, [state])
 
   const close = () => {
@@ -131,7 +135,7 @@ export function ShareLocation({
       {typeof state === 'object' && (
         <dialog className="share-location" ref={dialog} aria-label="Share this location?" onCancel={close}>
           <MapView core={core} latitude={state.latitude} longitude={state.longitude} accuracyM={state.accuracyM} />
-          <p className="small">
+          <p className="small" ref={previewSummary} tabIndex={-1}>
             {formatCoordinates(state)} · ±{state.accuracyM} m. Shared only in this conversation.
           </p>
           <div className="actions">

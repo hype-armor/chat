@@ -1,8 +1,11 @@
 import { expect, test, type Locator, type Page } from './fixtures'
 
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts; synthetic location preview only')
-type PreviewFixture = { failMaps(): void; denyNext(): void; sends(): number; restore(): void }
-async function fixtureAction(page: Page, method: 'failMaps' | 'denyNext' | 'restore') {
+type PreviewFixture = {
+  failMaps(): void; denyNext(): void; holdFix(): void; releaseFix(): void; restore(): void;
+  sends(): number; counts(): { oneShot: number; live: number };
+}
+async function fixtureAction(page: Page, method: 'failMaps' | 'denyNext' | 'holdFix' | 'releaseFix' | 'restore') {
   await page.evaluate((method) => (window as unknown as { locationPreviewFixture: PreviewFixture }).locationPreviewFixture[method](), method)
 }
 async function controls(preview: Locator) {
@@ -65,6 +68,39 @@ for (const { width, height } of [
     await expect(preview).toBeHidden()
     await expect(trigger).toBeFocused()
     expect(await page.evaluate(() => (window as unknown as { locationPreviewFixture: PreviewFixture }).locationPreviewFixture.sends())).toBe(0)
+  })
+}
+
+for (const width of [390, 1280]) {
+  test(`a late location fix cannot turn Enter into a send (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 720 })
+    const counts = () => page.evaluate(() => (window as unknown as { locationPreviewFixture: PreviewFixture }).locationPreviewFixture.counts())
+    const trigger = page.getByRole('button', { name: 'Preview location', exact: true })
+    const preview = page.getByRole('dialog', { name: 'Share this location?', exact: true })
+    const draft = page.getByRole('textbox', { name: 'Message', exact: true })
+    await fixtureAction(page, 'holdFix')
+    await trigger.press('Enter')
+    await expect(page.getByRole('status')).toHaveText('Finding location…')
+    await expect(preview).toHaveCount(0)
+    await draft.fill('Unsent draft')
+    await expect(draft).toBeFocused()
+    await fixtureAction(page, 'releaseFix')
+    await expect(preview).toBeVisible()
+    await page.keyboard.press('Enter')
+    expect(await counts()).toEqual({ oneShot: 0, live: 0 })
+    await expect(preview.getByText(/Shared only in this conversation/)).toBeFocused()
+    await page.keyboard.press('Escape')
+    await expect(preview).toHaveCount(0)
+    await expect(draft).toBeFocused()
+    await expect(draft).toHaveValue('Unsent draft')
+
+    await trigger.press('Enter')
+    await expect(preview.getByText(/Shared only in this conversation/)).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(preview.getByRole('button', { name: 'Send location', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect.poll(counts).toEqual({ oneShot: 1, live: 0 })
+    await expect(preview).toHaveCount(0)
   })
 }
 
