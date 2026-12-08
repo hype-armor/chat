@@ -1391,6 +1391,7 @@ function Conversation({
   const [detailsVersion, setDetailsVersion] = useState(0)
   const detailsHeadingId = useId()
   const recipientDescriptionId = useId()
+  const attachmentReplyNoteId = useId()
   const details = useRef<HTMLElement>(null)
   const detailsClose = useRef<HTMLButtonElement>(null)
   const detailsScrim = useRef<HTMLButtonElement>(null)
@@ -1990,6 +1991,11 @@ function Conversation({
           <span role="status" aria-live="polite">{typingLabel(typingNames)}</span>
           {typingError && <span role="alert">{typingError}</span>}
         </div>
+        {replyTo && !channel.channelParentId && !recording && !attaching && (
+          <p id={attachmentReplyNoteId} className="small muted attachment-reply-note">
+            Send or cancel this text reply to attach a file or share a location.
+          </p>
+        )}
         <div className="composer-row">
           <input
             ref={picker}
@@ -2009,6 +2015,8 @@ function Conversation({
             trigger={(locate) =>
               recording ? null : attaching ? (
                 <span className="small" role="status">Attaching…</span>
+              ) : replyTo ? (
+                <button type="button" className="icon" aria-label="Add attachment" aria-describedby={attachmentReplyNoteId} disabled>+</button>
               ) : (
                 <Menu
                   triggerLabel="Add attachment"
