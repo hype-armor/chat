@@ -40,7 +40,7 @@ function fixture(deferActivation = false) {
   const core = {
     subscribe: vi.fn((_listener: (event: { type: 'call'; signal: IncomingCallSignal }) => void) => unsubscribe),
     callSignal: vi.fn(async (_id: string, _signal: { kind: string; callId: string }): Promise<void> => undefined),
-    iceServers: vi.fn(async () => []), recordCall: vi.fn(),
+    iceServers: vi.fn(async () => []), recordCall: vi.fn(), protectMedia: vi.fn(),
   }
   const controller = new CallController(core as unknown as CoreClient, { deferActivation })
   const state: CallState = { callId: 'call', conversationId: 'chat', title: 'Contact', outgoing: true,
@@ -53,20 +53,33 @@ function activeFixture() {
   return f
 }
 async function settle() { for (let n = 0; n < 20; n++) await Promise.resolve() }
-function setupSignalling(f: ReturnType<typeof fixture>) {
+function signallingPeer(f: ReturnType<typeof fixture>) {
   vi.stubGlobal('RTCRtpReceiver', {})
-  const pc = {
+  return {
     ...f.pc, iceGatheringState: 'complete', localDescription: { sdp: 'synthetic-sdp' },
     getTransceivers: () => [],
     createOffer: vi.fn(async () => ({ type: 'offer', sdp: 'synthetic-sdp' })),
     createAnswer: vi.fn(async () => ({ type: 'answer', sdp: 'synthetic-sdp' })),
     setLocalDescription: vi.fn(async () => undefined), setRemoteDescription: vi.fn(async () => undefined),
   }
+}
+function setupSignalling(f: ReturnType<typeof fixture>) {
+  const pc = signallingPeer(f)
   Object.assign(f.controller, { connect: (_servers: unknown, stream: Stream) => {
     Object.assign(f.controller, { pc, stream })
     return pc
   } })
   f.getUserMedia.mockImplementation(async () => new Stream([track('audio')]))
+}
+function capturePeer(f: ReturnType<typeof fixture>) {
+  const attached: { track: Track; enabled: boolean }[] = []
+  const addTrack = vi.fn((track: Track) => {
+    attached.push({ track, enabled: track.enabled })
+    return { track }
+  })
+  const pc = { ...signallingPeer(f), addTrack }
+  vi.stubGlobal('RTCPeerConnection', function () { return pc })
+  return attached
 }
 function timer(controller: CallController) { return (controller as unknown as { timer?: unknown }).timer }
 beforeEach(() => {
@@ -209,6 +222,66 @@ describe('direct-call lifecycle activation', () => {
     expect(f.controller.current()?.phase).toBe('ended')
     f.controller.activate()
     expect(f.controller.busy).toBe(false)
+    f.controller.dispose()
+  })
+})
+
+describe('direct-call mute during capture', () => {
+  for (const direction of ['outgoing', 'incoming'] as const) {
+    it(`disables audio before attaching it to an ${direction} call`, async () => {
+      const f = fixture()
+      const attached = capturePeer(f)
+      const grant = deferred<Stream>()
+      f.getUserMedia.mockReturnValue(grant.promise)
+      let starting: Promise<void>
+      if (direction === 'incoming') {
+        const listener = f.core.subscribe.mock.calls[0][0]
+        listener({ type: 'call', signal: { kind: 'offer', sdp: 'synthetic-offer', callId: 'call',
+          conversationId: 'chat', title: 'Contact', fromDevice: 'device' } })
+        starting = f.controller.accept(false)
+      } else starting = f.controller.start('chat', 'Contact', false)
+      await settle()
+      expect(f.getUserMedia).toHaveBeenCalledOnce()
+      expect(f.controller.current()?.muted).toBe(false)
+      f.controller.toggleMute()
+      expect(f.controller.current()?.muted).toBe(true)
+
+      const audio = track('audio')
+      grant.resolve(new Stream([audio]))
+      await starting
+      expect(attached).toEqual([{ track: audio, enabled: false }])
+      expect(audio.enabled).toBe(false)
+      expect(f.core.callSignal).toHaveBeenCalledWith('chat', expect.objectContaining({
+        kind: direction === 'incoming' ? 'answer' : 'offer',
+      }))
+      f.controller.toggleMute()
+      expect(f.controller.current()?.muted).toBe(false)
+      expect(audio.enabled).toBe(true)
+      f.controller.dispose()
+    })
+  }
+
+  it('stops an old grant without applying its mute state to the next call', async () => {
+    const f = fixture()
+    const attached = capturePeer(f)
+    const oldGrant = deferred<Stream>()
+    f.getUserMedia.mockReturnValueOnce(oldGrant.promise)
+    const oldCall = f.controller.start('old-chat', 'Old contact', false)
+    await settle()
+    expect(f.getUserMedia).toHaveBeenCalledOnce()
+    f.controller.toggleMute()
+    expect(f.controller.current()?.muted).toBe(true)
+    await f.controller.hangUp()
+
+    const currentAudio = track('audio')
+    f.getUserMedia.mockResolvedValueOnce(new Stream([currentAudio]))
+    await f.controller.start('new-chat', 'New contact', false)
+    const oldAudio = track('audio')
+    oldGrant.resolve(new Stream([oldAudio]))
+    await oldCall
+    expect(oldAudio.stop).toHaveBeenCalledOnce()
+    expect(attached).toEqual([{ track: currentAudio, enabled: true }])
+    expect(f.controller.current()).toMatchObject({ conversationId: 'new-chat', muted: false })
     f.controller.dispose()
   })
 })

@@ -273,9 +273,10 @@ export class CallController {
   }
 
   toggleMute() {
-    if (!this.state || !this.stream) return
-    const muted = !this.state.muted
-    for (const t of this.stream.getAudioTracks()) t.enabled = !muted
+    const state = this.state
+    if (!state || state.phase === 'incoming' || state.phase === 'ended') return
+    const muted = !state.muted
+    for (const t of this.stream?.getAudioTracks() ?? []) t.enabled = !muted
     this.set({ muted })
   }
 
@@ -500,7 +501,7 @@ export class CallController {
   }
 
   private connect(iceServers: RTCIceServer[], stream: MediaStream): RTCPeerConnection {
-    const { conversationId, callId } = this.state!
+    const { conversationId, callId, muted } = this.state!
     const config: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
       iceServers,
       iceTransportPolicy: this.relayOnly ? 'relay' : 'all',
@@ -512,6 +513,8 @@ export class CallController {
     const pc = new RTCPeerConnection(config)
     this.pc = pc
     for (const track of stream.getTracks()) {
+      // The user can mute while capture is pending. Apply that choice before sending audio.
+      if (muted && track.kind === 'audio') track.enabled = false
       const sender = pc.addTrack(track, stream)
       this.core.protectMedia(sender, { conversationId, callId, direction: 'send', kind: track.kind as 'audio' | 'video' })
     }
