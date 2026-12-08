@@ -50,6 +50,41 @@ test('recorder startup failure releases the microphone', async ({ page }) => {
   await expect.poll(() => snapshot(page)).toEqual({ requests: 1, stops: 1, recordings: 0, sent: 0 })
 })
 
+for (const activation of ['Enter', 'Space', 'click'] as const) {
+  test(`held Enter does not send; a fresh ${activation} sends once`, async ({ page }) => {
+    await page.clock.install()
+    const record = page.getByRole('button', { name: 'Record a voice note', exact: true })
+    await record.focus()
+    await page.keyboard.down('Enter')
+    await action(page, 'resolve')
+    const send = page.getByRole('button', { name: 'Send voice note', exact: true })
+    const recording = page.getByRole('status', { name: 'Recording a voice note', exact: true })
+    await expect(send).toBeFocused()
+    await page.clock.runFor(1_000)
+    // A second native keydown without keyup sets the repeat flag on the newly focused button.
+    await page.keyboard.down('Enter')
+    expect(await snapshot(page)).toEqual({ requests: 1, stops: 0, recordings: 1, sent: 0 })
+    await expect(recording).toBeVisible()
+    await expect(send).toBeFocused()
+    await page.keyboard.up('Enter')
+    expect((await snapshot(page)).sent).toBe(0)
+    if (activation === 'click') await send.click()
+    else await page.keyboard.press(activation)
+    await expect(recording).toHaveCount(0)
+    expect(await snapshot(page)).toEqual({ requests: 1, stops: 1, recordings: 1, sent: 1 })
+  })
+}
+
+test('a fresh Enter sends after the first key is released before permission', async ({ page }) => {
+  await page.clock.install()
+  await page.getByRole('button', { name: 'Record a voice note', exact: true }).press('Enter')
+  await action(page, 'resolve')
+  await expect(page.getByRole('button', { name: 'Send voice note', exact: true })).toBeFocused()
+  await page.clock.runFor(1_000)
+  await page.keyboard.press('Enter')
+  await expect.poll(() => snapshot(page)).toEqual({ requests: 1, stops: 1, recordings: 1, sent: 1 })
+})
+
 test('cancel recording releases active tracks and never sends', async ({ page }) => {
   await page.getByRole('button', { name: 'Record a voice note', exact: true }).click()
   await action(page, 'resolve')

@@ -125,7 +125,15 @@ export function Recorder({
       <button type="button" className="link small" onClick={() => stop(false)}>
         Cancel
       </button>
-      <button type="button" autoFocus onClick={() => stop(true)}>
+      <button
+        type="button"
+        autoFocus
+        onKeyDown={(event) => {
+          // Focus can move here before the user releases the key that started recording.
+          if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+        }}
+        onClick={() => stop(true)}
+      >
         Send voice note
       </button>
     </span>
