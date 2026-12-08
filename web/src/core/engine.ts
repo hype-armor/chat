@@ -686,6 +686,8 @@ export class Engine {
         .filter((l) => this.liveProducerAllowed(l) && (l.untilStopped === true || l.expiresAt > Date.now()))
         .map((l) => ({
           conversationId: l.conversationId,
+          sessionId: l.sessionId,
+          messageId: l.messageId,
           title: this.state.conversations[l.conversationId] ? this.title(this.state.conversations[l.conversationId]) : '',
           expiresAt: l.expiresAt,
           untilStopped: l.untilStopped === true,
@@ -4635,11 +4637,14 @@ export class Engine {
     if (sent) void this.flushOutbox()
   }
 
-  /** Stops sharing in a conversation now, telling the others. */
-  async stopLive(conversationId: string) {
-    const session = this.state.live.find((l) => l.conversationId === conversationId)
+  /** Stops this device's share. A card must identify the exact local session. */
+  async stopLive(conversationId: string, card?: Pick<LiveSession, 'sessionId' | 'messageId'>) {
+    const session = this.state.live.find((l) => l.conversationId === conversationId
+      && (card === undefined || (l.sessionId === card.sessionId && l.messageId === card.messageId)))
     if (!session) return
-    await this.exclusive(async () => {
+    const stopped = await this.exclusive(async () => {
+      // The card can outlive its producer while another operation holds the lock.
+      if (!this.state.live.includes(session) || (card && !this.liveProducerAllowed(session))) return false
       const now = Date.now()
       this.state.live = this.state.live.filter((l) => l !== session)
       await this.endLiveMessage(conversationId, session.messageId, true)
@@ -4669,7 +4674,9 @@ export class Engine {
         })
       }
       await this.persist()
+      return true
     })
+    if (!stopped) return
     this.emitView()
     void this.flushOutbox()
   }

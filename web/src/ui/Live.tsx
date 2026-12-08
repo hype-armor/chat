@@ -3,7 +3,7 @@
 // hands each fix to the core worker, which decides what to send.
 import { useEffect, useState } from 'react'
 import type { CoreClient } from '../core/client'
-import type { ChatMessage, LiveInfo } from '../core/protocol'
+import type { ChatMessage, LiveInfo, LiveShare } from '../core/protocol'
 import { formatCoordinates } from './Location'
 import { MapView } from './MapView'
 
@@ -16,9 +16,6 @@ function useNow(everyMs: number): number {
   }, [everyMs])
   return Date.now()
 }
-
-/** One live-location share from this device (FR-LOC-6). */
-export type LiveShare = { conversationId: string; title: string; expiresAt: number; untilStopped: boolean }
 
 /** Keeps sharing running while this device has active shares. It draws nothing. */
 export function LiveSharing({
@@ -118,11 +115,13 @@ export function LiveCard({
   conversationId,
   message,
   live,
+  localShares,
 }: {
   core: CoreClient
   conversationId: string
   message: ChatMessage
   live: LiveInfo
+  localShares?: LiveShare[]
 }) {
   const now = useNow(15_000)
   const [map, setMap] = useState(true)
@@ -136,6 +135,8 @@ export function LiveCard({
   const ago = Math.max(0, Math.round((now - live.latest.at) / 60_000))
   const until = new Date(live.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
   const duration = live.untilStopped ? 'until stopped' : `until ${until}`
+  const canStop = localShares?.some((share) => share.conversationId === conversationId
+    && share.sessionId === live.sessionId && share.messageId === message.id)
   return (
     <div className="location" data-testid="live-location">
       <span>📍 Live location · {duration}</span>
@@ -151,9 +152,11 @@ export function LiveCard({
         {message.from === 'me' && (
           <>
             {' · '}
-            <button type="button" className="link small" onClick={() => void core.stopLive(conversationId)}>
-              Stop sharing
-            </button>
+            {canStop ? (
+              <button type="button" className="link small" onClick={() => void core.stopLiveCard(conversationId, live.sessionId, message.id)}>
+                Stop sharing
+              </button>
+            ) : <span className="muted">Stop sharing on the device that started this share.</span>}
           </>
         )}
       </span>

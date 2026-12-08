@@ -338,6 +338,10 @@ export class CoreClient {
     expect(await this.call({ type: 'stopLive', conversationId }), 'ok')
   }
 
+  async stopLiveCard(conversationId: string, sessionId: string, messageId: string) {
+    expect(await this.call({ type: 'stopLiveCard', conversationId, sessionId, messageId }), 'ok')
+  }
+
   /** Whether the server has a basemap (ADR-0026). */
   async mapInfo(): Promise<MapInfo> {
     return expect(await this.call({ type: 'mapInfo' }), 'mapInfo').info

@@ -54,6 +54,79 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
+describe('stop from a live location card', () => {
+  async function activeShares() {
+    const f = fixture('me')
+    const { engine, stored } = f
+    const local = stored()[0]
+    const expiresAt = now + 15 * 60_000
+    local.live = { sessionId, expiresAt, ended: false, latest: { ...point, at: now } }
+    local.contentHash = 'aa'.repeat(32)
+    const linked = { ...local, id: '88'.repeat(16), live: { ...local.live, sessionId: '99'.repeat(16) } }
+    await engine['store'].putJson(`messages:${conversationId}`, [local, linked])
+    const producer = {
+      sessionId, conversationId, messageId, expiresAt, lastSentAt: now,
+      binding: { hash: local.contentHash, author: engine['account']!.accountId, at: local.sentAt },
+    }
+    await engine['readDeletions']()
+    return { ...f, linked, producer }
+  }
+
+  it('projects and stops only the matching local producer, not own linked history', async () => {
+    const { engine, stored, linked, producer, sendLiveLocation } = await activeShares()
+    const target = { sessionId: linked.live.sessionId, messageId: linked.id }
+    let view = engine.view()
+    expect(view.phase === 'ready' && view.liveSharing).toEqual([])
+    await engine.stopLive(conversationId, target)
+    expect(sendLiveLocation).not.toHaveBeenCalled()
+
+    engine['state'].live = [structuredClone(producer)]
+    view = engine.view()
+    expect(view.phase === 'ready' && view.liveSharing).toEqual([expect.objectContaining({ conversationId, sessionId, messageId })])
+    await engine.stopLive(conversationId, target)
+    await engine.stopLive(conversationId, { sessionId, messageId: linked.id })
+    await engine.stopLive(conversationId, { sessionId: '', messageId })
+    await engine.stopLive('aa'.repeat(16), { sessionId, messageId })
+    expect(sendLiveLocation).not.toHaveBeenCalled()
+    expect(stored().map((m) => m.live?.ended)).toEqual([false, false])
+
+    await engine.stopLive(conversationId, { sessionId, messageId })
+    expect(sendLiveLocation).toHaveBeenCalledOnce()
+    expect(sendLiveLocation.mock.calls[0]?.[1]).toEqual(fromHex(sessionId))
+    expect(engine['state'].outbox).toHaveLength(1)
+    expect(engine['state'].live).toEqual([])
+    expect(stored()[0].live).toMatchObject({ stopped: true, ended: true })
+    expect(stored()[1]).toEqual(linked)
+  })
+
+  it('does not stop a replacement that became active before the mutation lock runs', async () => {
+    const { engine, stored, producer, linked, sendLiveLocation } = await activeShares()
+    engine['state'].live = [producer]
+    const replacement = { ...producer, sessionId: linked.live.sessionId, messageId: linked.id }
+    let release!: () => void
+    const holding = new Promise<void>((resolve) => { release = resolve })
+    const replacing = engine['exclusive'](async () => { await holding; engine['state'].live = [replacement] })
+    const staleStop = engine.stopLive(conversationId, { sessionId, messageId })
+    const writes = vi.spyOn(engine['store'], 'putBatch')
+    release()
+    await Promise.all([replacing, staleStop])
+    expect(engine['state'].live).toEqual([replacement])
+    expect(stored().map((m) => m.live?.ended)).toEqual([false, false])
+    expect(writes).not.toHaveBeenCalled()
+    expect(sendLiveLocation).not.toHaveBeenCalled()
+  })
+
+  it('does not let an unverified legacy producer authorize a card action', async () => {
+    const { engine, producer, sendLiveLocation } = await activeShares()
+    engine['state'].live = [{ ...producer, binding: undefined }]
+    const view = engine.view()
+    expect(view.phase === 'ready' && view.liveSharing).toEqual([])
+    await engine.stopLive(conversationId, { sessionId, messageId })
+    expect(sendLiveLocation).not.toHaveBeenCalled()
+    expect(engine['state'].live).toHaveLength(1)
+  })
+})
+
 describe('one card per live share', () => {
   it('expires a paused card once without repeated writes or view events', async () => {
     const { engine, stored } = fixture('me')

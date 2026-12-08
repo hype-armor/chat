@@ -1,7 +1,7 @@
 import { Fragment, type FormEvent, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import type { CoreClient } from '../core/client'
-import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, MemberInfo } from '../core/protocol'
+import type { AppView, ChatMessage, ConversationSummary, GroupCallStatus, LiveShare, MemberInfo } from '../core/protocol'
 import { RestrictedChannelDeviceRecovery, RestrictedChannelForm, channelFamilies, validChannelName, visibleChildChannels } from './RestrictedChannels'
 import { SetupActions, SetupBanner, useSetup } from './Banners'
 import { Devices } from './Devices'
@@ -18,7 +18,7 @@ import { Attachment } from './Attachment'
 import { Recorder } from './Recorder'
 import { Media } from './Media'
 import { LocationCard, ShareLocation } from './Location'
-import { ContactLiveLocations, LiveCard, LiveSharing, type LiveShare } from './Live'
+import { ContactLiveLocations, LiveCard, LiveSharing } from './Live'
 import { CallScreen, useCall } from './Call'
 import { CallController } from './calls'
 import { GroupCallScreen, useGroupCall } from './GroupCall'
@@ -345,7 +345,7 @@ export function Chat({
             request={conversation.request}
             typingIndicators={view.typingIndicators}
             connection={view.connection}
-            sharingLocation={view.liveSharing.some((share) => share.conversationId === conversation.id)}
+            localLiveShares={view.liveSharing.filter((share) => share.conversationId === conversation.id)}
             onBack={() => {
               returnFocus.current = sidebar.current?.querySelector<HTMLButtonElement>('.conversations button.active') ?? null
               setSelected(undefined)
@@ -1356,7 +1356,7 @@ function Conversation({
   request,
   typingIndicators,
   connection,
-  sharingLocation,
+  localLiveShares,
   onBack,
 }: {
   core: CoreClient
@@ -1384,7 +1384,7 @@ function Conversation({
   request: boolean
   typingIndicators: boolean
   connection: Ready['connection']
-  sharingLocation: boolean
+  localLiveShares: LiveShare[]
   onBack: () => void
 }) {
   const [panel, updatePanel] = useState<'add' | 'info' | 'verify' | 'report' | 'rejoin'>()
@@ -1538,7 +1538,7 @@ function Conversation({
   }
   const menuItems: MenuItem[] = [
     { label: 'Typing indicators', checked: typingEnabled, onSelect: toggleTyping },
-    ...(sharingLocation ? [{
+    ...(localLiveShares.length ? [{
       label: 'Stop sharing location',
       onSelect: () => {
         setAttachError('')
@@ -1743,7 +1743,7 @@ function Conversation({
                     />
                   )}
                   {m.location && <LocationCard core={core} location={m.location} />}
-                  {m.live && <LiveCard core={core} conversationId={id} message={m} live={m.live} />}
+                  {m.live && <LiveCard core={core} conversationId={id} message={m} live={m.live} localShares={localLiveShares} />}
                   {m.reply && <ReplyPreview quote={m.reply} />}
                   {m.text && <MessageText text={m.text} />}
                   {m.reactionStatus && <div className="reaction-delivery small" role={m.reactionStatus.status === 'failed' ? 'alert' : 'status'}>

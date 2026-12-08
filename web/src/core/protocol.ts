@@ -79,7 +79,7 @@ export type AppView =
       backup?: { lastAt?: number }
       media: MediaSettings
       /** This device's live-location sessions (FR-LOC-6 indicator). */
-      liveSharing: { conversationId: string; title: string; expiresAt: number; untilStopped: boolean }[]
+      liveSharing: LiveShare[]
     }
 
 /** When attachments download by themselves (FR-MED-6, ADR-0025). */
@@ -173,6 +173,16 @@ export type LocationInfo = {
   /** Metres. */
   accuracyM: number
   label?: string
+}
+
+/** One live location that this device can stop (FR-LOC-6). */
+export type LiveShare = {
+  conversationId: string
+  sessionId: string
+  messageId: string
+  title: string
+  expiresAt: number
+  untilStopped: boolean
 }
 
 /** A live location as the conversation shows it (FR-LOC-2/3). */
@@ -321,6 +331,7 @@ export type CoreRequest =
   | { type: 'liveUpdate'; location: LocationInfo }
   | { type: 'pauseLive' }
   | { type: 'stopLive'; conversationId: string }
+  | { type: 'stopLiveCard'; conversationId: string; sessionId: string; messageId: string }
   | { type: 'iceServers' }
   | { type: 'callSignal'; conversationId: string; signal: CallSignal }
   | { type: 'groupCallJoin'; conversationId: string; callId: string }

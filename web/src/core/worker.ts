@@ -149,6 +149,9 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
     case 'stopLive':
       await engine.stopLive(request.conversationId)
       return { type: 'ok' }
+    case 'stopLiveCard':
+      await engine.stopLive(request.conversationId, request)
+      return { type: 'ok' }
     case 'iceServers':
       return { type: 'iceServers', servers: await engine.iceServers() }
     case 'callSignal':

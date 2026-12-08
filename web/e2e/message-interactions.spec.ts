@@ -363,6 +363,58 @@ for (const width of [390, 1280]) {
   })
 }
 
+test('only this device’s live location card can stop its share', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 720 })
+  await page.addInitScript(() => {
+    let watches = 0
+    Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+      watchPosition() {
+        document.documentElement.dataset.fixtureGeoWatches = String(++watches)
+        return watches
+      },
+      clearWatch() { document.documentElement.dataset.fixtureGeoCleared = 'true' },
+    } })
+  })
+  await openFixture(page)
+  await fixtureAction(page, 'linkedLiveShare')
+  const cards = messages(page).getByTestId('live-location')
+  const stop = (card: ReturnType<typeof messages>) => card.getByRole('button', { name: 'Stop sharing', exact: true })
+  const linked = cards.filter({ hasText: '1.00000, 2.00000' })
+  await expect(linked).toBeVisible()
+  await expect(stop(linked)).toHaveCount(0)
+  await expect(linked).toContainText('Stop sharing on the device that started this share.')
+  const menu = page.getByRole('button', { name: 'Conversation menu', exact: true })
+  await menu.click()
+  await expect(page.getByRole('menuitem', { name: 'Stop sharing location', exact: true })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  expect(await page.locator('html').getAttribute('data-fixture-geo-watches')).toBeNull()
+
+  await fixtureAction(page, 'activeLiveShare')
+  const local = cards.filter({ hasText: '48.85840, 2.29450' })
+  await expect(cards).toHaveCount(2)
+  await expect(stop(cards)).toHaveCount(1)
+  await expect(stop(linked)).toHaveCount(0)
+  await expect(page.locator('html')).toHaveAttribute('data-fixture-geo-watches', '1')
+
+  await fixtureAction(page, 'activeLiveShare', 2)
+  const additional = cards.filter({ hasText: '48.85840, 3.00000' })
+  await expect(cards).toHaveCount(3)
+  await expect(stop(cards)).toHaveCount(2)
+  await stop(additional).click()
+  await expect(additional).toHaveCount(0)
+  await expect(cards.filter({ hasText: 'Live location ended' })).toHaveCount(1)
+  await expect(stop(local)).toBeVisible()
+  expect(await page.locator('html').getAttribute('data-fixture-geo-cleared')).toBeNull()
+
+  await stop(local).click()
+  await expect(cards.filter({ hasText: 'Live location ended' })).toHaveCount(2)
+  await expect(linked).toContainText('Live location · until')
+  await expect(page.locator('html')).toHaveAttribute('data-fixture-geo-cleared', 'true')
+  await expect.poll(() => page.evaluate(() => (window as unknown as {
+    interactionFixture: { liveActivity: { stops: string[] } }
+  }).interactionFixture.liveActivity.stops)).toEqual(['chat', 'chat'])
+})
+
 test('metadata cannot be highlighted while body text stays selectable and the composer stays editable', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await openFixture(page)

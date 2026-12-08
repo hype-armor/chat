@@ -255,14 +255,8 @@ const core = {
   },
   liveUpdate: async () => { liveActivity.updates++ },
   pauseLive: async () => { liveActivity.pauses++ },
-  stopLive: async (id: string) => {
-    liveActivity.stops.push(id)
-    view.liveSharing = view.liveSharing.filter((share) => share.conversationId !== id)
-    if (id === 'chat') stored = stored.map((message) => message.live && message.from === 'me'
-      ? { ...message, live: { ...message.live, stopped: true, ended: true } } : message)
-    refresh()
-    renderFixture()
-  },
+  stopLive: async (id: string) => stopLocalLive(id),
+  stopLiveCard: async (id: string, sessionId: string, messageId: string) => stopLocalLive(id, { sessionId, messageId }),
   setTyping: async (_id: string, active: boolean) => channel.postMessage({ type: 'typing', active }),
   sendFile: async (id: string, file: File, caption: string, _media: unknown, draftRevision?: number) => {
     attachmentCaptions.push({ id, text: caption, name: file.name, revision: draftRevision })
@@ -287,6 +281,18 @@ const core = {
     return { draft: draftRecord(id), consumedRevision }
   },
 } as unknown as CoreClient
+function stopLocalLive(id: string, card?: { sessionId: string; messageId: string }) {
+  const target = view.liveSharing.find((share) => share.conversationId === id
+    && (!card || (share.sessionId === card.sessionId && share.messageId === card.messageId)))
+  if (!target) return
+  liveActivity.stops.push(id)
+  view.liveSharing = view.liveSharing.filter((share) => share !== target)
+  if (id === 'chat') stored = stored.map((message) => message.id === target.messageId && message.live?.sessionId === target.sessionId
+    ? { ...message, live: { ...message.live, stopped: true, ended: true } } : message)
+  refresh()
+  renderFixture()
+}
+
 const view: Extract<AppView, { phase: 'ready' }> = {
   phase: 'ready', me: { account: name, username: name, displayName: name }, connection: 'online',
   conversations: [{ id: 'chat', title, isGroup, amAdmin: isGroup, status: params.get('left') === '1' ? 'left' : 'active', memberCount: 2, peer: isGroup ? undefined : params.get('self') === '1' ? name : remote, request: params.get('request') === '1', unread: 0, lastAt: Date.now(), ...(params.has('topic') ? { topic: params.get('topic')! } : {}), canEditTopic: params.get('topics') === '1', ...(restrictedChannels ? { canCreateRestrictedChannel: true } : {}) }],
@@ -411,14 +417,27 @@ Object.assign(window, {
       )
       refresh()
     },
-    activeLiveShare(expired?: number) {
+    linkedLiveShare() {
       const now = Date.now()
-      const untilStopped = expired === 1
-      const expiresAt = now + (untilStopped ? -60_000 : 15 * 60_000)
-      view.liveSharing = [{ conversationId: 'chat', title, expiresAt, untilStopped }]
       stored.push({
-        id: crypto.randomUUID(), from: 'me', text: '', sentAt: now, status: 'sent', canReply: true, canDeleteForEveryone: true, deleteForMeLocalOnly: false,
-        live: { sessionId: crypto.randomUUID(), expiresAt, untilStopped, ended: false, latest: { latitude: 48.8584, longitude: 2.2945, accuracyM: 12, at: now } },
+        id: 'linked-share-card', from: 'me', text: '', sentAt: now, status: 'received',
+        live: { sessionId: 'linked-share', expiresAt: now + 15 * 60_000, ended: false,
+          latest: { latitude: 1, longitude: 2, accuracyM: 10, at: now } },
+      })
+      refresh()
+    },
+    activeLiveShare(mode?: number) {
+      const now = Date.now()
+      const untilStopped = mode === 1
+      const additional = mode === 2 // Model overlapping starts that left 2 local producers.
+      const expiresAt = now + (untilStopped ? -60_000 : 15 * 60_000)
+      const sessionId = crypto.randomUUID()
+      const messageId = crypto.randomUUID()
+      const share = { conversationId: 'chat', title, expiresAt, untilStopped, sessionId, messageId }
+      view.liveSharing = additional ? [...view.liveSharing, share] : [share]
+      stored.push({
+        id: messageId, from: 'me', text: '', sentAt: now, status: 'sent', canReply: true, canDeleteForEveryone: true, deleteForMeLocalOnly: false,
+        live: { sessionId, expiresAt, untilStopped, ended: false, latest: { latitude: 48.8584, longitude: additional ? 3 : 2.2945, accuracyM: 12, at: now } },
       })
       refresh()
       renderFixture()
