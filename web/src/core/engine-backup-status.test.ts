@@ -3,12 +3,14 @@ import { Engine } from './engine'
 import { acceptCredential, api, CredentialRejectedError } from './api'
 import { deriveBackupKeys, newRecoveryKey } from './backup'
 import { BACKUP_SETUP_INTENT } from './storage'
+import type { CoreEvent } from './protocol'
 
 // No MLS operations execute in these tests. Backup sealing uses real WebCrypto.
 vi.mock('./pkg/chat_core.js', () => ({}))
 
 function linkedDevice(records = new Map<string, unknown>(), exclusiveStorage = true) {
-  const engine = new Engine(() => {}, { exclusiveStorage })
+  const emit = vi.fn<(event: CoreEvent) => void>()
+  const engine = new Engine(emit, { exclusiveStorage })
   engine['account'] = { accountId: '11'.repeat(16), deviceId: '22'.repeat(16), username: 'me', displayName: 'Me', token: 'synthetic' }
   engine['core'] = { snapshot: () => new Uint8Array([1]) } as unknown as NonNullable<Engine['core']>
   const putJson = vi.fn(async (name: string, value: unknown) => { records.set(name, value) })
@@ -18,7 +20,7 @@ function linkedDevice(records = new Map<string, unknown>(), exclusiveStorage = t
   })
   const clear = vi.fn(async () => { records.clear() })
   engine['store'] = { getJson: async (name: string) => records.get(name), getKey: async () => undefined, putJson, activateBackup, clear } as unknown as Engine['store']
-  return { engine, putJson, activateBackup, records, clear }
+  return { engine, putJson, activateBackup, records, clear, emit }
 }
 
 function relay() {
@@ -42,9 +44,201 @@ function completeRetry(engine: Engine) {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   acceptCredential('synthetic')
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('local backup key availability', () => {
+  it('reports a configured backup with a missing key without changing or uploading it', async () => {
+    const { engine, putJson, activateBackup, clear } = linkedDevice()
+    const { create, first, legacy } = relay()
+    const remove = vi.spyOn(api, 'deleteBackup').mockResolvedValue(undefined)
+    const backup = { lastAt: 42 }
+    engine['state'].backup = backup
+    engine['backupDirty'] = true
+    await engine.refreshLocalBackupKeyStatus()
+    expect(engine.view()).toMatchObject({ backup: { lastAt: 42, localKeyStatus: 'missing' } })
+    await expect(engine.backupNow()).rejects.toThrow('local backup key is missing')
+    expect(engine['state'].backup).toBe(backup)
+    expect(backup.lastAt).toBe(42)
+    expect(engine['backupDirty']).toBe(true)
+    for (const effect of [create, first, legacy, remove, putJson, activateBackup, clear]) expect(effect).not.toHaveBeenCalled()
+  })
+
+  it('keeps disabled backup distinct and does not confuse a storage failure with an absent key', async () => {
+    const { engine } = linkedDevice()
+    const { legacy } = relay()
+    const getKey = vi.spyOn(engine['store'], 'getKey').mockRejectedValue(new Error('Storage unavailable'))
+    await engine.refreshLocalBackupKeyStatus()
+    await expect(engine.backupNow()).resolves.toBeUndefined()
+    expect(getKey).not.toHaveBeenCalled()
+    expect(engine.view()).toMatchObject({ backup: undefined })
+    engine['state'].backup = { lastAt: 42 }
+    await expect(engine.refreshLocalBackupKeyStatus()).rejects.toThrow('Storage unavailable')
+    expect(engine.view()).toMatchObject({ backup: { localKeyStatus: 'unknown' } })
+    await expect(engine.backupNow()).rejects.toThrow('Storage unavailable')
+    expect(legacy).not.toHaveBeenCalled()
+  })
+
+  it('reports an available key without uploading', async () => {
+    const { engine } = linkedDevice()
+    const { legacy } = relay()
+    const keys = await deriveBackupKeys(newRecoveryKey())
+    engine['state'].backup = { lastAt: 42 }
+    vi.spyOn(engine['store'], 'getKey').mockResolvedValue(keys.encryption)
+    await engine.refreshLocalBackupKeyStatus()
+    expect(engine.view()).toMatchObject({ backup: { localKeyStatus: 'available' } })
+    expect(legacy).not.toHaveBeenCalled()
+  })
+
+  it.each(['missing', 'unknown'] as const)('publishes %s from the automatic backup key read', async (status) => {
+    const { engine, emit, putJson, activateBackup, clear } = linkedDevice()
+    const { create, first, legacy } = relay()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    const getKey = vi.spyOn(engine['store'], 'getKey').mockResolvedValue(encryption)
+    const backup = { lastAt: 42 }
+    engine['state'].backup = backup
+    engine['backupDirty'] = true
+    engine['connection'] = 'online'
+    await engine.refreshLocalBackupKeyStatus()
+    expect(engine.view()).toMatchObject({ backup: { localKeyStatus: 'available' } })
+    emit.mockClear()
+    if (status === 'missing') getKey.mockResolvedValue(undefined)
+    else getKey.mockRejectedValue(new Error('Storage unavailable'))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.useFakeTimers()
+    engine['startBackupTimer']()
+    await vi.advanceTimersByTimeAsync(10 * 60_000)
+    expect(getKey).toHaveBeenCalledTimes(2)
+    expect(emit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'view', view: expect.objectContaining({ backup: { lastAt: 42, localKeyStatus: status } }),
+    }))
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(engine['state'].backup).toEqual({ lastAt: 42 })
+    expect(engine['backupDirty']).toBe(true)
+    for (const effect of [create, first, legacy, putJson, activateBackup, clear]) expect(effect).not.toHaveBeenCalled()
+  })
+
+  it('does not replace a newer observation with an older read', async () => {
+    const { engine, emit } = linkedDevice()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    engine['state'].backup = { lastAt: 42 }
+    let finish!: (key: CryptoKey) => void
+    const key = new Promise<CryptoKey>((resolve) => { finish = resolve })
+    vi.spyOn(engine['store'], 'getKey').mockReturnValueOnce(key).mockResolvedValue(undefined)
+    const older = engine.refreshLocalBackupKeyStatus()
+    await engine.refreshLocalBackupKeyStatus()
+    finish(encryption)
+    await older
+    expect(emit).toHaveBeenCalledTimes(1)
+    expect(engine.view()).toMatchObject({ backup: { localKeyStatus: 'missing' } })
+  })
+
+  it.each([false, true])('rejects a delayed key after a newer missing read (recovered: %s)', async (recovered) => {
+    const { engine, putJson } = linkedDevice()
+    const { legacy } = relay()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    engine['state'].backup = { lastAt: 42 }
+    engine['backupDirty'] = true
+    let finish!: (key: CryptoKey) => void
+    const key = new Promise<CryptoKey>((resolve) => { finish = resolve })
+    const getKey = vi.spyOn(engine['store'], 'getKey').mockReturnValueOnce(key).mockResolvedValue(undefined)
+    const attempt = engine.backupNow()
+    await engine.refreshLocalBackupKeyStatus()
+    if (recovered) {
+      getKey.mockResolvedValue(encryption)
+      await engine.refreshLocalBackupKeyStatus()
+    }
+    const rejection = expect(attempt).rejects.toThrow(recovered ? 'backup key status changed' : 'local backup key is missing')
+    finish(encryption)
+    await rejection
+    expect(engine.view()).toMatchObject({ backup: { lastAt: 42, localKeyStatus: recovered ? 'available' : 'missing' } })
+    expect(engine['backupDirty']).toBe(true)
+    expect(legacy).not.toHaveBeenCalled()
+    expect(putJson).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('rejects a sealed snapshot after a newer failed key read (recovered: %s)', async (recovered) => {
+    const { engine, putJson } = linkedDevice()
+    const { legacy } = relay()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    engine['state'].backup = { lastAt: 42 }
+    engine['backupDirty'] = true
+    const getKey = vi.spyOn(engine['store'], 'getKey').mockResolvedValueOnce(encryption).mockRejectedValue(new Error('Storage unavailable'))
+    let finish!: (sealed: ArrayBuffer) => void
+    vi.spyOn(crypto.subtle, 'encrypt').mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const attempt = engine.backupNow()
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+    await expect(engine.refreshLocalBackupKeyStatus()).rejects.toThrow('Storage unavailable')
+    if (recovered) {
+      getKey.mockResolvedValue(encryption)
+      await engine.refreshLocalBackupKeyStatus()
+    }
+    const rejection = expect(attempt).rejects.toThrow(recovered ? 'backup key status changed' : 'could not check its backup key')
+    finish(new ArrayBuffer(32))
+    await rejection
+    expect(engine.view()).toMatchObject({ backup: { lastAt: 42, localKeyStatus: recovered ? 'available' : 'unknown' } })
+    expect(engine['backupDirty']).toBe(true)
+    expect(legacy).not.toHaveBeenCalled()
+    expect(putJson).not.toHaveBeenCalled()
+  })
+
+  it('does not settle an in-flight upload after key loss, but a fresh attempt can succeed', async () => {
+    const { engine } = linkedDevice()
+    const { legacy } = relay()
+    const { encryption } = await deriveBackupKeys(newRecoveryKey())
+    engine['state'].backup = { lastAt: 42 }
+    engine['backupDirty'] = true
+    const getKey = vi.spyOn(engine['store'], 'getKey').mockResolvedValue(encryption)
+    const putBatch = vi.fn<Engine['store']['putBatch']>().mockResolvedValue(undefined)
+    engine['store'].putBatch = putBatch
+    let acknowledge!: (reply: Uint8Array) => void
+    legacy.mockImplementationOnce(() => new Promise((resolve) => { acknowledge = resolve }))
+    const attempt = engine.backupNow()
+    await vi.waitFor(() => expect(acknowledge).toBeTypeOf('function'))
+    getKey.mockResolvedValue(undefined)
+    await engine.refreshLocalBackupKeyStatus()
+    getKey.mockResolvedValue(encryption)
+    await engine.refreshLocalBackupKeyStatus()
+    const rejection = expect(attempt).rejects.toThrow('backup key status changed')
+    acknowledge(new Uint8Array())
+    await rejection
+    expect(legacy).toHaveBeenCalledTimes(1)
+    expect(putBatch).not.toHaveBeenCalled()
+    expect(engine.view()).toMatchObject({ backup: { lastAt: 42, localKeyStatus: 'available' } })
+    expect(engine['backupDirty']).toBe(true)
+
+    await engine.backupNow()
+    expect(legacy).toHaveBeenCalledTimes(2)
+    expect(putBatch).toHaveBeenCalledTimes(1)
+    expect(engine['state'].backup!.lastAt).toBeGreaterThan(42)
+    expect(engine['backupDirty']).toBe(false)
+  })
+
+  it.each([
+    ['backup configuration', 'Backup settings changed'],
+    ['account session', 'session ended'],
+  ] as const)('rejects a delayed key read after the %s changes', async (change, error) => {
+    const { engine, emit } = linkedDevice()
+    const { legacy } = relay()
+    engine['state'].backup = { lastAt: 42 }
+    let finish!: (key: undefined) => void
+    const key = new Promise<undefined>((resolve) => { finish = resolve })
+    vi.spyOn(engine['store'], 'getKey').mockReturnValue(key)
+    const status = engine.refreshLocalBackupKeyStatus()
+    const upload = engine.backupNow()
+    if (change === 'account session') engine['draftEpoch']++
+    else engine['state'].backup = { lastAt: 43 }
+    finish(undefined)
+    await Promise.all([
+      expect(status).rejects.toThrow(error),
+      expect(upload).rejects.toThrow(error),
+    ])
+    expect(emit).not.toHaveBeenCalled()
+    expect(legacy).not.toHaveBeenCalled()
+  })
 })
 
 describe('account backup setup guard', () => {

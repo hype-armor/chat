@@ -115,6 +115,7 @@ import type {
   LocationInfo,
   LocalityInfo,
   LocalityPlace,
+  LocalBackupKeyStatus,
   MediaSettings,
   MemberInfo,
   SafetyNumber,
@@ -516,6 +517,11 @@ export class Engine {
   private retryTimer?: ReturnType<typeof setTimeout>
   private replenishing = false
   /** Something changed since the last backup upload. */
+  // Observations are device-local display data, not persisted or included in backups.
+  private backupKeyRead = 0
+  private readonly backupKeyObservations = new WeakMap<NonNullable<State['backup']>, {
+    read: number; epoch: number; status: LocalBackupKeyStatus; invalidatedAtRead: number
+  }>()
   private backupDirty = false
   private backupGeneration = 0
   private backupTimer?: ReturnType<typeof setInterval>
@@ -641,6 +647,9 @@ export class Engine {
         ...(attempt?.outcomeUnknown ? { linkOutcomeUnknown: true as const } : {}),
       }
     }
+    const backup = this.state.backup
+    const keyObservation = backup && this.backupKeyObservations.get(backup)
+    const localKeyStatus = keyObservation?.epoch === this.draftEpoch ? keyObservation.status : undefined
     const conversations = Object.values(this.state.conversations)
       .filter((c) => !c.self && !this.acceptingDirectChats.has(c.id) && !awaitingChannelBinding(c) && !this.isBlockedChat(c) &&
         (!c.channelParentId || (this.options.restrictedChannels && !this.pendingRestrictedChannels.has(c.id))))
@@ -680,7 +689,7 @@ export class Engine {
       typingIndicators: this.state.typingIndicators !== false,
       relayCalls: this.state.relayCalls ?? false,
       callStats: !!this.state.callStats,
-      backup: this.state.backup ? { lastAt: this.state.backup.lastAt } : undefined,
+      backup: backup ? { lastAt: backup.lastAt, localKeyStatus } : undefined,
       media: this.state.media,
       liveSharing: this.state.live
         .filter((l) => this.liveProducerAllowed(l) && (l.untilStopped === true || l.expiresAt > Date.now()))
@@ -997,6 +1006,41 @@ export class Engine {
     return { configured: status.configured, snapshot_recorded: status.snapshot_recorded }
   }
 
+  /** Recheck the device key when settings open or the user retries the check. */
+  async refreshLocalBackupKeyStatus() {
+    const session = this.deletionSession()
+    const backup = this.state.backup
+    if (backup) await this.readBackupKey(backup, () => this.assertDeletionSession(session))
+  }
+
+  private async readBackupKey(backup: NonNullable<State['backup']>, assertCurrent: () => void) {
+    const read = ++this.backupKeyRead
+    const epoch = this.draftEpoch
+    const observe = (status: LocalBackupKeyStatus) => {
+      assertCurrent()
+      if (this.state.backup !== backup) throw new Error('Backup settings changed. Try again.')
+      const last = this.backupKeyObservations.get(backup)
+      const previous = last?.epoch === epoch ? last : undefined
+      // Keep a negative read as a fence for older attempts, even after the key becomes available again.
+      const invalidatedAtRead = Math.max(previous?.invalidatedAtRead ?? 0, status === 'available' ? 0 : read)
+      if (previous && previous.read > read) {
+        previous.invalidatedAtRead = invalidatedAtRead
+        return
+      }
+      this.backupKeyObservations.set(backup, { read, epoch, status, invalidatedAtRead })
+      if (previous?.status !== status) this.emitView()
+    }
+    let key: CryptoKey | undefined
+    try {
+      key = await this.store.getKey('backup')
+    } catch (e) {
+      observe('unknown')
+      throw e
+    }
+    observe(key ? 'available' : 'missing')
+    return { key, read }
+  }
+
   private requireBackupSetup() {
     if (!this.options.exclusiveStorage) throw new Error('Backup setup needs a browser that can lock this device’s storage.')
     if (this.state.backup || this.backupSetupOperation) throw new Error('Backup is already active or setup is in progress on this device.')
@@ -1165,28 +1209,43 @@ export class Engine {
       this.assertDeletionSession(session)
       if (startedRejected || credentialGeneration(account.token) !== credential) throw new CredentialRejectedError()
     }
-    const key = await this.store.getKey('backup')
-    this.assertDeletionSession(session)
-    if (!key || !this.state.backup) return
-    current()
+    const backup = this.state.backup
+    if (!backup) return
+    const { key: candidate, read } = await this.readBackupKey(backup, current)
+    const usableKey = () => {
+      current()
+      if (this.state.backup !== backup) throw new Error('Backup settings changed. Try again.')
+      const observation = this.backupKeyObservations.get(backup)
+      if (!candidate) throw new Error('This device cannot back up because its local backup key is missing.')
+      if (observation && observation.invalidatedAtRead > read) {
+        if (observation.status === 'missing') throw new Error('This device cannot back up because its local backup key is missing.')
+        if (observation.status === 'unknown') throw new Error('This device could not check its backup key. Try again.')
+        throw new Error('The backup key status changed while this backup was running. Try again.')
+      }
+      return candidate
+    }
+    const key = usableKey()
     const { payload, backupGeneration } = await this.exclusive(async () => {
       current()
       return this.captureBackup(account)
     })
     current()
     const sealed = await sealBackup(key, payload)
-    current()
+    // A newer key observation can invalidate this read while capture or sealing runs.
+    usableKey()
     if (generation !== this.deletionGeneration) return
     await api.uploadBackup(account.token, sealed)
     current()
     if (generation !== this.deletionGeneration) return
     await this.exclusive(async () => {
       current()
-      if (generation !== this.deletionGeneration || !this.state.backup) return
-      this.state.backup.lastAt = payload.createdAt
+      if (generation !== this.deletionGeneration) return
+      // An upload already sent cannot be recalled. Do not settle a stale attempt locally.
+      usableKey()
+      backup.lastAt = payload.createdAt
       // Writing the upload status is not a change to the backup payload.
       await this.persist({ markBackupDirty: false })
-      this.assertDeletionSession(session)
+      usableKey()
       this.backupDirty = backupGeneration !== this.backupGeneration || generation !== this.deletionGeneration
     })
     this.emitView()

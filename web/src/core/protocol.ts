@@ -49,6 +49,9 @@ export type ConversationSummary = {
   lastAt: number
 }
 
+export type LocalBackupKeyStatus = 'available' | 'missing' | 'unknown'
+export type BackupView = { lastAt?: number; localKeyStatus?: LocalBackupKeyStatus }
+
 export type AppView =
   | { phase: 'loading' }
   | { phase: 'waiting-for-tab' }
@@ -75,8 +78,8 @@ export type AppView =
       relayCalls: boolean
       /** Sharing anonymous call statistics (ADR-0032). */
       callStats: boolean
-      /** Encrypted backups are on (ADR-0022), with the last upload time. */
-      backup?: { lastAt?: number }
+      /** Local backup settings, upload history and device-local key status (ADR-0022). */
+      backup?: BackupView
       media: MediaSettings
       /** This device's live-location sessions (FR-LOC-6 indicator). */
       liveSharing: { conversationId: string; title: string; expiresAt: number; untilStopped: boolean }[]
@@ -356,6 +359,7 @@ export type CoreRequest =
   | { type: 'cancelBackupSetup'; key: string }
   | { type: 'resumeBackupSetup'; key: string }
   | { type: 'backupSetupPending' }
+  | { type: 'refreshLocalBackupKeyStatus' }
   | { type: 'backupNow' }
   | { type: 'turnOffBackup' }
   | { type: 'restore'; username: string; recoveryKey: string }

@@ -243,6 +243,9 @@ async function handle(engine: Engine, { request }: RequestEnvelope): Promise<Cor
       return { type: 'ok' }
     case 'backupSetupPending':
       return { type: 'backupSetupPending', pending: await engine.backupSetupPending() }
+    case 'refreshLocalBackupKeyStatus':
+      await engine.refreshLocalBackupKeyStatus()
+      return { type: 'ok' }
     case 'backupNow':
       await engine.backupNow()
       return { type: 'ok' }

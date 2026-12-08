@@ -431,6 +431,10 @@ export class CoreClient {
     return expect(await this.call({ type: 'backupSetupPending' }), 'backupSetupPending').pending
   }
 
+  async refreshLocalBackupKeyStatus() {
+    expect(await this.call({ type: 'refreshLocalBackupKeyStatus' }), 'ok')
+  }
+
   async backupNow() {
     expect(await this.call({ type: 'backupNow' }), 'ok')
   }

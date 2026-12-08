@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CoreClient } from '../core/client'
+import type { BackupView } from '../core/protocol'
 
 type AccountStatus = 'loading' | 'unknown' | { configured: boolean; snapshotRecorded: boolean }
 
@@ -10,7 +11,7 @@ export function Backup({
   username,
 }: {
   core: CoreClient
-  backup?: { lastAt?: number }
+  backup?: BackupView
   username: string
 }) {
   const [offer, setOffer] = useState<{ core: CoreClient; username: string; key: string }>()
@@ -19,7 +20,8 @@ export function Backup({
   const [resumeEntry, setResumeEntry] = useState<{ core: CoreClient; username: string; key: string }>()
   const resumeKey = resumeEntry?.core === core && resumeEntry.username === username ? resumeEntry.key : ''
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string>()
+  const [actionError, setActionError] = useState<{ core: CoreClient; username: string; message: string }>()
+  const error = actionError?.core === core && actionError.username === username ? actionError.message : undefined
   const running = useRef(false)
   const summary = useRef<HTMLElement>(null)
   const [readStatus, setReadStatus] = useState(0)
@@ -28,6 +30,12 @@ export function Backup({
   const accountStatus = currentRead?.status ?? 'loading'
   const setupPending = currentRead?.setupPending ?? false
   const refreshStatus = () => setReadStatus((read) => read + 1)
+  const configuredLocally = backup !== undefined
+  const localKeyStatus = backup?.localKeyStatus
+  const checkLocalKey = useCallback(() => {
+    // The worker publishes the result (including storage failures) in the view.
+    void core.refreshLocalBackupKeyStatus().catch(() => {})
+  }, [core])
 
   useEffect(() => {
     let current = true
@@ -40,15 +48,19 @@ export function Backup({
     return () => { current = false }
   }, [core, username, readStatus])
 
+  useEffect(() => {
+    if (configuredLocally) checkLocalKey()
+  }, [checkLocalKey, username, readStatus, configuredLocally])
+
   const run = async (action: () => Promise<void>) => {
     if (running.current) return
     running.current = true
     setBusy(true)
-    setError(undefined)
+    setActionError(undefined)
     try {
       await action()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setActionError({ core, username, message: e instanceof Error ? e.message : String(e) })
     } finally {
       running.current = false
       setBusy(false)
@@ -69,6 +81,9 @@ export function Backup({
         <span>Backup</span>
         <span className="setting-status">
           {accountStatus === 'loading' ? 'Checking account…' : accountStatus === 'unknown' ? 'Account status unknown' : !accountStatus.configured ? 'Account backup off' : accountStatus.snapshotRecorded ? 'Account backup recorded' : 'Account key set; no backup yet'}
+          {configuredLocally && (localKeyStatus === 'missing' ? ' · This device cannot back up'
+            : localKeyStatus === 'unknown' ? ' · Device key status unknown'
+            : !localKeyStatus ? ' · Checking this device’s backup key…' : '')}
         </span>
       </summary>
       <p className="muted small">{backup ? 'This device has local backup settings.' : 'Backups are not configured on this device.'}</p>
@@ -115,6 +130,15 @@ export function Backup({
         </form>
       ) : backup ? (
         <>
+          {localKeyStatus === 'missing' && (
+            <p role="status">This device cannot make new backups because its backup key is missing. Keep your saved recovery key and existing backup. Do not turn off backup to fix this.</p>
+          )}
+          {localKeyStatus === 'unknown' && (
+            <>
+              <p role="status">Cannot check this device’s backup key.</p>
+              <button type="button" disabled={busy} onClick={checkLocalKey}>Check backup key again</button>
+            </>
+          )}
           <p className="muted small" data-testid="backup-status">
             {backup.lastAt ? `Last backup: ${new Date(backup.lastAt).toLocaleString()}` : 'No backup yet'}
           </p>

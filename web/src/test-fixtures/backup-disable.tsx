@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { CoreClient } from '../core/client'
+import type { BackupView } from '../core/protocol'
 import { Backup } from '../ui/Backup'
 import '../styles.css'
 
@@ -13,11 +14,12 @@ Object.assign(window, { backupDisableFixture: {
 } })
 
 function Fixture() {
-  const [backup, setBackup] = useState<{ lastAt: number } | undefined>({ lastAt: Date.UTC(2026, 10, 3) })
+  const [backup, setBackup] = useState<BackupView | undefined>({ lastAt: Date.UTC(2026, 10, 3), localKeyStatus: 'available' })
   const configured = useRef(true)
   const core = {
     backupStatus: async () => ({ configured: configured.current, snapshotRecorded: configured.current }),
     backupSetupPending: async () => false,
+    refreshLocalBackupKeyStatus: async () => {},
     turnOffBackup: async () => {
       requests++
       const succeeded = await new Promise<boolean>((resolve) => { settle = resolve })

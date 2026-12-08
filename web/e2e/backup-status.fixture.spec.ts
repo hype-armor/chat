@@ -24,6 +24,51 @@ for (const [mode, label] of [
   })
 }
 
+test('reports a missing local key after reopening and on manual backup', async ({ page }) => {
+  await page.goto('/e2e/backup-status-fixture.html?mode=missing-key')
+  const summary = page.locator('summary')
+  const warning = page.getByRole('status').filter({ hasText: 'This device cannot make new backups' })
+  await expect(summary).toContainText('Account backup recorded · This device cannot back up')
+  await summary.click()
+  await expect(warning).toBeVisible()
+  await expect(page.getByTestId('backup-status')).toContainText('Last backup:')
+  await expect(page.getByRole('button', { name: 'Turn on backup' })).toHaveCount(0)
+  await summary.click()
+  await expect(warning).toBeHidden()
+  await summary.click()
+  await expect(warning).toBeVisible()
+  await page.getByRole('button', { name: 'Back up now' }).click()
+  await expect(page.getByRole('alert')).toContainText('local backup key is missing')
+  await expect.poll(() => page.evaluate('window.backupSetupTrace()')).toEqual(['manual-attempt'])
+  await page.reload()
+  await expect(summary).toContainText('This device cannot back up')
+  await summary.click()
+  await expect(warning).toBeVisible()
+})
+
+test('shows an automatic key-loss observation without opening the panel', async ({ page }) => {
+  await page.goto('/e2e/backup-status-fixture.html?mode=key-lost-later')
+  const summary = page.locator('summary')
+  await expect(summary).toHaveText('BackupAccount backup recorded')
+  await expect(page.locator('details')).not.toHaveAttribute('open', '')
+  await page.evaluate('window.observeBackupKeyLoss()')
+  await expect(summary).toContainText('Account backup recorded · This device cannot back up')
+  await expect(page.locator('details')).not.toHaveAttribute('open', '')
+})
+
+test('discloses a failed key check and lets the user retry without uploading', async ({ page }) => {
+  await page.goto('/e2e/backup-status-fixture.html?mode=key-read-failure')
+  const summary = page.locator('summary')
+  await expect(summary).toContainText('Account backup recorded · Device key status unknown')
+  await summary.click()
+  await expect(page.getByRole('status')).toHaveText('Cannot check this device’s backup key.')
+  await page.evaluate('window.recoverBackupKeyRead()')
+  await page.getByRole('button', { name: 'Check backup key again' }).click()
+  await expect(page.getByRole('status')).toHaveCount(0)
+  await expect(summary).not.toContainText('Device key status unknown')
+  await expect.poll(() => page.evaluate('window.backupSetupTrace()')).toEqual([])
+})
+
 test('allows setup only when the server reports an unconfigured account', async ({ page }) => {
   await page.goto('/e2e/backup-status-fixture.html?mode=off')
   await page.locator('summary').click()
