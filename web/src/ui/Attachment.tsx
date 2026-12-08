@@ -146,7 +146,10 @@ function FileAttachment({ core, conversationId, messageId, file, sending }: Atta
           aria-label={`Play ${label}`}
         >
           {video && thumbUrl ? (
-            <img src={thumbUrl} alt="" style={mediaStyle} />
+            <>
+              <img src={thumbUrl} alt="" style={mediaStyle} />
+              <span className="video-preview-name">{file.name}</span>
+            </>
           ) : (
             <span>
               ▶ {file.voiceNote ? '🎤 Voice note' : video ? `🎬 ${file.name}` : `🎵 ${file.name}`}
