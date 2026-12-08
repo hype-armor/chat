@@ -1,5 +1,5 @@
 import { expect, test, type Page } from './fixtures'
-import { fixtureAction, openFixture } from './interaction-fixture-support'
+import { fixtureAction, fixturePending, openFixture } from './interaction-fixture-support'
 
 // These cases test UI state only. They use no server, database, or location service.
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts with the in-memory UI fixture')
@@ -75,6 +75,48 @@ for (const width of [390, 1280]) {
     await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
   })
 }
+
+test('attachment sends keep the reading position until local acceptance', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const original = await readHistory(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const caption = 'Caption for the synthetic attachment'
+  const attach = () => page.getByTestId('attach-input').setInputFiles({
+    name: 'fixture.txt', mimeType: 'text/plain', buffer: Buffer.from('Synthetic attachment'),
+  })
+  const sending = () => fixturePending(page, 'send')
+  const rows = page.getByTestId('message')
+
+  await input.fill(caption)
+  await fixtureAction(page, 'holdNextSend')
+  await attach()
+  await expect.poll(sending).toBe(true)
+  await expect(rows).toHaveCount(60)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'incoming', 'Arrived while the attachment was pending')
+  await expect(rows).toHaveCount(61)
+  const chevron = page.locator('.issue132-scroll-bottom')
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue(caption)
+  await expect(rows).toHaveCount(61)
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'holdNextSend')
+  await attach()
+  await expect.poll(sending).toBe(true)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+  await fixtureAction(page, 'acceptSend')
+  // The fixture represents the accepted file with its caption in a message row.
+  await expect(rows).toHaveCount(62)
+  await expect(rows.last()).toContainText(caption)
+  await expect(input).toHaveValue('')
+  await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+})
 
 test('direct details and menu retain recipient context as locality changes', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
