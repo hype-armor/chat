@@ -3,7 +3,7 @@ import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { CoreClient } from '../core/client'
 import { Recorder } from '../ui/Recorder'
-import { Scanner } from '../ui/Devices'
+import { Devices, Scanner } from '../ui/Devices'
 import { ShareLocation } from '../ui/Location'
 
 let requests = 0
@@ -11,6 +11,11 @@ let stops = 0
 let recordings = 0
 let sent = 0
 let failRecorder = false
+const linkedScanner = new URLSearchParams(location.search).get('linkedScanner') === '1'
+let cameraTrack: MediaStreamTrack | undefined
+let decodes = 0
+let approvals = 0
+let finishDecode: ((value: string) => void) | undefined
 let grant: { resolve: (stream: MediaStream) => void; reject: (error: Error) => void } | undefined
 const originalMedia = navigator.mediaDevices.getUserMedia
 const originalRecorder = window.MediaRecorder
@@ -26,7 +31,7 @@ navigator.mediaDevices.getUserMedia = () => {
   requests++
   return new Promise<MediaStream>((resolve, reject) => { grant = { resolve, reject } })
 }
-HTMLMediaElement.prototype.play = async () => undefined
+if (!linkedScanner) HTMLMediaElement.prototype.play = async () => undefined
 class FakeRecorder {
   static isTypeSupported() { return true }
   state = 'inactive'
@@ -39,7 +44,16 @@ class FakeRecorder {
   stop() { this.state = 'inactive'; queueMicrotask(() => this.onstop?.()) }
 }
 window.MediaRecorder = FakeRecorder as unknown as typeof MediaRecorder
-const core = { decodeQr: async () => undefined } as unknown as CoreClient
+const core = {
+  devices: async () => [],
+  decodeQr: () => {
+    decodes++
+    // Return the deferred promise directly so the test can queue its reply before a toggle.
+    if (linkedScanner) return new Promise<string>((resolve) => { finishDecode = resolve })
+    return Promise.resolve(undefined)
+  },
+  approveLink: async () => { approvals++ },
+} as unknown as CoreClient
 const root = createRoot(document.getElementById('root')!)
 function App() {
   const [recorder, setRecorder] = useState(true)
@@ -58,6 +72,7 @@ function App() {
       onRecorded={() => sent++} onError={setError} />}
     {scanner && <Scanner core={core} accept={() => false} onCode={() => setRevision((n) => n + 1)}
       onClose={() => setScanner(false)} />}
+    {linkedScanner && <Devices core={core} />}
     {locating && <ShareLocation core={core} conversationId="fixture" onSend={() => undefined} onError={setError}
       trigger={(locate) => <button onClick={locate}>Find location</button>} />}
     {error && <p role="alert">{error}</p>}
@@ -65,6 +80,22 @@ function App() {
 }
 Object.assign(window, { permissionFixture: {
   snapshot: () => ({ requests, stops, recordings, sent }),
+  linkedSnapshot: () => ({ requests, decodes, approvals, track: cameraTrack?.readyState }),
+  resolveDecode: () => {
+    finishDecode?.('chat-link:v1:' + 'A'.repeat(22))
+    finishDecode = undefined
+  },
+  resolveCamera: () => {
+    if (!grant) throw new Error('No synthetic camera request is pending')
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 16
+    const ctx = canvas.getContext('2d')!
+    const stream = canvas.captureStream(15)
+    cameraTrack = stream.getVideoTracks()[0]
+    ctx.fillRect(0, 0, 16, 16)
+    grant.resolve(stream)
+    grant = undefined
+  },
   resolve: () => {
     const stream = new MediaStream()
     const track = { stop: () => stops++ }
@@ -85,6 +116,7 @@ Object.assign(window, { permissionFixture: {
   },
   restore: () => {
     root.unmount()
+    if (cameraTrack?.readyState === 'live') cameraTrack.stop()
     navigator.mediaDevices.getUserMedia = originalMedia
     window.MediaRecorder = originalRecorder
     HTMLMediaElement.prototype.play = originalPlay
