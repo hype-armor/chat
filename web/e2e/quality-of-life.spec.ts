@@ -4,6 +4,24 @@ import { messages } from './support'
 
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts; this suite requires the in-memory UI fixture')
 
+for (const width of [390, 1280]) {
+  test(`name search opens the title match, not a hidden account ID match (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 720 })
+    await page.route('**/v1/**', (route) => route.abort('blockedbyclient'))
+    await page.goto('/e2e/interactions-fixture.html?searchPrivacy=1&title=Blair')
+    const nav = page.getByRole('navigation', { name: 'Conversations', exact: true })
+    const search = nav.getByRole('searchbox', { name: 'Search conversations', exact: true })
+    await search.fill('CAFE')
+    await expect(nav.locator('mark')).toHaveText('Café')
+    await search.fill('guest.42')
+    await expect(nav.getByRole('button', { name: 'Start a chat with guest.42', exact: true })).toBeVisible()
+    await search.fill('Ada')
+    await expect(nav.getByRole('button', { name: /^Ada/ })).toBeVisible()
+    await search.press('Enter')
+    await expect(page.getByRole('region', { name: /^Conversation with / })).toHaveAttribute('aria-label', 'Conversation with Ada')
+  })
+}
+
 for (const width of [320, 390, 1280]) {
   test(`chat navigation moves focus without opening the composer keyboard (${width}px)`, async ({ page }) => {
     await page.setViewportSize({ width, height: 720 })

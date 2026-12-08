@@ -6,9 +6,8 @@ export function normalizeSearch(text: string): string {
 
 export function filterConversations(conversations: ConversationSummary[], query: string): ConversationSummary[] {
   const search = normalizeSearch(query.trim())
-  return conversations.filter((c) =>
-    normalizeSearch(c.title).includes(search) || normalizeSearch(c.peer ?? '').includes(search),
-  )
+  // `peer` is a hidden account ID, not a searchable name.
+  return conversations.filter((c) => normalizeSearch(c.title).includes(search))
 }
 
 export function searchUsername(query: string): string | undefined {

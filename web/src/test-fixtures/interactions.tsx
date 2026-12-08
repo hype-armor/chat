@@ -293,6 +293,13 @@ const view: Extract<AppView, { phase: 'ready' }> = {
   alerts: [], readReceipts: true, typingIndicators: true, relayCalls: true, callStats: false,
   media: { photos: 'never', audio: 'never', video: 'never', files: 'never', quality: 'standard' }, liveSharing: [],
 }
+if (params.get('searchPrivacy') === '1') {
+  view.conversations[0].peer = '00ad' + 'a0'.repeat(14) // Contains “ada” but the first title is Blair.
+  for (const [index, title] of ['Ada', 'Café Team', 'Other chat', 'Team planning', 'Travel'].entries()) {
+    view.conversations.push({ id: `search-${index}`, title, peer: '33'.repeat(15) + `0${index}`, isGroup: false, amAdmin: false,
+      status: 'active', memberCount: 2, request: false, unread: 0, lastAt: Date.now() })
+  }
+}
 if (params.get('statusSecond') === '1') {
   view.conversations.push({ id: 'second-status', title: 'Second status test', isGroup: true, amAdmin: true, status: 'active', memberCount: 2, request: false, unread: 0, lastAt: Date.now() })
 }

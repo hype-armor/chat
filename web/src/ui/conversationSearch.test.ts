@@ -4,8 +4,9 @@ import { filterConversations, highlightTitle, normalizeSearch, searchUsername } 
 
 const conversations: ConversationSummary[] = [
   { id: 'group', title: 'Café Équipe', isGroup: true, request: false },
-  { id: 'peer', title: 'Other name', peer: 'alice.42', request: false },
-  { id: 'request', title: 'Zoë', peer: 'zoe.12', request: true },
+  { id: 'peer', title: 'Blair', peer: '00ad' + 'a0'.repeat(14), request: false },
+  { id: 'request', title: 'Zoë', peer: '22'.repeat(16), request: true },
+  { id: 'ada', title: 'Ada', peer: '33'.repeat(16), request: false },
 ].map((c) => ({ isGroup: false, amAdmin: false, status: 'active', memberCount: 2, unread: 0, lastAt: 0, ...c }))
 
 describe('conversation search', () => {
@@ -14,8 +15,10 @@ describe('conversation search', () => {
     expect(filterConversations(conversations, ' CAFE e\u0301Q ')).toEqual([conversations[0]])
   })
 
-  it('matches peer usernames independently of titles and includes requests', () => {
-    expect(filterConversations(conversations, 'ALICE.4')).toEqual([conversations[1]])
+  it('matches visible titles, not fragments or full hidden account IDs', () => {
+    expect(filterConversations(conversations, 'ADA')).toEqual([conversations[3]])
+    expect(filterConversations(conversations, 'a0a0')).toEqual([])
+    expect(filterConversations(conversations, '00ad' + 'a0'.repeat(14))).toEqual([])
     expect(filterConversations(conversations, 'ZOE')).toEqual([conversations[2]])
   })
 
