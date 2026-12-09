@@ -3,7 +3,7 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Chat } from '../ui/Chat'
 import { canEncryptCalls, type CoreClient } from '../core/client'
-import type { AppView, ChatMessage, Draft, GroupCallStatus, LocationInfo, StorageUsage } from '../core/protocol'
+import type { AppView, BlockedContact, ChatMessage, Draft, GroupCallStatus, LocationInfo, StorageUsage } from '../core/protocol'
 import { TypingLeases, TYPING_TTL_MS } from '../core/typing'
 import '../styles.css'
 
@@ -54,6 +54,9 @@ let storageRequests = 0
 let pendingStorage: { resolve: (usage: StorageUsage) => void; reject: (error: Error) => void } | undefined
 const callActions: string[] = []
 const statusPolls: { resolve: (call: GroupCallStatus | undefined) => void; reject: (error: Error) => void }[] = []
+const blockedPeople = params.get('blockedPeople')
+let blockedContacts: BlockedContact[] = []
+const unblockCalls: string[] = []
 const liveActivity = { updates: 0, pauses: 0, stops: [] as string[] }
 const liveStarts: { conversationId: string; durationMs: number | null; location: LocationInfo }[] = []
 const locationSends: { conversationId: string; location: LocationInfo }[] = []
@@ -240,6 +243,11 @@ const core = {
   // A display placeholder only. This fixture does not verify cryptographic keys.
   safetyNumber: async () => ({ digits: '0'.repeat(60), qrSize: 1, qrModules: [0] }),
   pushStatus: async () => ({ enabled: false }),
+  blocked: async () => [...blockedContacts],
+  unblock: async (account: string) => {
+    unblockCalls.push(account)
+    blockedContacts = blockedContacts.filter((contact) => contact.account !== account)
+  },
   // Settings reads backup state even when the Backup section is closed.
   backupStatus: async () => ({ configured: false, snapshotRecorded: false }),
   backupSetupPending: async () => false,
@@ -293,12 +301,31 @@ const view: Extract<AppView, { phase: 'ready' }> = {
   alerts: [], readReceipts: true, typingIndicators: true, relayCalls: true, callStats: false,
   media: { photos: 'never', audio: 'never', video: 'never', files: 'never', quality: 'standard' }, liveSharing: [],
 }
+if (blockedPeople) {
+  blockedContacts = [
+    { name: 'Sam', account: 'fixture-account-one' },
+    { name: 'Sam', account: 'fixture-account-two' },
+    { name: 'Taylor', account: 'fixture-account-three' },
+  ]
+  const direct = { title: 'Sam', isGroup: false, amAdmin: false, status: 'active' as const, memberCount: 2, request: false, unread: 0, lastText: 'fixture-message-preview' }
+  const january = Date.UTC(2020, 0, 5, 12)
+  const february = Date.UTC(2020, 1, 6, 12)
+  view.conversations.push(
+    { ...direct, id: 'sam-one', peer: 'fixture-account-one', lastAt: january },
+    { ...direct, id: 'sam-two', peer: 'fixture-account-two', lastAt: blockedPeople === 'same-date' ? january + 60_000 : february,
+      ...(blockedPeople === 'excluded' && { request: true }) },
+    { ...direct, id: 'group-shaped', peer: 'fixture-account-two', lastAt: Date.UTC(2020, 2, 7, 12), isGroup: true },
+    { ...direct, id: 'restoring', peer: 'fixture-account-two', lastAt: Date.UTC(2020, 3, 8, 12), status: 'restoring' },
+    { ...direct, id: 'other-sam', peer: 'fixture-unblocked', lastAt: Date.UTC(2020, 4, 9, 12) },
+  )
+}
 if (params.get('statusSecond') === '1') {
   view.conversations.push({ id: 'second-status', title: 'Second status test', isGroup: true, amAdmin: true, status: 'active', memberCount: 2, request: false, unread: 0, lastAt: Date.now() })
 }
 Object.assign(window, {
   interactionFixture: {
     channelRequests,
+    unblockCalls,
     pauseChannel() {
       const child = view.conversations.find((conversation) => conversation.id === 'private-child')
       if (child) child.channelSendPaused = true
