@@ -1,4 +1,4 @@
-// Synthetic image UI only. No worker transport, network requests, or call media.
+// Synthetic attachment UI only. No worker transport, network requests, or call media.
 import { StrictMode, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { CoreClient } from '../core/client'
@@ -51,7 +51,12 @@ function Fixture() {
   return <>
     <aside className="sidebar"><button type="button">Background action</button></aside>
     <main>
-      {mounted && <Attachment key={session} core={client} conversationId="chat" messageId={params.get('direction') ?? 'received'} file={{
+      {params.has('video-previews') ? ['First clip.webm', 'Second clip.webm', 'No poster.webm'].map((name, index) => (
+        <Attachment key={name} core={client} conversationId="chat" messageId={`clip-${index}`} file={{
+          name, mime: 'video/webm', size: 3072, durationMs: 1000,
+          width: 320, height: 180, thumbnail: index < 2 ? png : undefined, downloaded: false,
+        }} sending={false} />
+      )) : mounted && <Attachment key={session} core={client} conversationId="chat" messageId={params.get('direction') ?? 'received'} file={{
         name: params.get('filename') ?? 'Synthetic image.png', mime: params.get('mime') ?? 'image/png', size: png.length,
         width: 1200, height: 800,
         thumbnail: params.has('thumbnail') ? png : undefined,

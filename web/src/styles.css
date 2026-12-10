@@ -1109,6 +1109,12 @@ button.link.danger {
   cursor: default;
 }
 
+.attachment .video-preview-name {
+  display: block;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
 .attachment img,
 .attachment video {
   display: block;
