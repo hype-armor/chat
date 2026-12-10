@@ -1,8 +1,48 @@
 import { expect, test } from './fixtures'
-import { fixtureAction, openFixture } from './interaction-fixture-support'
+import { fixtureAction, openFixture, replyToMessage } from './interaction-fixture-support'
 import { messages } from './support'
 
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts; this suite requires the in-memory UI fixture')
+
+for (const width of [390, 1280]) {
+  test(`attachment actions are unavailable during a text reply (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 })
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+        getCurrentPosition() { document.documentElement.dataset.locationRequested = 'true' },
+      } })
+    })
+    await openFixture(page)
+    await page.getByTestId('attach-input').evaluate((input: HTMLInputElement) => {
+      input.click = () => { document.documentElement.dataset.pickerRequested = 'true' }
+    })
+    await fixtureAction(page, 'incoming', 'Reply target for attachment controls')
+    const target = messages(page).filter({ hasText: 'Reply target for attachment controls' })
+    await expect(target).toHaveCount(1)
+    await replyToMessage(page, target)
+
+    const add = page.getByRole('button', { name: 'Add attachment', exact: true })
+    const menu = page.getByRole('menu', { name: 'Add attachment', exact: true })
+    const reason = 'Send or cancel this text reply to attach a file or share a location.'
+    const reasonText = page.getByText(reason, { exact: true })
+    await expect(add).toBeDisabled()
+    await expect(reasonText).toBeVisible()
+    await expect(add).toHaveAccessibleDescription(reason)
+    await expect(menu).toHaveCount(0)
+    await expect(page.locator('html[data-picker-requested], html[data-location-requested]')).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'Cancel reply', exact: true }).click()
+    await expect(reasonText).toHaveCount(0)
+    await expect(add).toBeEnabled()
+    await add.press('ArrowDown')
+    await menu.getByRole('menuitem', { name: 'Photo or file', exact: true }).press('Enter')
+    await expect(page.locator('html')).toHaveAttribute('data-picker-requested', 'true')
+    await add.click()
+    await menu.getByRole('menuitem', { name: 'Location', exact: true }).click()
+    await expect(page.locator('html')).toHaveAttribute('data-location-requested', 'true')
+    await expect(page.getByRole('status').filter({ hasText: 'Finding location…' })).toBeVisible()
+  })
+}
 
 for (const width of [320, 390, 1280]) {
   test(`chat navigation moves focus without opening the composer keyboard (${width}px)`, async ({ page }) => {
