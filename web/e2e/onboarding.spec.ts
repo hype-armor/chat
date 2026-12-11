@@ -159,3 +159,55 @@ test('keeps unknown failures at form level and clears them when changing flows',
   await expect(page.getByRole('alert')).toHaveCount(0)
   await expect(page.getByLabel('Recovery key')).toBeVisible()
 })
+
+test('asks for no scan until the first link code is ready', async ({ page }) => {
+  const first = Promise.withResolvers<void>()
+  const context = page.context()
+  let requests = 0
+  // Hold only the first code request, so the screen has no code yet.
+  await context.route('**/v1/link/start', async (route) => {
+    if (++requests > 1) return route.fulfill({ json: { code: 'BBBBBBBBBBBBBBBBBBBBBB' } })
+    await first.promise
+    await route.fulfill({ json: { code: 'AAAAAAAAAAAAAAAAAAAAAA' } })
+  })
+  await context.route('**/v1/link/status', (route) => route.fulfill({ json: { device_id: null } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /Link this one/ }).click()
+  const link = page.getByRole('region', { name: 'Link this device' })
+
+  // Nothing tells the person to scan a code that does not exist yet.
+  await expect(link.getByRole('status')).toHaveText('Preparing link code…')
+  await expect(link).not.toContainText('scan this code')
+  await expect(link.getByTestId('link-code')).toHaveCount(0)
+
+  // Once the code arrives, the status goes and both forms of the code are available.
+  first.resolve()
+  await expect(link.getByTestId('link-code')).toHaveText('AAAAAAAAAAAAAAAAAAAAAA')
+  await expect(link.getByText('Preparing link code…', { exact: true })).toHaveCount(0)
+  await expect(link).toContainText('scan this code')
+  // The typing instruction appears with the code, not before it.
+  await expect(link).toContainText('No camera? Type this code instead:')
+  await expect(link.getByRole('status')).toContainText('Waiting for approval…')
+})
+
+test('a failed code request shows its message instead of waiting', async ({ page }) => {
+  await page.context().route('**/v1/link/start', (route) => route.fulfill({ status: 503, json: { error: 'service temporarily unavailable' } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /Link this one/ }).click()
+  const link = page.getByRole('region', { name: 'Link this device' })
+  await expect(link.getByRole('alert')).toHaveText('service temporarily unavailable')
+  // Nothing claims a code is still coming, and no scan is requested.
+  await expect(link.getByText('Preparing link code…', { exact: true })).toHaveCount(0)
+  await expect(link).not.toContainText('scan this code')
+})
+
+test('an empty failure message still explains the wait', async ({ page }) => {
+  // An empty error field is what reaches the screen as an empty message.
+  await page.context().route('**/v1/link/start', (route) => route.fulfill({ status: 500, json: { error: '' } }))
+  await page.goto('/')
+  await page.getByRole('button', { name: /Link this one/ }).click()
+  const link = page.getByRole('region', { name: 'Link this device' })
+  // Never a blank alert, and never an endless "Preparing" message.
+  await expect(link.getByRole('alert')).not.toHaveText('')
+  await expect(link.getByText('Preparing link code…', { exact: true })).toHaveCount(0)
+})
