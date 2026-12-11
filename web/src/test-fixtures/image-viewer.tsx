@@ -44,6 +44,7 @@ function Fixture() {
   Object.assign(window, { imageFixture: {
     created, revoked,
     requests: () => requests,
+    hasProgressSubscriber: () => listeners.size > 0,
     /** Synthetic range-download progress for this fixture's message. */
     progress: (percent: number) => {
       for (const listener of listeners) {

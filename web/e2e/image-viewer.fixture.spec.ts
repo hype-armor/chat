@@ -6,6 +6,7 @@ type ImageFixture = {
   created: string[]
   revoked: string[]
   requests(): number
+  hasProgressSubscriber(): boolean
   progress(percent: number): void
   resolve(broken?: boolean): void
   reject(): void
@@ -15,6 +16,11 @@ type ImageFixture = {
 }
 async function control(page: Page, action: 'resolve' | 'reject' | 'unmount') {
   await page.evaluate((action) => (window as unknown as { imageFixture: ImageFixture }).imageFixture[action](), action)
+}
+async function waitForProgressSubscriber(page: Page) {
+  // The fixture controls exist before React runs the subscription effect.
+  await page.waitForFunction(() =>
+    (window as unknown as { imageFixture?: ImageFixture }).imageFixture?.hasProgressSubscriber())
 }
 const viewer = (page: Page) => page.getByRole('dialog', { name: 'Image: Synthetic image.png', exact: true })
 const trigger = (page: Page) => page.getByRole('button', { name: 'Show photo Synthetic image.png', exact: true })
@@ -224,6 +230,7 @@ test('a partial download shows its percentage inside the viewer', async ({ page 
   const status = dialog.getByRole('status')
   await expect(status).toHaveText('Opening image…')
 
+  await waitForProgressSubscriber(page)
   await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(33))
   await expect(status).toHaveText('Opening image… 33%')
   await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(66))
@@ -238,7 +245,9 @@ test('a partial download shows its percentage inside the viewer', async ({ page 
 test('opening the viewer during a transfer keeps the percentage it already has', async ({ page }) => {
   await page.goto('/e2e/image-viewer-fixture.html?direction=received&thumbnail=1')
   // Progress arrives before the viewer starts a request, so opening it must not clear the value.
+  await waitForProgressSubscriber(page)
   await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.progress(40))
+  await expect(page.getByTestId('transfer-progress')).toContainText('Downloading 40%')
   await trigger(page).focus()
   await page.keyboard.press('Enter')
   await expect(viewer(page).getByRole('status')).toHaveText('Opening image… 40%')
