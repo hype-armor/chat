@@ -100,7 +100,12 @@ function FileAttachment({ core, conversationId, messageId, file, sending }: Atta
       if (playable) setFull(blob)
       return blob
     } catch (e) {
-      if (lifetime.current === generation) setError(e instanceof Error ? e.message : String(e))
+      if (lifetime.current === generation) {
+        // This card's request failed: drop its last progress. A background retry, if any,
+        // reports again on its next progress event.
+        setProgress(undefined)
+        setError(e instanceof Error ? e.message : String(e))
+      }
     } finally {
       if (lifetime.current === generation) setBusy(false)
     }

@@ -113,13 +113,17 @@ const core = {
     }
     return messages
   },
-  openAttachment: async () => {
+  openAttachment: async (_conversationId: string, messageId: string) => {
     qualityActivity.attachmentOpens++
     if (holdAttachment) {
       holdAttachment = false
       await new Promise<void>((resolve) => { releaseAttachment = resolve })
     }
-    if (failAttachment) throw new Error('Fixture attachment is temporarily unavailable')
+    if (failAttachment) {
+      // A refused range after a partial transfer: report progress for this message, then fail.
+      emit({ type: 'progress', messageId, done: 50, total: 100 })
+      throw new Error('Fixture attachment is temporarily unavailable')
+    }
     return new Blob(['Local fixture bytes'], { type: 'text/plain' })
   },
   storageUsage: () => {
