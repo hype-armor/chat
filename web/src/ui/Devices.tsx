@@ -4,6 +4,24 @@ import { parseLinkCode } from '../core/devices'
 import type { DeviceInfo } from '../core/protocol'
 import { MediaCapture, mediaAccessError, permissionGuidance } from './permissions'
 
+/**
+ * The server sends a calendar date as `YYYY-MM-DD`. Show it in the reader's
+ * locale on that same day: parsing the string directly would treat it as UTC
+ * midnight and could show the day before in a western time zone.
+ */
+export function formatDeviceDate(value: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return value
+  const [year, month, day] = [Number(match[1]), Number(match[2]) - 1, Number(match[3])]
+  const date = new Date(0)
+  // setFullYear keeps a year below 100 as written; the Date constructor would map it to 1900+.
+  date.setFullYear(year, month, day)
+  date.setHours(0, 0, 0, 0)
+  // The constructor normalizes impossible dates, such as 2026-02-30. Show those unchanged.
+  if (date.getFullYear() !== year || date.getMonth() !== month || date.getDate() !== day) return value
+  return date.toLocaleDateString()
+}
+
 const isLinkCode = (text: string) => parseLinkCode(text) !== undefined
 
 /** This account's devices, and linking a new one (FR-ID-3/4, ADR-0019). */
@@ -55,13 +73,13 @@ export function Devices({ core }: { core: CoreClient }) {
       <summary ref={summary}>Linked devices</summary>
       <ul aria-label="Devices">
         {devices.map((d) => {
-          const name = d.current ? 'This device' : `Device added ${d.addedOn} · ID ${d.id}`
-          const lastActive = !d.current && d.lastSeenOn ? ` · last active ${d.lastSeenOn}` : ''
+          const name = d.current ? 'This device' : `Device added ${formatDeviceDate(d.addedOn)} · ID ${d.id}`
+          const lastActive = !d.current && d.lastSeenOn ? ` · last active ${formatDeviceDate(d.lastSeenOn)}` : ''
           return (
             <li key={d.id}>
               <span className="device-name">
                 {name}
-                <span className="muted small">{d.current ? ` · added ${d.addedOn}` : lastActive}</span>
+                <span className="muted small">{d.current ? ` · added ${formatDeviceDate(d.addedOn)}` : lastActive}</span>
               </span>
               {!d.current && (
                 <button
