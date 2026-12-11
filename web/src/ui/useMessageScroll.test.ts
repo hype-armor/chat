@@ -16,6 +16,28 @@ describe('incoming messages while a conversation is unmounted', () => {
     expect(restoredHasNewMessages(saved, [...history, message('new', 'peer')])).toBe(true)
   })
 
+  it('does not call a deletion a new message', () => {
+    const before = [message('older', 'peer'), message('last', 'peer')]
+    const deleted = [message('older', 'peer')]
+    expect(restoredHasNewMessages(saved, before)).toBe(false)
+    // The saved row is gone, so the older row is now the latest incoming one.
+    expect(latestIncomingMessageId(deleted)).toBe('older')
+    expect(restoredHasNewMessages(saved, deleted)).toBe(false)
+    // Without the saved row there is no anchor, so a later row cannot be told apart
+    // from a deletion alone. The safe answer is no indicator; recorded as a limit.
+    expect(restoredHasNewMessages(saved, [message('older', 'peer'), message('new', 'peer')])).toBe(false)
+  })
+
+  it('follows conversation order, not only the newest id', () => {
+    // Older history prepended above the anchor is not a new message.
+    expect(restoredHasNewMessages(saved, [message('older', 'peer'), message('last', 'peer')])).toBe(false)
+    // An own send or a notice after the anchor is not an incoming message.
+    expect(restoredHasNewMessages(saved, [message('last', 'peer'), message('own', 'me')])).toBe(false)
+    expect(restoredHasNewMessages(saved, [message('last', 'peer'), message('notice', '', 'notice')])).toBe(false)
+    // An incoming row after the anchor is one, with or without other rows.
+    expect(restoredHasNewMessages(saved, [message('last', 'peer'), message('new', 'peer'), message('own', 'me')])).toBe(true)
+  })
+
   it('keeps an existing indicator and detects a first incoming message', () => {
     expect(restoredHasNewMessages({ ...saved, newMessages: true }, [message('last', 'peer')])).toBe(true)
     expect(restoredHasNewMessages({ ...saved, latestIncomingId: undefined }, [message('first', 'peer')])).toBe(true)
