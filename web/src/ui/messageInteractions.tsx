@@ -10,7 +10,8 @@ export function quoteMessage(message: ChatMessage): Quote {
     messageId: message.id,
     from: message.from,
     fromName: message.from === 'me' ? 'You' : message.fromName ?? message.from,
-    text: (message.text || message.file?.name || (message.location ? 'Location' : message.live ? 'Live location' : 'Message')).slice(0, 280),
+    // A recorded clip is a voice note here too, as its player label says (Attachment.tsx).
+    text: (message.text || (message.file?.voiceNote ? 'Voice note' : message.file?.name) || (message.location ? 'Location' : message.live ? 'Live location' : 'Message')).slice(0, 280),
   }
 }
 

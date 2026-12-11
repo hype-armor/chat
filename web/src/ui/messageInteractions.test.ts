@@ -21,6 +21,13 @@ describe('quoteMessage', () => {
     expect(quoteMessage({ ...base, text: '' }).text).toBe('Message')
     expect(quoteMessage({ ...base, text: '', location: { latitude: 0, longitude: 0, accuracyM: 1 } }).text).toBe('Location')
   })
+  it('names a quoted voice note by its stored type, not its file name', () => {
+    const voiceNote = { ...base, text: '', file: { name: 'voice-note.webm', mime: 'audio/webm', size: 10, voiceNote: true } }
+    expect(quoteMessage(voiceNote).text).toBe('Voice note')
+    expect(quoteMessage({ ...voiceNote, text: 'A caption' }).text).toBe('A caption')
+    const file = { ...base, text: '', file: { name: 'report.pdf', mime: 'application/pdf', size: 10 } }
+    expect(quoteMessage(file).text).toBe('report.pdf')
+  })
 })
 
 describe('nearMessageBottom', () => {
