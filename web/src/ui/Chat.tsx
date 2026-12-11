@@ -1697,7 +1697,6 @@ function Conversation({
       const accepted = await drafts.sendCaption(id, caption, async (revision) => {
         const media = recorded ?? (await probeClip(file).catch(() => undefined))
         if (!drafts.isActive()) throw new Error('The account session changed.')
-        scrollToBottom()
         return core.sendFile(id, file, caption.text.trim(), media, revision, rejoinGeneration)
       })
       if (accepted) scrollToBottom()
