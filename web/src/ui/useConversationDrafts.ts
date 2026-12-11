@@ -253,6 +253,8 @@ export class ConversationDrafts {
     const entry = this.entry(id)
     return this.prepare(id, captured.text).then(async (saved) => {
       if (!saved || !this.active) return false
+      // Only the refusal this attempt replaces may be cleared later; a newer one stays.
+      const earlierIssue = entry.state.issue?.kind === 'send' ? entry.state.issue : undefined
       let accepted: TextSent
       try { accepted = await this.accept(id, saved, accept) }
       catch (error) {
@@ -265,6 +267,9 @@ export class ConversationDrafts {
         this.update(entry, { text: '', generation: captured.generation + 1 })
       }
       await this.reconcile(id, accepted)
+      // A corrected file clears the refusal it replaces. A newer send failure, or a
+      // reconciliation problem, leaves its own issue in place.
+      if (earlierIssue && entry.state.issue === earlierIssue) this.update(entry, { issue: undefined })
       return true
     })
   }
