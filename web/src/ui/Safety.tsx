@@ -1,6 +1,7 @@
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useId, useState } from 'react'
 import type { CoreClient } from '../core/client'
-import type { BlockedContact, ReportReason } from '../core/protocol'
+import type { BlockedContact, ConversationSummary, ReportReason } from '../core/protocol'
+import { formatWhen } from './conversationTime'
 
 /** Report someone, optionally with their recent messages (FR-ID-8). */
 export function ReportForm({
@@ -84,9 +85,38 @@ export function ReportForm({
 }
 
 /** People this user blocked, to unblock them (FR-ID-8). */
-export function BlockedList({ core }: { core: CoreClient }) {
+export function BlockedList({ core, conversations }: { core: CoreClient; conversations: ConversationSummary[] }) {
   const [contacts, setContacts] = useState<BlockedContact[]>([])
   const load = () => core.blocked().then(setContacts, () => undefined)
+  const warningId = useId()
+  const nameCounts = new Map<string, number>()
+  const displayKey = (name: string) => name.normalize().replace(/\s+/g, ' ').trim()
+  for (const contact of contacts) {
+    const key = displayKey(contact.name)
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1)
+  }
+  // Use only dates already shown for accepted direct chats. A peer with
+  // multiple such chats has no single date we can safely call its context.
+  const chatTimes = new Map<string, number | undefined>()
+  if (nameCounts.size < contacts.length) {
+    for (const chat of conversations) {
+      if (chat.peer && !chat.isGroup && !chat.channelParentId && !chat.request && chat.status === 'active') {
+        chatTimes.set(chat.peer, chatTimes.has(chat.peer) ? undefined : chat.lastAt)
+      }
+    }
+  }
+  const labels = new Set<string>()
+  let ambiguous = false
+  const rows = contacts.map((c) => {
+    const key = displayKey(c.name)
+    const sharedName = (nameCounts.get(key) ?? 0) > 1
+    const at = sharedName ? chatTimes.get(c.account) : undefined
+    const when = at === undefined ? undefined : formatWhen(at)
+    const label = JSON.stringify([key, when])
+    if (sharedName && (!when || labels.has(label))) ambiguous = true
+    labels.add(label)
+    return { c, when }
+  })
 
   return (
     <details className="devices" onToggle={(e) => (e.currentTarget.open ? void load() : undefined)}>
@@ -94,15 +124,19 @@ export function BlockedList({ core }: { core: CoreClient }) {
         <span>Blocked people</span>
         <span className="setting-status" data-testid="blocked-count">{contacts.length || undefined}</span>
       </summary>
-      <ul aria-label="Blocked people">
-        {contacts.map((c) => (
+      {ambiguous && <p id={warningId} className="muted small">The chat list cannot distinguish some people with the same name.</p>}
+      <ul aria-label="Blocked people" aria-describedby={ambiguous ? warningId : undefined}>
+        {rows.map(({ c, when }) => (
           <li key={c.account}>
-            <span>{c.name}</span>
+            <span className="device-name">
+              {c.name}
+              {when && <><br /><small className="muted">In chat list: {when}</small></>}
+            </span>
             <button
               type="button"
               className="link small"
               onClick={() => core.unblock(c.account).then(load)}
-              aria-label={`Unblock ${c.name}`}
+              aria-label={`Unblock ${c.name}${when ? `, in chat list: ${when}` : ''}`}
             >
               Unblock
             </button>

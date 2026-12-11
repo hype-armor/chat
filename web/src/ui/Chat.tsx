@@ -53,6 +53,7 @@ import { ReplyPreview, quoteMessage, typingLabel, useRemoteTyping, useSendTyping
 import type { ReplyPreview as ReplyQuote } from '../core/protocol'
 import { isIosDevice } from '../pwa'
 import { filterConversations, highlightTitle, normalizeSearch, searchUsername } from './conversationSearch'
+import { formatWhen } from './conversationTime'
 
 type Ready = Extract<AppView, { phase: 'ready' }>
 
@@ -269,7 +270,7 @@ export function Chat({
                   relayCalls={view.relayCalls}
                   callStats={view.callStats}
                 />
-                <BlockedList core={core} />
+                <BlockedList core={core} conversations={view.conversations} />
               </section>
               <section className="settings-group" aria-labelledby="settings-data">
                 <h3 id="settings-data">Devices &amp; data</h3>
@@ -503,14 +504,6 @@ function OngoingCall({
       </button>
     </p>
   )
-}
-
-/** Today: the time; otherwise the date. */
-function formatWhen(at: number): string {
-  const d = new Date(at)
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleDateString([], { month: 'short', day: 'numeric' })
 }
 
 function ConversationBrowser({
