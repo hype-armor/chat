@@ -53,6 +53,7 @@ import { ReplyPreview, quoteMessage, typingLabel, useRemoteTyping, useSendTyping
 import type { ReplyPreview as ReplyQuote } from '../core/protocol'
 import { isIosDevice } from '../pwa'
 import { filterConversations, highlightTitle, normalizeSearch, searchUsername } from './conversationSearch'
+import { formatWhen } from './conversationTime'
 
 type Ready = Extract<AppView, { phase: 'ready' }>
 
@@ -82,6 +83,13 @@ export function dayLabel(at: number, now: number): string {
   yesterday.setDate(yesterday.getDate() - 1)
   if (date.toDateString() === yesterday.toDateString()) return 'Yesterday'
   return date.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+/** Milliseconds until the next local midnight, never less than 1 second. */
+export function msUntilNextMidnight(now: Date): number {
+  const midnight = new Date(now)
+  midnight.setHours(24, 0, 0, 0)
+  return Math.max(1000, midnight.getTime() - now.getTime())
 }
 
 export function messageDateTime(at: number): string | undefined {
@@ -262,7 +270,7 @@ export function Chat({
                   relayCalls={view.relayCalls}
                   callStats={view.callStats}
                 />
-                <BlockedList core={core} />
+                <BlockedList core={core} conversations={view.conversations} />
               </section>
               <section className="settings-group" aria-labelledby="settings-data">
                 <h3 id="settings-data">Devices &amp; data</h3>
@@ -496,14 +504,6 @@ function OngoingCall({
       </button>
     </p>
   )
-}
-
-/** Today: the time; otherwise the date. */
-function formatWhen(at: number): string {
-  const d = new Date(at)
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleDateString([], { month: 'short', day: 'numeric' })
 }
 
 function ConversationBrowser({
@@ -1391,6 +1391,7 @@ function Conversation({
   const [detailsVersion, setDetailsVersion] = useState(0)
   const detailsHeadingId = useId()
   const recipientDescriptionId = useId()
+  const attachmentReplyNoteId = useId()
   const details = useRef<HTMLElement>(null)
   const detailsClose = useRef<HTMLButtonElement>(null)
   const detailsScrim = useRef<HTMLButtonElement>(null)
@@ -1663,7 +1664,8 @@ function Conversation({
     if (sendPaused || !draft.trim()) return
     setAttachError(undefined)
     composer.current?.focus({ preventScroll: true })
-    scrollToBottom()
+    // Keep the reading position while local acceptance is pending. A refusal adds
+    // no row, so only an accepted send may follow the transcript.
     if (await drafts.send(id)) scrollToBottom()
   }
 
@@ -1689,7 +1691,6 @@ function Conversation({
       const accepted = await drafts.sendCaption(id, caption, async (revision) => {
         const media = recorded ?? (await probeClip(file).catch(() => undefined))
         if (!drafts.isActive()) throw new Error('The account session changed.')
-        scrollToBottom()
         return core.sendFile(id, file, caption.text.trim(), media, revision, rejoinGeneration)
       })
       if (accepted) scrollToBottom()
@@ -1702,7 +1703,29 @@ function Conversation({
   }
 
   // Keep history work out of draft edits, but refresh day labels after midnight.
-  const today = new Date().toDateString()
+  const [today, setToday] = useState(() => new Date().toDateString())
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    function refresh() {
+      setToday(new Date().toDateString())
+      schedule()
+    }
+    function schedule() {
+      timer = setTimeout(refresh, msUntilNextMidnight(new Date()))
+    }
+    // A suspended page can wake past midnight without its timers running.
+    function onVisibility() {
+      if (document.visibilityState !== 'visible') return
+      clearTimeout(timer)
+      refresh()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
   const messageRows = useMemo(() => messageLayout(messages, Date.now()).map(({ message: m, day, first, last }) => (
             <Fragment key={m.id}>
               {day && <li role="separator" aria-label={day} className="day-separator small" data-scroll-key={`day:${m.id}`}>{day}</li>}
@@ -1990,6 +2013,11 @@ function Conversation({
           <span role="status" aria-live="polite">{typingLabel(typingNames)}</span>
           {typingError && <span role="alert">{typingError}</span>}
         </div>
+        {replyTo && !channel.channelParentId && !recording && !attaching && (
+          <p id={attachmentReplyNoteId} className="small muted attachment-reply-note">
+            Send or cancel this text reply to attach a file or share a location.
+          </p>
+        )}
         <div className="composer-row">
           <input
             ref={picker}
@@ -2009,6 +2037,8 @@ function Conversation({
             trigger={(locate) =>
               recording ? null : attaching ? (
                 <span className="small" role="status">Attaching…</span>
+              ) : replyTo ? (
+                <button type="button" className="icon" aria-label="Add attachment" aria-describedby={attachmentReplyNoteId} disabled>+</button>
               ) : (
                 <Menu
                   triggerLabel="Add attachment"

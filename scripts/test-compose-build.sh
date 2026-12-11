@@ -71,8 +71,23 @@ check_cargo_dockerfile() {
 
 check_cargo_dockerfile "$root/deploy/docker/server.Dockerfile" server chat-server
 check_cargo_dockerfile "$root/deploy/docker/web.Dockerfile" web chat-server
+check_cargo_dockerfile "$root/deploy/docker/web-irc.Dockerfile" web chat-server
 check_cargo_dockerfile "$root/deploy/docker/echo.Dockerfile" echo chat-echo
 check_cargo_dockerfile "$root/deploy/docker/bots.Dockerfile" bots chat-bot
+
+# The opt-in recipe differs only in its usage comments and Vite build arguments.
+awk '
+  /^# Web client \(PWA\) image[.]/ { sub(/^# Web/, "# Compose-only web") }
+  /^#   docker build -f deploy\/docker\/web[.]Dockerfile / { sub(/web[.]Dockerfile/, "web-irc.Dockerfile") }
+  $0 == "RUN pnpm --filter web build" {
+    print "ARG VITE_EXPERIMENTAL_RESTRICTED_CHANNELS=false"
+    print "ARG VITE_EXPERIMENTAL_GROUP_TOPICS=false"
+    builds++
+  }
+  { print }
+  END { if (builds != 1) exit 1 }
+' "$root/deploy/docker/web.Dockerfile" > "$sandbox/expected-irc.Dockerfile"
+diff -u "$sandbox/expected-irc.Dockerfile" "$root/deploy/docker/web-irc.Dockerfile"
 
 # The bot image must include only its native worker and offline coordinator
 # inputs. Runtime configuration and state remain mounted outside the image.
@@ -106,7 +121,7 @@ set -euo pipefail
 printf 'call\n' >> "$TEST_BUILD_LOG"
 [[ ${1:-} == compose ]] || { echo 'Expected docker compose' >&2; exit 90; }
 shift
-echo_profile= bots_profile= build= jobs= base_file= bots_file=
+echo_profile= bots_profile= build= jobs= base_file= bots_file= irc_file=
 services=()
 while (($#)); do
   case "$1" in
@@ -114,7 +129,8 @@ while (($#)); do
       (($# >= 2)) || exit 90
       case "$2" in
         deploy/compose/docker-compose.yml) [[ -z $base_file ]] || exit 90; base_file=1 ;;
-        deploy/compose/docker-compose.bots.yml) [[ -z $bots_file ]] || exit 90; bots_file=1 ;;
+        deploy/compose/docker-compose.bots.yml) [[ -n $base_file && -z $bots_file ]] || exit 90; bots_file=1 ;;
+        deploy/compose/docker-compose.irc.yml) [[ -n $base_file && -z $irc_file ]] || exit 90; irc_file=1 ;;
         *) echo "Unexpected Compose file: $2" >&2; exit 90 ;;
       esac
       shift 2 ;;
@@ -148,6 +164,11 @@ if [[ $service == bots ]]; then
 else
   [[ -z $bots_file && -z $bots_profile ]] || exit 90
 fi
+if [[ $service == web && ${CHAT_UPDATE_IRC:-false} == true ]]; then
+  [[ -n $irc_file ]] || exit 90
+else
+  [[ -z $irc_file ]] || exit 90
+fi
 # A parallel wrapper must fail, even if its log would otherwise look ordered.
 mkdir "$TEST_BUILD_LOCK" || { echo 'Overlapping Docker builds' >&2; exit 91; }
 trap 'rmdir -- "$TEST_BUILD_LOCK"' EXIT
@@ -164,7 +185,7 @@ chmod +x "$sandbox/bin/docker" "$sandbox/bin/nproc"
 reset_case() {
   : > "$TEST_BUILD_LOG"
   : > "$TEST_NPROC_LOG"
-  unset CARGO_BUILD_JOBS TEST_FAIL_SERVICE
+  unset CARGO_BUILD_JOBS TEST_FAIL_SERVICE CHAT_UPDATE_IRC
   export TEST_CPU_COUNT=1
 }
 
@@ -207,6 +228,24 @@ reset_case
 export TEST_CPU_COUNT=3
 run_wrapper bots || { cat "$sandbox/output.log" >&2; exit 1; }
 expect_log 3 bots
+
+# Only an explicitly opted-in web build loads the IRC overlay.
+for irc in false true; do
+  reset_case
+  export CHAT_UPDATE_IRC=$irc
+  run_wrapper server web bots || { cat "$sandbox/output.log" >&2; exit 1; }
+  expect_log 1 server web bots
+done
+for invalid in '' TRUE ' true' 1; do
+  reset_case
+  export CHAT_UPDATE_IRC=$invalid
+  if run_wrapper web; then
+    printf 'Invalid IRC switch was accepted: <%s>\n' "$invalid" >&2
+    exit 1
+  fi
+  grep -Fq 'CHAT_UPDATE_IRC must be true or false.' "$sandbox/output.log"
+  [[ ! -s "$TEST_BUILD_LOG" ]]
+done
 
 # Validate the complete service list before starting the first build.
 for invalid in '--pull' '-x' 'two services' '' 'server;echo'; do

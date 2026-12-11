@@ -184,6 +184,29 @@ for (const mime of ['image/svg+xml', 'image/tiff', 'application/pdf']) {
   })
 }
 
+for (const width of [390, 1280]) {
+  test(`video previews show their names before playback at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 })
+    await page.goto('/e2e/image-viewer-fixture.html?video-previews')
+    const cards = page.getByTestId('attachment')
+    await expect(cards).toHaveCount(3)
+    for (const name of ['First clip.webm', 'Second clip.webm', 'No poster.webm']) {
+      const play = page.getByRole('button', { name: `Play ${name}`, exact: true })
+      const card = cards.filter({ has: play })
+      await expect(play).toBeVisible()
+      if (name === 'No poster.webm') {
+        await expect(play.locator('img')).toHaveCount(0)
+        await expect(play).toContainText(name)
+      } else {
+        await expect(play.locator('img')).toHaveJSProperty('naturalWidth', 1)
+        await expect(card.getByText(name, { exact: true })).toBeVisible()
+      }
+    }
+    await expect(page.locator('video')).toHaveCount(0)
+    expect(await page.evaluate(() => (window as unknown as { imageFixture: ImageFixture }).imageFixture.requests())).toBe(0)
+  })
+}
+
 for (const mime of ['audio/ogg', 'video/mp4']) {
   test(`${mime} keeps its inline player without an image dialog`, async ({ page }) => {
     await page.goto(`/e2e/image-viewer-fixture.html?${new URLSearchParams({ mime, filename: 'Synthetic clip' })}`)

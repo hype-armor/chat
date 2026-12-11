@@ -2342,7 +2342,8 @@ export class Engine {
   }
 
   blockedContacts() {
-    return this.state.blocked.map((account) => ({ account, name: this.nameOf(account) }))
+    // A blocked contact can be a stranger. Do not fall back to a username (FR-ID-1a).
+    return this.state.blocked.map((account) => ({ account, name: this.state.names[account] || 'New contact' }))
   }
 
   /** Sends a report; the server sees only the messages included here. */

@@ -1,8 +1,48 @@
 import { expect, test } from './fixtures'
-import { fixtureAction, openFixture } from './interaction-fixture-support'
+import { fixtureAction, openFixture, replyToMessage } from './interaction-fixture-support'
 import { messages } from './support'
 
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts; this suite requires the in-memory UI fixture')
+
+for (const width of [390, 1280]) {
+  test(`attachment actions are unavailable during a text reply (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 })
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'geolocation', { configurable: true, value: {
+        getCurrentPosition() { document.documentElement.dataset.locationRequested = 'true' },
+      } })
+    })
+    await openFixture(page)
+    await page.getByTestId('attach-input').evaluate((input: HTMLInputElement) => {
+      input.click = () => { document.documentElement.dataset.pickerRequested = 'true' }
+    })
+    await fixtureAction(page, 'incoming', 'Reply target for attachment controls')
+    const target = messages(page).filter({ hasText: 'Reply target for attachment controls' })
+    await expect(target).toHaveCount(1)
+    await replyToMessage(page, target)
+
+    const add = page.getByRole('button', { name: 'Add attachment', exact: true })
+    const menu = page.getByRole('menu', { name: 'Add attachment', exact: true })
+    const reason = 'Send or cancel this text reply to attach a file or share a location.'
+    const reasonText = page.getByText(reason, { exact: true })
+    await expect(add).toBeDisabled()
+    await expect(reasonText).toBeVisible()
+    await expect(add).toHaveAccessibleDescription(reason)
+    await expect(menu).toHaveCount(0)
+    await expect(page.locator('html[data-picker-requested], html[data-location-requested]')).toHaveCount(0)
+
+    await page.getByRole('button', { name: 'Cancel reply', exact: true }).click()
+    await expect(reasonText).toHaveCount(0)
+    await expect(add).toBeEnabled()
+    await add.press('ArrowDown')
+    await menu.getByRole('menuitem', { name: 'Photo or file', exact: true }).press('Enter')
+    await expect(page.locator('html')).toHaveAttribute('data-picker-requested', 'true')
+    await add.click()
+    await menu.getByRole('menuitem', { name: 'Location', exact: true }).click()
+    await expect(page.locator('html')).toHaveAttribute('data-location-requested', 'true')
+    await expect(page.getByRole('status').filter({ hasText: 'Finding location…' })).toBeVisible()
+  })
+}
 
 for (const width of [320, 390, 1280]) {
   test(`chat navigation moves focus without opening the composer keyboard (${width}px)`, async ({ page }) => {
@@ -157,6 +197,8 @@ for (const width of [320, 390, 1280]) {
     const download = card.getByRole('button', { name: 'Download', exact: true })
     await download.click()
     await expect(card.getByRole('alert')).toContainText('Fixture attachment is temporarily unavailable')
+    // The refused range reported 50% before it failed; no request is active now.
+    await expect(card.getByTestId('transfer-progress')).toHaveCount(0)
     await expect(download).toBeEnabled()
     await fixtureAction(page, 'failAttachment', 0)
     const downloaded = page.waitForEvent('download')
@@ -287,3 +329,28 @@ for (const width of [320, 1280]) {
     expect(errors).toEqual([])
   })
 }
+
+test('an open conversation moves its day separator past local midnight', async ({ page }) => {
+  // A controlled clock: the transcript must refresh its own day labels.
+  await page.clock.install({ time: new Date(2026, 7, 15, 23, 59, 30) })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  await input.fill('Sent just before midnight')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages(page).last()).toContainText('Sent just before midnight')
+  await expect(page.getByRole('separator', { name: 'Today', exact: true })).toHaveCount(1)
+
+  // One minute later the same message belongs to yesterday. Nothing is typed.
+  await page.clock.runFor(60_000)
+  await expect(page.getByRole('separator', { name: 'Yesterday', exact: true })).toHaveCount(1)
+  await expect(page.getByRole('separator', { name: 'Today', exact: true })).toHaveCount(0)
+
+  // A second midnight gives the message its own date, and the composer keeps its text.
+  await input.fill('Kept across midnight')
+  await expect(input).toHaveValue('Kept across midnight')
+  await page.clock.runFor(24 * 3_600_000)
+  const sent = new Date(new Date(2026, 7, 15, 23, 59, 30).getTime())
+  const ownDate = sent.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })
+  await expect(page.getByRole('separator', { name: ownDate, exact: true })).toHaveCount(1)
+  await expect(input).toHaveValue('Kept across midnight')
+})

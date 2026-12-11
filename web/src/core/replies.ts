@@ -7,7 +7,11 @@ export const validContentHash = (hash: string | undefined): hash is string => !!
 export const hashHex = (bytes: Uint8Array | undefined): string | undefined => bytes?.length === 32 ? toHex(bytes) : undefined
 
 type ReplyOriginal = Pick<ChatMessage, 'id' | 'from' | 'kind' | 'text' | 'location' | 'live'> & {
-  file?: unknown
+  /**
+   * Only the fields a quote label needs: the stored file keeps its thumbnail as a
+   * base64 string, so it is not a FileInfo. The worker never fetches an attachment.
+   */
+  file?: { mime: string; name: string; voiceNote?: boolean }
   contentHash?: string
 }
 
@@ -31,7 +35,8 @@ export function replyPreview(
   if (!validReplyId(messageId) || !target || !validContentHash(replyToHash) || target.contentHash !== replyToHash) {
     return { messageId, text: 'Message unavailable', unavailable: true }
   }
-  const text = target.text || (target.file ? 'Attachment' : target.live ? 'Live location' : target.location ? 'Location' : 'Message')
+  // A voice note is a file, but the player names it "Voice note" (Attachment.tsx).
+  const text = target.text || (target.file?.voiceNote ? 'Voice note' : target.file ? 'Attachment' : target.live ? 'Live location' : target.location ? 'Location' : 'Message')
   return {
     messageId,
     from: target.from,

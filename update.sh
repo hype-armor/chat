@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pull and rebuild changed server and web inputs before restarting.
 # This updater builds and starts the app stack, not development test bots.
+# Set CHAT_UPDATE_IRC=true to opt in to group topics and restricted channels.
 # First run establishes a baseline. --force rebuilds the app images.
 # --dry-run inspects the current checkout without pulling or deploying.
 # --build-only pulls and builds but does not stop or start services.
@@ -8,7 +9,7 @@
 set -euo pipefail
 
 fingerprints() {
-  python3 - "$script" <<'PY'
+  python3 - "$script" "$@" <<'PY'
 import hashlib
 import json
 import os
@@ -16,8 +17,7 @@ import stat
 import subprocess
 import sys
 
-compose = ['docker', 'compose', '--env-file', '.env', '-f', 'deploy/compose/docker-compose.yml']
-config = json.loads(subprocess.check_output(compose + ['config', '--format', 'json']))
+config = json.loads(subprocess.check_output(sys.argv[2:] + ['config', '--format', 'json']))
 services = ['server', 'web']
 hashes = {name: hashlib.sha256(b'chat-update-inputs-v1\0') for name in services}
 
@@ -41,9 +41,11 @@ def affected(path):
         return ['server']
     if path == 'deploy/docker/echo.Dockerfile':
         return []
-    if path in ('deploy/docker/web.Dockerfile', 'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'):
+    # Both web recipes copy LICENSE into the static directory.
+    if path in ('LICENSE', 'deploy/docker/web.Dockerfile', 'deploy/docker/web-irc.Dockerfile',
+                'deploy/docker/nginx.conf.template', 'deploy/docker/security-headers.inc.template'):
         return ['web']
-    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE', 'LICENSE.md') or path.startswith('scripts/test-'):
+    if path.startswith(('docs/', '.github/', 'deploy/helm/', 'deploy/k3s/', 'deploy/compose/')) or path in ('README.md', 'CLAUDE.md', 'AGENTS.md', 'LICENSE.md') or path.startswith('scripts/test-'):
         return []  # Compose applies runtime configuration below; these are not compiled.
     return services
 
@@ -115,12 +117,20 @@ main() {
   local script
   script=$(realpath -- "${BASH_SOURCE[0]}")
   cd -- "$(dirname -- "$script")"
+  local irc=${CHAT_UPDATE_IRC-false}
+  case "$irc" in
+    true|false) ;;
+    *) printf 'CHAT_UPDATE_IRC must be true or false.\n' >&2; return 2 ;;
+  esac
   local state
   state=$(git rev-parse --git-path chat-update)
   # Do not let the shell or .env enable development profiles. HTTPS, if it
   # was running, is selected explicitly below.
   export COMPOSE_PROFILES=
   local -a compose=(docker compose --env-file .env -f deploy/compose/docker-compose.yml)
+  if [[ $irc == true ]]; then
+    compose+=(-f deploy/compose/docker-compose.irc.yml)
+  fi
   if [[ $dry_run == false ]]; then
     mkdir -p -- "$state"
     if [[ -n ${CHAT_UPDATE_LOCK_FD:-} ]]; then
@@ -169,12 +179,12 @@ PY
 
   local plan service digest image bind_digest previous previous_image previous_bind current
   local -a builds=() recreate=()
-  plan=$(fingerprints)
+  plan=$(fingerprints "${compose[@]}")
   while IFS=$'\t' read -r service digest image bind_digest; do
-    previous= previous_image= previous_bind=
+    previous='' previous_image='' previous_bind=''
     if [[ -f "$state/$service" ]]; then
       if ! read -r previous previous_image previous_bind < "$state/$service"; then
-        previous= previous_image= previous_bind=
+        previous='' previous_image='' previous_bind=''
       fi
     fi
     current=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || current=
@@ -193,12 +203,13 @@ PY
 
   # Never call the wrapper with an empty list: its default builds all images.
   if ((${#builds[@]})); then
-    sudo env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" ./scripts/compose-build.sh "${builds[@]}"
+    sudo env CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}" CHAT_UPDATE_IRC="$irc" \
+      ./scripts/compose-build.sh "${builds[@]}"
   else
     printf 'No image builds needed.\n'
   fi
   # Detect source/config edits during a long build before changing containers.
-  if [[ $(fingerprints) != "$plan" ]]; then
+  if [[ $(fingerprints "${compose[@]}") != "$plan" ]]; then
     printf 'Build inputs changed during the update. Run update.sh again.\n' >&2
     return 1
   fi

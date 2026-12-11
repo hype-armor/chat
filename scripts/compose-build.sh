@@ -2,9 +2,16 @@
 # Build images one at a time. Give each Cargo build the host's CPU budget.
 # Usage: scripts/compose-build.sh [service ...] (defaults: server web echo-invite echo)
 # Override with a positive CARGO_BUILD_JOBS value when a smaller budget is needed.
+# Set CHAT_UPDATE_IRC=true to opt in to group topics and restricted channels for web.
 # This command builds images only. It does not restart containers.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+irc=${CHAT_UPDATE_IRC-false}
+case "$irc" in
+  true|false) ;;
+  *) printf 'CHAT_UPDATE_IRC must be true or false.\n' >&2; exit 2 ;;
+esac
 
 jobs="${CARGO_BUILD_JOBS:-}"
 if [[ -z "$jobs" ]]; then
@@ -30,11 +37,13 @@ done
 
 for service in "$@"; do
   printf 'Building %s with %s Cargo job(s); image builds are sequential.\n' "$service" "$jobs"
-  if [[ "$service" == bots ]]; then
-    docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.bots.yml \
-      --profile echo --profile bots build --build-arg "CARGO_BUILD_JOBS=$jobs" "$service"
-  else
-    docker compose -f deploy/compose/docker-compose.yml --profile echo build \
-      --build-arg "CARGO_BUILD_JOBS=$jobs" "$service"
+  compose=(docker compose -f deploy/compose/docker-compose.yml)
+  profiles=(--profile echo)
+  if [[ $service == web && $irc == true ]]; then
+    compose+=(-f deploy/compose/docker-compose.irc.yml)
+  elif [[ $service == bots ]]; then
+    compose+=(-f deploy/compose/docker-compose.bots.yml)
+    profiles+=(--profile bots)
   fi
+  "${compose[@]}" "${profiles[@]}" build --build-arg "CARGO_BUILD_JOBS=$jobs" "$service"
 done

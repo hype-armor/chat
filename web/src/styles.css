@@ -663,6 +663,13 @@ form {
   gap: 0;
 }
 
+.composer > .attachment-reply-note {
+  width: 100%;
+  max-width: 54rem;
+  margin: 0 auto 0.25rem;
+  padding-inline: 1rem;
+}
+
 .composer-row {
   display: flex;
   align-items: center;
@@ -1100,6 +1107,12 @@ button.link.danger {
 
 .attachment .photo:disabled {
   cursor: default;
+}
+
+.attachment .video-preview-name {
+  display: block;
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 
 .attachment img,

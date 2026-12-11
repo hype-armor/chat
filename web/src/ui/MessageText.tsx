@@ -31,6 +31,8 @@ function inline(tokens: Token[], key: string): ReactNode[] {
       case 'em': return <em key={tokenKey}>{inline(childTokens(token), tokenKey)}</em>
       case 'del': return <del key={tokenKey}>{inline(childTokens(token), tokenKey)}</del>
       case 'codespan': return <code key={tokenKey}>{token.text}</code>
+      // Marked moves task checkboxes into paragraph tokens when a list is loose.
+      case 'checkbox': return <input key={tokenKey} type="checkbox" checked={(token as Tokens.Checkbox).checked} disabled readOnly />
       case 'br': return <br key={tokenKey} />
       case 'link':
         // Markdown links receive the same scheme and credential checks as bare URLs.

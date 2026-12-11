@@ -1,0 +1,8 @@
+# Opt-in development override. Use only with docker-compose.yml.
+services:
+  web:
+    build:
+      dockerfile: deploy/docker/web-irc.Dockerfile
+      args:
+        VITE_EXPERIMENTAL_RESTRICTED_CHANNELS: "true"
+        VITE_EXPERIMENTAL_GROUP_TOPICS: "true"

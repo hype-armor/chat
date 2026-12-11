@@ -1,5 +1,5 @@
 import { expect, test, type Page } from './fixtures'
-import { fixtureAction, openFixture } from './interaction-fixture-support'
+import { fixtureAction, fixturePending, openFixture } from './interaction-fixture-support'
 
 // These cases test UI state only. They use no server, database, or location service.
 test.skip(!process.env.E2E_UI_FIXTURES, 'use playwright.fixtures.config.ts with the in-memory UI fixture')
@@ -75,6 +75,48 @@ for (const width of [390, 1280]) {
     await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
   })
 }
+
+test('attachment sends keep the reading position until local acceptance', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const original = await readHistory(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const caption = 'Caption for the synthetic attachment'
+  const attach = () => page.getByTestId('attach-input').setInputFiles({
+    name: 'fixture.txt', mimeType: 'text/plain', buffer: Buffer.from('Synthetic attachment'),
+  })
+  const sending = () => fixturePending(page, 'send')
+  const rows = page.getByTestId('message')
+
+  await input.fill(caption)
+  await fixtureAction(page, 'holdNextSend')
+  await attach()
+  await expect.poll(sending).toBe(true)
+  await expect(rows).toHaveCount(60)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'incoming', 'Arrived while the attachment was pending')
+  await expect(rows).toHaveCount(61)
+  const chevron = page.locator('.issue132-scroll-bottom')
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue(caption)
+  await expect(rows).toHaveCount(61)
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'holdNextSend')
+  await attach()
+  await expect.poll(sending).toBe(true)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+  await fixtureAction(page, 'acceptSend')
+  // The fixture represents the accepted file with its caption in a message row.
+  await expect(rows).toHaveCount(62)
+  await expect(rows.last()).toContainText(caption)
+  await expect(input).toHaveValue('')
+  await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+})
 
 test('direct details and menu retain recipient context as locality changes', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
@@ -153,4 +195,63 @@ test('opening a conversation does not request location or invent an unavailable 
   await expect(header.getByRole('heading', { name: 'Bob', exact: true })).toBeVisible()
   await expect(header).not.toContainText(/latitude|longitude|city unavailable/i)
   expect(await page.evaluate(() => (window as unknown as { issue132LocationRequests: number }).issue132LocationRequests)).toBe(0)
+})
+
+test('keeps the reading position while a send is pending and after a refusal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const readsAt = async () => {
+    await fixtureAction(page, 'seed', 60)
+    await expect(page.getByTestId('message')).toHaveCount(60)
+    await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+    await viewport(page).evaluate((el) => {
+      const message = el.querySelectorAll('[data-testid="message"]')[20]
+      el.scrollTop += message.getBoundingClientRect().top - el.getBoundingClientRect().top - 18
+    })
+    await expect(page.getByRole('button', { name: 'Scroll to bottom', exact: true })).toBeVisible()
+    return position(page)
+  }
+  const original = await readsAt()
+
+  await input.fill('A send the fixture will refuse')
+  await fixtureAction(page, 'holdNextSend')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => fixturePending(page, 'send')).toBe(true)
+  // Pending: the transcript must not jump to the bottom.
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue('A send the fixture will refuse')
+  await expect(page.getByTestId('message')).toHaveCount(60)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  // An accepted send still follows the new row.
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page.getByTestId('message')).toHaveCount(61)
+  await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+})
+
+test('keeps the new-message marker when a send is refused while a message arrives', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const original = await readHistory(page)
+  const chevron = page.locator('.issue132-scroll-bottom')
+
+  await input.fill('A send the fixture will refuse')
+  await fixtureAction(page, 'holdNextSend')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => fixturePending(page, 'send')).toBe(true)
+  await fixtureAction(page, 'incoming', 'Arrived while the send was pending')
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue('A send the fixture will refuse')
+  // The refusal adds no row and must not clear the marker or move the reader.
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
 })

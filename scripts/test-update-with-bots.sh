@@ -10,14 +10,25 @@ fixture_two="$sandbox/repo-two"
 common_git="$sandbox/common-git"
 flock_bin=$(command -v flock)
 mkdir -p "$fixture/scripts" "$fixture/deploy/compose" "$fixture/mock-bin" "$fixture/.git"
-cp "$root/update-with-bots.sh" "$fixture/update-with-bots.sh"
-chmod +x "$fixture/update-with-bots.sh"
+cp "$root/update-with-bots.sh" "$root/update.sh" "$fixture/"
+chmod +x "$fixture/update-with-bots.sh" "$fixture/update.sh"
 : >"$fixture/deploy/compose/docker-compose.yml"
 : >"$fixture/deploy/compose/docker-compose.bots.yml"
+: >"$fixture/deploy/compose/docker-compose.irc.yml"
+unset CHAT_UPDATE_IRC
 cat >"$fixture/scripts/compose-build.sh" <<'EOF'
 #!/usr/bin/env bash
+set -eu
 printf 'build %s\n' "$@" >>"$MOCK_LOG"
 printf 'build-environment %s\n' "${COMPOSE_PROJECT_NAME:-unset}" >>"$MOCK_LOG"
+for service in "$@"; do
+  if [[ $service == web ]]; then
+    printf 'sha256:fixture-web-%s\n' "$CHAT_UPDATE_IRC" > .git/mock-web-image
+  fi
+done
+if [[ -f .git/change-license-during-build ]]; then
+  printf 'license changed during build\n' >> LICENSE
+fi
 EOF
 chmod +x "$fixture/scripts/compose-build.sh"
 
@@ -49,14 +60,21 @@ cat >"$fixture/mock-bin/docker" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 printf 'docker %s\n' "$*" >>"$MOCK_LOG"
-if [[ $1 == image && $2 == inspect ]]; then printf 'sha256:fixture-image\n'; exit 0; fi
+if [[ $1 == image && $2 == inspect ]]; then
+  if [[ ${*: -1} == chat-web && -f .git/mock-web-image ]]; then
+    cat .git/mock-web-image
+  else
+    printf 'sha256:fixture-image\n'
+  fi
+  exit 0
+fi
 if [[ $1 == buildx ]]; then exit 8; fi
 if [[ $1 != compose ]]; then exit 8; fi
 shift
 if [[ " $* " == *" config --format json "* ]]; then
-  cat <<'JSON'
-{"name":"chat","services":{"server":{"build":{"context":"."}},"web":{"build":{"context":"."}},"echo":{"build":{"context":"."}},"bots":{"build":{"context":"."}}}}
-JSON
+  web=deploy/docker/web.Dockerfile
+  if [[ " $* " == *' -f deploy/compose/docker-compose.irc.yml '* ]]; then web=deploy/docker/web-irc.Dockerfile; fi
+  printf '{"name":"chat","services":{"server":{"build":{"context":"."}},"web":{"build":{"context":".","dockerfile":"%s"}},"echo":{"build":{"context":"."}},"bots":{"build":{"context":"."}}}}\n' "$web"
   exit 0
 fi
 if [[ " $* " == *" ps -q bots "* ]]; then
@@ -101,7 +119,7 @@ run_locked_second() { MOCK_COMMON_DIR="$common_git" MOCK_REAL_FLOCK=1 run_at "$f
 assert() { "$@" || { printf 'assertion failed: %s\n' "$*" >&2; exit 1; }; }
 assert_not() { if "$@"; then printf 'unexpected success: %s\n' "$*" >&2; exit 1; fi; }
 reset() {
-  rm -f "$fixture/log"
+  rm -f "$fixture/log" "$fixture/.git/mock-web-image"
   rm -rf "$fixture/bot-config" "$fixture/chat-bot-state" "$fixture/.git"/chat-update* "$common_git"
 }
 
@@ -124,6 +142,12 @@ huge=$(printf '9%.0s' {1..400})
 assert_not run "$fixture/update-with-bots.sh" --bot-count "$huge" 2>"$sandbox/invalid.err"
 assert grep -q -- '--bot-count must be an integer' "$sandbox/invalid.err"
 assert test ! -e "$fixture/log"
+for invalid in '' TRUE ' true'; do
+  CHAT_UPDATE_IRC=$invalid assert_not run "$fixture/update-with-bots.sh" 2>"$sandbox/invalid.err"
+  assert grep -Fq 'CHAT_UPDATE_IRC must be true or false.' "$sandbox/invalid.err"
+  assert test ! -e "$fixture/log"
+  assert test ! -e "$fixture/bot-config"
+done
 
 # Dry run can inspect Compose but must not pull, write, build, or start.
 reset
@@ -187,6 +211,52 @@ assert grep -q '^CHAT_BOT_MESSAGES_PER_MINUTE=20$' "$fixture/bot-config/bots.env
 : >"$fixture/log"
 run "$fixture/update-with-bots.sh" >"$sandbox/reuse.out"
 assert_not grep -q '^build ' "$fixture/log"
+
+# Both updaters use the same web build mode and image tag. A switch in one
+# updater must not make the other reuse an image built in the wrong mode.
+CHAT_UPDATE_IRC=true run "$fixture/update.sh" >"$sandbox/irc-app.out"
+assert grep -Fxq 'sha256:fixture-web-true' "$fixture/.git/mock-web-image"
+: >"$fixture/log"
+CHAT_UPDATE_IRC=true run "$fixture/update-with-bots.sh" >"$sandbox/irc-bots.out"
+assert test "$(grep '^build ' "$fixture/log")" = 'build web'
+assert grep -q 'docker-compose.bots.yml -f deploy/compose/docker-compose.irc.yml' "$fixture/log"
+assert grep -Fxq 'sha256:fixture-web-true' "$fixture/.git/mock-web-image"
+: >"$fixture/log"
+CHAT_UPDATE_IRC=true run "$fixture/update-with-bots.sh" >"$sandbox/irc-bots-reuse.out"
+assert_not grep -q '^build ' "$fixture/log"
+: >"$fixture/log"
+CHAT_UPDATE_IRC=false run "$fixture/update-with-bots.sh" >"$sandbox/irc-off.out"
+assert test "$(grep '^build ' "$fixture/log")" = 'build web'
+assert_not grep -q 'docker-compose.irc.yml' "$fixture/log"
+assert grep -Fxq 'sha256:fixture-web-false' "$fixture/.git/mock-web-image"
+: >"$fixture/log"
+CHAT_UPDATE_IRC=true run "$fixture/update.sh" >"$sandbox/irc-app-restore.out"
+assert test "$(grep '^build ' "$fixture/log")" = 'build web'
+assert grep -Fxq 'sha256:fixture-web-true' "$fixture/.git/mock-web-image"
+
+# Both web recipes copy LICENSE. Rebuild only web on a license-only edit.
+# On drift, retain the pre-build bot stop, but do not start or replace services
+# or advance the saved fingerprint.
+for irc in false true; do
+  reset
+  printf 'fixture license\n' > "$fixture/LICENSE"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE run "$fixture/update-with-bots.sh" >"$sandbox/license-baseline.out"
+  printf 'updated fixture license\n' > "$fixture/LICENSE"
+  : >"$fixture/log"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE run "$fixture/update-with-bots.sh" >"$sandbox/license-edit.out"
+  assert test "$(grep '^build ' "$fixture/log")" = 'build web'
+  cp "$fixture/.git/chat-update-with-bots/web" "$sandbox/license-fingerprint"
+  : >"$fixture/log"
+  touch "$fixture/.git/change-license-during-build"
+  CHAT_UPDATE_IRC=$irc MOCK_TRACKED_FILES=LICENSE MOCK_BOTS_RUNNING=1 \
+    assert_not run "$fixture/update-with-bots.sh" --force >"$sandbox/license-drift.out" 2>"$sandbox/license-drift.err"
+  assert grep -Fq 'Build inputs changed' "$sandbox/license-drift.err"
+  assert awk '/^docker .* stop bots$/ {stop=NR; stops++} /^build / && !build {build=NR}
+    END {exit !(stops == 1 && build > stop)}' "$fixture/log"
+  assert_not grep -Eq '^docker .* (up|down|start|restart)( |$)' "$fixture/log"
+  assert cmp -s "$fixture/.git/chat-update-with-bots/web" "$sandbox/license-fingerprint"
+  rm "$fixture/.git/change-license-during-build"
+done
 
 # Never create replacement identities when encrypted state exists without configuration.
 reset
