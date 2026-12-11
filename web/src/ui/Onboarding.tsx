@@ -7,6 +7,14 @@ function inviteFromLink(): string {
   return new URLSearchParams(location.hash.slice(1)).get('invite') ?? ''
 }
 
+/** The sign-up format. Outer spaces are ignored, as the worker and the server do. */
+export const SIGNUP_USERNAME_PATTERN = '\\s*[A-Za-z][A-Za-z0-9_]{2,19}\\.[0-9]{2,4}\\s*'
+
+/** The value the sign-up form sends: outer spaces are not part of a username. */
+export function signUpUsername(value: string): string {
+  return value.trim()
+}
+
 /** Suggests a username from a display name: `alex.27`. */
 export function suggestUsername(name: string): string {
   const base = name
@@ -51,7 +59,7 @@ export function Onboarding({ core, notice, linkSetupError, linkOutcomeUnknown }:
     setLinkCancelled(false)
     setError(undefined)
     try {
-      await core.signUp(username, name.trim(), invite)
+      await core.signUp(signUpUsername(username), name.trim(), invite)
       history.replaceState(null, '', location.pathname)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
@@ -120,7 +128,7 @@ export function Onboarding({ core, notice, linkSetupError, linkOutcomeUnknown }:
                 }}
                 required
                 placeholder="alex.27"
-                pattern="[A-Za-z][A-Za-z0-9_]{2,19}\.[0-9]{2,4}"
+                pattern={SIGNUP_USERNAME_PATTERN}
                 title="A name of 3-20 letters, digits or _, then a dot and 2-4 digits, like alex.27"
                 autoComplete="username"
                 autoCapitalize="none"
