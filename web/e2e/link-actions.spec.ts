@@ -383,6 +383,60 @@ test('long errors fit a reduced visual viewport with keyboard-sized height and n
   expect(await menu.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
 })
 
+test('overlapping copy attempts show one outcome and keep a retry after a refusal', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'share', { configurable: true, value: undefined })
+    type Pending = { resolve: () => void; reject: (error: Error) => void }
+    const writes: Pending[] = []
+    ;(window as unknown as { clipboardWrites: Pending[] }).clipboardWrites = writes
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: () => new Promise<void>((resolve, reject) => { writes.push({ resolve, reject }) }),
+      },
+    })
+  })
+  await openFixture(page)
+  await fixtureAction(page, 'incoming', url)
+  const link = messages(page).last().getByRole('link', { name: url, exact: true })
+  const menu = page.getByRole('menu', { name: 'Link actions', exact: true })
+  const writes = () => page.evaluate(() => (window as unknown as { clipboardWrites: unknown[] }).clipboardWrites.length)
+  const settle = (index: number, outcome: 'resolve' | 'reject') => page.evaluate(({ index, outcome }) => {
+    const write = (window as unknown as { clipboardWrites: { resolve: () => void; reject: (error: Error) => void }[] }).clipboardWrites[index]
+    if (outcome === 'resolve') write.resolve()
+    else write.reject(new Error('Clipboard refused by fixture'))
+  }, { index, outcome })
+  await settleLinkLayout(link)
+  expect(await contextMenu(link, 100, 100)).toBe(true)
+  await expect(menu).toBeVisible()
+  const copy = menu.getByRole('menuitem', { name: 'Copy link', exact: true })
+
+  // Two writes overlap. The older one is refused first, then the newest succeeds.
+  // Both orders of completion run in the unit test; this case proves the wiring.
+  await copy.press('Enter')
+  await copy.press('Enter')
+  await expect.poll(writes).toBe(2)
+  await settle(0, 'reject')
+  await settle(1, 'resolve')
+  // The older refusal settles first, so its update commits before the newest one.
+  // This waits for the newest attempt's own commit, then checks for leftover
+  // feedback from the stale attempt.
+  await expect(menu.getByRole('status')).toHaveText('Link copied')
+  await expect(menu.getByRole('alert')).toHaveCount(0)
+
+  // A refusal stays visible and leaves Copy link available for a retry.
+  await copy.press('Enter')
+  await expect.poll(writes).toBe(3)
+  await settle(2, 'reject')
+  await expect(menu.getByRole('alert')).toContainText('Clipboard refused by fixture')
+  await expect(menu.getByRole('status')).toHaveCount(0)
+  await copy.press('Enter')
+  await expect.poll(writes).toBe(4)
+  await settle(3, 'resolve')
+  await expect(menu.getByRole('status')).toHaveText('Link copied')
+  await expect(menu.getByRole('alert')).toHaveCount(0)
+})
+
 test('native Share cancellation produces no error', async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'share', {

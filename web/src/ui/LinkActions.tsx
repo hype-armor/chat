@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { createLatestAttempt, runLatestAttempt, type LinkActionOutcome } from './latestAttempt'
 import './linkActions.css'
 
 const LONG_PRESS_MS = 550
@@ -12,6 +13,8 @@ export function LinkActions({ text, href }: { text: ReactNode; href: string }) {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const touch = useRef<{ id: number; x: number; y: number; phase: 'pending' | 'open' | 'cancelled' } | undefined>(undefined)
   const suppressClick = useRef(false)
+  // Overlapping copy/share attempts must not show contradictory feedback.
+  const attempts = useRef(createLatestAttempt())
   const [tracking, setTracking] = useState(false)
   const [position, setPosition] = useState<{ x: number; y: number }>()
   const [placed, setPlaced] = useState(false)
@@ -131,20 +134,22 @@ export function LinkActions({ text, href }: { text: ReactNode; href: string }) {
     if (position && placed) menu.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus({ preventScroll: true })
   }, [position, placed])
 
-  const act = async (share: boolean) => {
+  const act = (share: boolean) => {
     setError('')
     setStatus('')
-    try {
-      if (share) await navigator.share({ url: href })
-      else {
-        if (!navigator.clipboard) throw new Error('Clipboard is unavailable. Select the link to copy it.')
-        await navigator.clipboard.writeText(href)
-        setStatus('Link copied')
-      }
-    } catch (e) {
-      if (e instanceof Error && e.name === 'AbortError') return
-      setError(e instanceof Error ? e.message : 'The action failed')
+    const show = (outcome: LinkActionOutcome) => {
+      setStatus(outcome.status)
+      setError(outcome.error)
     }
+    void runLatestAttempt(attempts.current, async () => {
+      if (share) {
+        await navigator.share({ url: href })
+        return { status: '', error: '' }
+      }
+      if (!navigator.clipboard) throw new Error('Clipboard is unavailable. Select the link to copy it.')
+      await navigator.clipboard.writeText(href)
+      return { status: 'Link copied', error: '' }
+    }, show)
   }
 
   return <span className="message-link">
@@ -240,8 +245,8 @@ export function LinkActions({ text, href }: { text: ReactNode; href: string }) {
       }}
     >
       <a role="menuitem" tabIndex={-1} href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" onClick={() => close(true)}>Open</a>
-      <button type="button" role="menuitem" tabIndex={-1} onClick={() => void act(false)}>Copy link</button>
-      {typeof navigator.share === 'function' && <button type="button" role="menuitem" tabIndex={-1} onClick={() => void act(true)}>Share</button>}
+      <button type="button" role="menuitem" tabIndex={-1} onClick={() => act(false)}>Copy link</button>
+      {typeof navigator.share === 'function' && <button type="button" role="menuitem" tabIndex={-1} onClick={() => act(true)}>Share</button>}
       {status && <span role="status">{status}</span>}
       {error && <span role="alert">{error}</span>}
     </div>, document.body)}
