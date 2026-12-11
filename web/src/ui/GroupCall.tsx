@@ -85,6 +85,11 @@ export function GroupCallScreen({ calls }: { calls: GroupCallController }) {
             Poor connection
           </span>
         )}
+        {call.notice && (
+          <span className="small error" role="alert">
+            {call.notice}
+          </span>
+        )}
       </div>
       {call.phase === 'active' && (
         <div className="call-grid">
@@ -135,7 +140,7 @@ export function GroupCallScreen({ calls }: { calls: GroupCallController }) {
                 <span aria-hidden="true">🖥</span>
               </button>
             )}
-            {!call.cameraOff && (
+            {!call.cameraOff && (call.cameras ?? 0) > 1 && (
               <Menu
                 triggerLabel="More call options"
                 triggerContent={<span aria-hidden="true">⋯</span>}

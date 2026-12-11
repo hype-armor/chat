@@ -40,6 +40,10 @@ export type GroupCallState = {
   /** LiveKit's rating of this device's connection (FR-CALL-8). */
   quality?: 'good' | 'poor'
   sharing?: boolean
+  /** Video inputs on this device; switching needs two, as in a 1:1 call. */
+  cameras?: number
+  /** One line for the call screen, such as a switch that had no other camera. */
+  notice?: string
 }
 
 function randomCallId(): string {
@@ -95,6 +99,10 @@ export class GroupCallController {
   private disposed = false
   private authBlocked = false
   private actions = new Map<string, object>()
+  /** Orders overlapping camera counts so an older result cannot win. */
+  private cameraCounts = 0
+  /** devicechange handler for this call. */
+  private deviceChange?: () => void
   private tracks = new Set<LocalTrack>()
   /** Another call (1:1) is running here. */
   otherBusy: () => boolean = () => false
@@ -231,7 +239,13 @@ export class GroupCallController {
         const tracks = await lk.createLocalTracks({ video: true, audio: false })
         if (!await this.publish(tracks, room, generation)) return
       }
-      if (this.live(generation, room)) this.set({ ...this.state!, cameraOff })
+      if (!this.live(generation, room)) return
+      this.set({ ...this.state!, cameraOff, notice: undefined })
+      if (!cameraOff) {
+        // A voice call can turn its camera on later, so watch the list from here too.
+        this.watchCameras()
+        void this.countCameras()
+      }
     })
   }
 
@@ -239,12 +253,54 @@ export class GroupCallController {
   async switchCamera() {
     await this.action('camera', async (room, _lk, generation) => {
       if (this.state?.cameraOff) return
-      const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput')
-      if (!this.live(generation, room) || cameras.length < 2) return
+      // This attempt owns the camera count until it finishes, as countCameras() does.
+      const ticket = ++this.cameraCounts
+      const devices = await this.enumerateCameras()
+      // A failed enumeration is not proof that another camera is gone.
+      if (!devices || !this.live(generation, room)) return
+      const cameras = devices.filter((d) => d.deviceId)
+      const counted = (state: GroupCallState) => ticket === this.cameraCounts ? cameras.length : state.cameras
+      if (cameras.length < 2) {
+        // The other camera left between enumeration and the tap, or there was only one.
+        const state = this.state!
+        this.set({ ...state, cameras: counted(state), notice: 'No other camera is available right now' })
+        return
+      }
       const current = room.getActiveDevice('videoinput')
       const at = cameras.findIndex((d) => d.deviceId === current)
       await room.switchActiveDevice('videoinput', cameras[(at + 1) % cameras.length].deviceId)
+      if (!this.live(generation, room)) return
+      const state = this.state!
+      this.set({ ...state, cameras: counted(state), notice: undefined })
     })
+  }
+
+  /** Video inputs, or undefined when the browser refuses to list them. */
+  private async enumerateCameras(): Promise<MediaDeviceInfo[] | undefined> {
+    try {
+      const devices = await navigator.mediaDevices?.enumerateDevices() ?? []
+      return devices.filter((d) => d.kind === 'videoinput')
+    } catch {
+      return undefined
+    }
+  }
+
+  /** Recounts when a camera is plugged in or removed during the call. */
+  private watchCameras() {
+    if (this.deviceChange || typeof navigator.mediaDevices?.addEventListener !== 'function') return
+    this.deviceChange = () => void this.countCameras()
+    navigator.mediaDevices.addEventListener('devicechange', this.deviceChange)
+  }
+
+  /** Keeps the switch item in step with the cameras this device has now. */
+  private async countCameras() {
+    // Only the newest count may be applied; an older enumeration can finish later.
+    const ticket = ++this.cameraCounts
+    const cameras = await this.enumerateCameras()
+    if (!cameras || ticket !== this.cameraCounts) return
+    const state = this.state
+    if (!state || state.phase !== 'active' || state.cameraOff) return
+    this.set({ ...state, cameras: cameras.filter((d) => d.deviceId).length })
   }
 
   /** Shares the screen as its own track (FR-CALL-7), encrypted like the others. */
@@ -336,6 +392,10 @@ export class GroupCallController {
     if (!await this.publish(tracks, room, generation)) return
     if (!this.live(generation, room)) return
     this.set({ ...this.state!, phase: 'active', cameraOff: !video })
+    if (video) {
+      this.watchCameras()
+      void this.countCameras()
+    }
     this.core.recordCall('group', true, Date.now() - started)
     this.refresh()
   }
@@ -414,6 +474,8 @@ export class GroupCallController {
     this.generation++
     clearTimeout(this.timer)
     this.actions.clear()
+    if (this.deviceChange) navigator.mediaDevices?.removeEventListener?.('devicechange', this.deviceChange)
+    this.deviceChange = undefined
     const room = this.room
     this.room = undefined
     for (const track of this.tracks) track.stop()
@@ -473,7 +535,7 @@ export class GroupCallController {
     this.cleanUp()
     if (!this.state) return
     const generation = this.generation
-    this.set({ ...this.state, phase: 'ended', ended: reason, tiles: [] })
+    this.set({ ...this.state, phase: 'ended', ended: reason, tiles: [], notice: undefined })
     setTimeout(() => this.generation === generation && this.state?.phase === 'ended' && this.set(undefined), 2_500)
   }
 
