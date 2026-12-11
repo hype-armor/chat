@@ -196,3 +196,62 @@ test('opening a conversation does not request location or invent an unavailable 
   await expect(header).not.toContainText(/latitude|longitude|city unavailable/i)
   expect(await page.evaluate(() => (window as unknown as { issue132LocationRequests: number }).issue132LocationRequests)).toBe(0)
 })
+
+test('keeps the reading position while a send is pending and after a refusal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const readsAt = async () => {
+    await fixtureAction(page, 'seed', 60)
+    await expect(page.getByTestId('message')).toHaveCount(60)
+    await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+    await viewport(page).evaluate((el) => {
+      const message = el.querySelectorAll('[data-testid="message"]')[20]
+      el.scrollTop += message.getBoundingClientRect().top - el.getBoundingClientRect().top - 18
+    })
+    await expect(page.getByRole('button', { name: 'Scroll to bottom', exact: true })).toBeVisible()
+    return position(page)
+  }
+  const original = await readsAt()
+
+  await input.fill('A send the fixture will refuse')
+  await fixtureAction(page, 'holdNextSend')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => fixturePending(page, 'send')).toBe(true)
+  // Pending: the transcript must not jump to the bottom.
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue('A send the fixture will refuse')
+  await expect(page.getByTestId('message')).toHaveCount(60)
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  // An accepted send still follows the new row.
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(page.getByTestId('message')).toHaveCount(61)
+  await expect.poll(() => gap(page)).toBeLessThanOrEqual(1)
+})
+
+test('keeps the new-message marker when a send is refused while a message arrives', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await openFixture(page)
+  const input = page.getByRole('textbox', { name: 'Message', exact: true })
+  const original = await readHistory(page)
+  const chevron = page.locator('.issue132-scroll-bottom')
+
+  await input.fill('A send the fixture will refuse')
+  await fixtureAction(page, 'holdNextSend')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect.poll(() => fixturePending(page, 'send')).toBe(true)
+  await fixtureAction(page, 'incoming', 'Arrived while the send was pending')
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+
+  await fixtureAction(page, 'rejectSend')
+  await expect(page.getByRole('alert')).toContainText('Fixture send failed')
+  await expect(input).toHaveValue('A send the fixture will refuse')
+  // The refusal adds no row and must not clear the marker or move the reader.
+  await expect(chevron).toHaveAccessibleName('↓ New messages')
+  await expect.poll(() => position(page)).toBeCloseTo(original, 0)
+})
