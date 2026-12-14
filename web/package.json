@@ -14,21 +14,21 @@
   },
   "dependencies": {
     "@protomaps/basemaps": "^5.7.2",
-    "livekit-client": "2.26.2",
-    "maplibre-gl": "^6.20.0",
-    "marked": "18.4.0",
+    "livekit-client": "2.26.3",
+    "maplibre-gl": "^6.22.0",
+    "marked": "18.4.1",
     "pmtiles": "^4.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.2",
-    "@types/node": "^26.6.11",
+    "@playwright/test": "1.66.0",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1",
+    "vite": "^8.4.2",
     "vite-plugin-pwa": "^2.0.0",
     "vitest": "^5.1.2",
     "workbox-precaching": "^7.4.1"
